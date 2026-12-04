@@ -1,0 +1,51 @@
+# Software Factory policy. See docs/ARCHITECTURE.md §6.
+# Changes to this file need approval from factory_admins.
+
+planning:
+  mode: separate                  # separate | combined
+  combined_if:                    # combined mode applies when all of these match
+    - risk: low
+    - task_count_lte: 3
+
+roles:                            # gates refer to roles, never to people
+  feature_owner:     issue_assignee_or_author
+  product_approvers: []           # empty = not used. Later: ["@org/product"]
+  tech_owners:       codeowners_of_affected_packages
+  factory_admins:    ["@you"]     # replace with your GitHub user or "@org/team"
+  release_approvers: ["@you"]     # enforced by the production environment
+
+solo_mode: true                   # one approval counts for every role the approver holds
+
+# tech_owners      = one approval per affected package
+# tech_owners:any  = one approval from the owners of any affected package
+gates:
+  spec:
+    require:          [feature_owner, product_approvers, tech_owners]
+    low_risk_require: [feature_owner, "tech_owners:any"]
+  plan:
+    require:          [tech_owners]
+    low_risk_require: ["tech_owners:any"]
+  code:
+    human_required_if:
+      - touches_paths: [".github/workflows/**", "**/migrations/**", "**/auth/**"]
+      - diff_lines_gt: 400
+    require: [tech_owners]
+
+risk:
+  high_if:
+    - touches_paths: ["**/migrations/**", "**/auth/**", ".github/workflows/**"]
+    - changes_public_api: true
+    - packages_count_gt: 2
+    - task_count_gt: 8
+
+forbid_self_approval: false
+
+limits:
+  max_review_rounds: 3
+  max_task_attempts: 3
+  max_tasks_per_feature: 15
+  budget_usd_per_feature: 40
+
+reminders:
+  remind_after: 24h
+  escalate_after: 72h

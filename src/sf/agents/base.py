@@ -1,0 +1,67 @@
+"""The unified agent wrapper (ARCHITECTURE.md §9.1).
+
+Every backend (Claude, Codex, Agy) is an *agent run*: it can read and edit the
+working copy and run tools inside a sandbox. SF owns git and GitHub; agents
+never get a GitHub token.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from sf.models.config import AgentRole, Backend
+
+
+class ToolPolicy(StrEnum):
+    READ_ONLY = "read_only"
+    """Triage, critics, decomposer, reviewer, verifier."""
+    EDIT = "edit"
+    """Spec writer."""
+    EDIT_AND_SHELL = "edit_and_shell"
+    """Coder."""
+
+
+class AgentRequest(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    role: AgentRole
+    prompt: str
+    workdir: Path
+    tools: ToolPolicy
+    allowed_paths: list[str] = Field(default_factory=lambda: ["**"])
+    """Globs the agent may change. SF checks the diff against them after the run."""
+    output_schema: type[BaseModel] | None = None
+    timeout_s: int = Field(default=1800, gt=0)
+    budget_usd: float = Field(default=5.0, gt=0)
+
+
+class Usage(BaseModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_s: float = 0.0
+
+
+class AgentResult(BaseModel):
+    backend: Backend
+    output: Any
+    """An instance of the request's output_schema, or the final text if there is none."""
+    changed_files: list[str]
+    """Computed by SF from git after the run, never reported by the agent."""
+    usage: Usage
+    transcript_path: Path | None = None
+
+
+class AgentError(RuntimeError):
+    """The run failed: timeout, crash, budget exceeded, or invalid structured output."""
+
+
+@runtime_checkable
+class AgentBackend(Protocol):
+    name: Backend
+
+    async def run(self, request: AgentRequest) -> AgentResult: ...

@@ -1,0 +1,15 @@
+# Local development services for the factory.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: sf
+      POSTGRES_PASSWORD: sf
+      POSTGRES_DB: sf
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:

@@ -797,7 +797,7 @@ class AgentBackend(Protocol):
 |---|---|
 | `claude` | `claude-agent-sdk` (Python), with permission mode and allowed tools mapped from `ToolPolicy` |
 | `codex` | `codex exec` (non-interactive) through a subprocess, with sandbox and approval flags mapped from `ToolPolicy` |
-| `agy` | Agy CLI in headless mode through a subprocess. Exact flags to confirm (see §14) |
+| `agy` | `agy -p` (print mode) through a subprocess: `--output-format json`, structured output with `--json-schema`, permissions with `--mode`, plus `--sandbox` |
 
 **Rules:**
 - **SF owns git and GitHub.** Agents never get a GitHub token. They edit only the working copy; SF commits, pushes, comments and posts checks.
@@ -930,7 +930,7 @@ specs/
 
 ## 14. Open questions
 
-1. **Agy:** confirm the headless CLI mode, structured output support and permission flags.
+1. **Agy permissions:** check how `--mode` values map to `ToolPolicy`. Headless mode and structured output are confirmed (`agy -p --output-format json --json-schema`).
 2. **Issue dependencies:** use GitHub's native API, or only the body text and database?
 3. **Hosting:** one SF instance per organization (multi-repo), or one per repo?
 4. **Where to keep the AC coverage marker:** a test comment convention (`# covers: 123/AC-2`), or a mapping file in the spec folder?

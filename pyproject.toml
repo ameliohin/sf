@@ -1,0 +1,50 @@
+[project]
+name = "software-factory"
+version = "0.1.0"
+description = "Autonomous software factory for GitHub monorepos: feature -> spec -> plan -> tasks -> code."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "httpx>=0.28",
+    "pydantic>=2.10",
+    "pyjwt[crypto]>=2.10",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+sf = "sf.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "pyright>=1.1.390",
+    "types-pyyaml>=6.0",
+    "respx>=0.22",
+    "pytest-asyncio>=0.25",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sf"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+include = ["*.py", "*.pyi"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "standard"
+pythonVersion = "3.13"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

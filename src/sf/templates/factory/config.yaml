@@ -1,0 +1,13 @@
+# Software Factory agent routing. See docs/ARCHITECTURE.md §9.1.
+# Reviewers should run on a different backend from the author they review.
+
+agents:
+  triage:        claude
+  spec_writer:   claude
+  spec_critic:   [codex, agy]
+  decomposer:    claude
+  plan_critic:   codex
+  coder:         claude
+  code_reviewer: codex
+  verifier:      claude
+fallback: [claude, codex, agy]

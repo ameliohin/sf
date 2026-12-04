@@ -1,6 +1,11 @@
 # Software Factory: Architecture
 
-Status: draft v0.2 · 2026-12-03
+Status: draft v0.3 · 2026-12-04
+
+Changes in v0.3:
+- New §6.2: roles and decision ownership.
+- Gates in the policy now refer to roles, not people.
+- New solo mode, for a single human who fills every role, with a path to adding people later.
 
 Changes in v0.2:
 - The plan is now a file in the repo (`plan.md`) and is approved in its own PR, after the spec PR.
@@ -25,7 +30,7 @@ The two flows are connected by a feedback loop. If delivery finds that a spec is
 
 - Turn a feature description into a reviewed spec and a set of tasks that can be merged one at a time, with traceability from each task back to the spec.
 - Use one approval mechanism everywhere: **a human approves by approving a PR.**
-- Let a per-repo policy decide *who* must approve, and have GitHub enforce it.
+- Let a per-repo policy decide *who* must approve, through roles rather than named people, and have GitHub enforce it. Start with one human and add people later without a redesign.
 - Use GitHub as the human interface: issues, PRs, reviews and comments. No other UI is needed.
 - Treat model backends as replaceable: Claude, Codex and Agy sit behind one wrapper.
 - Deploy only through standard CD, never with ad-hoc deploy scripts.
@@ -161,7 +166,7 @@ Every state can also move to `blocked_human` (retries used up, budget exceeded, 
   - SF opens or updates the draft spec PR.
   - After changes are requested, the writer starts from the branch as it is now, including any edits humans pushed, plus all the review comments.
 - **spec_review:** Deterministic checks and critic agents (§5.2). Findings go back to the writer, up to `max_review_rounds` times.
-- **spec_approval:** SF marks the PR ready, requests reviewers as the policy says (§6.3), and turns on auto-merge. The merge happens when GitHub's rules and the `sf/approvals` check pass.
+- **spec_approval:** SF marks the PR ready, requests reviewers as the policy says (§6.4), and turns on auto-merge. The merge happens when GitHub's rules and the `sf/approvals` check pass.
 - **decomposing:** The decomposer works from the **merged** spec and writes `plan.md` (§5.3) on the plan branch.
 - **plan_review:** Deterministic validation (the `sf/validate` check) and a plan critic agent.
 - **plan_approval:** Same as spec approval, with plan reviewers. On merge, SF creates or updates the task issues (§5.4).
@@ -206,7 +211,7 @@ A task cancelled by re-planning is closed as "not planned".
   4. SF commits, pushes and opens a PR that says `Closes #<task>` and `Refs #<feature>`.
 - **in_review:**
   - The reviewer agent, on a different backend, reviews the PR. CI runs.
-  - Humans review if the policy requires it (§6.3).
+  - Humans review if the policy requires it (§6.4).
   - Review comments and failed CI send the task back to `in_progress`.
 - **merged:**
   - SF watches the GitHub Deployments API and workflow runs.
@@ -403,26 +408,109 @@ The result is posted as an AC table on the feature issue. If any AC isn't covere
 
 | Gate | PR | Who reviews | What merges it |
 |---|---|---|---|
-| **Spec** | Spec PR | Spec reviewers (§6.3) | Auto-merge, once required reviews and checks pass |
-| **Plan** | Plan PR | Plan reviewers (§6.3) | Auto-merge, once required reviews and checks pass |
+| **Spec** | Spec PR | Spec reviewers (§6.4) | Auto-merge, once required reviews and checks pass |
+| **Plan** | Plan PR | Plan reviewers (§6.4) | Auto-merge, once required reviews and checks pass |
 | **Code** | Task PR | Reviewer agent, plus humans only if the policy matches | Auto-merge, once required reviews and checks pass |
 | **Deploy** | — | Environment reviewers | GitHub Environments in the repo's CD. SF only watches |
 
 SF never presses merge itself. It turns on auto-merge, and **GitHub** decides when the rules are met. A bug in SF can't skip a gate.
 
-### 6.2 Enforcing the policy: the `sf/approvals` check
+### 6.2 Roles and decision ownership
+
+**Principle:**
+- **Humans** decide whether something is worth building, and accept the risk.
+- **SF** decides whether something is valid and complete.
+- **GitHub** enforces the gates.
+
+The policy and the gates refer only to **roles**, never to people. Today every role points to one person. Adding people later means pointing roles at them, with no other changes.
+
+#### Roles
+
+| Role | Owns | Resolved from |
+|---|---|---|
+| `feature_owner` | Starting, prioritizing and cancelling a feature. Behavior and scope at the spec gate. Unblocking `blocked_human` | Issue assignee, falling back to the issue author |
+| `product_approvers` | Optional product sign-off on specs. If the list is empty, the role is not used | A list of users or teams |
+| `tech_owners` | Contracts and risks at the spec gate. The plan gate. Risky code PRs | CODEOWNERS of the affected packages |
+| `factory_admins` | `.factory/` (policy, config, prompts), budgets, overriding factory decisions | A list of users or teams. Also the CODEOWNERS of `/.factory/` |
+| `release_approvers` | Production deploys | Required reviewers of the `production` environment. Listed in the policy for documentation; GitHub enforces it |
+
+#### Who decides at each gate
+
+| Gate | Decision | Decides | Advises | Enforces |
+|---|---|---|---|---|
+| Start | Is this feature worth building now? | `feature_owner` | — | SF (write access required) |
+| Triage | Is the feature clear enough to spec? | SF (triage agent) | `feature_owner` answers questions | SF |
+| 1. Spec | Right behavior and scope? Acceptable contracts and risks? | `feature_owner` + `product_approvers` + `tech_owners` | Spec critics | `sf/approvals`, CODEOWNERS |
+| 2. Plan | A sensible split and order of the work? | `tech_owners` | Plan critic, `sf/validate` | `sf/approvals` |
+| 3. Code | Correct and safe to merge? | CI + reviewer agent. `tech_owners` only on risky paths | Reviewer agent | Ruleset, `sf/approvals` |
+| 4. Deploy | Ship to production now? | `release_approvers` | CD checks | GitHub Environments |
+| Verify | Is the feature done? | SF (AC coverage). `feature_owner` can reopen it | Verifier agent | SF |
+
+#### Decisions only humans make
+
+| Decision | Who |
+|---|---|
+| Start, prioritize or cancel a feature | `feature_owner` |
+| Raise risk (`sf:risk/high`) | Anyone with write access. SF can raise risk, but **only a human can lower it** |
+| Accept a spec change raised during delivery | The spec gate's approvers |
+| Unblock `blocked_human` (retry, raise the budget, or cancel) | `feature_owner` |
+| Overrule a critic agent | The gate's approver. A human approval wins over a non-blocking finding, but **never over a failed `sf/validate`** |
+| Change the policy or anything in `.factory/` | `factory_admins` |
+
+#### Decisions SF makes on its own
+
+- Whether a feature is clear enough, and which questions to ask.
+- First-pass risk classification. SF can only raise risk.
+- Critic loops and retries, within the policy limits.
+- Task split, ordering and scheduling, inside the approved plan.
+- Which reviewers to request. SF only applies the policy's role mapping; it never chooses people itself.
+
+#### Solo mode
+
+To begin with, one person fills every role. `solo_mode: true` lets a single approval count for every role that person holds.
+
+This works with GitHub's rules:
+- SF's GitHub App is the author of every PR it opens, so the human isn't the PR author. Their approval counts toward required reviews and Code Owner review.
+- `forbid_self_approval` stays `false`, because the same person creates features and approves their specs.
+- On the `production` environment, "prevent self-review" stays off, so the person can approve deploys they triggered.
+
+To make up for having one human, solo mode tightens a few rules:
+- **Cross-model critics are mandatory.** Spec and plan critics must run on a different backend from the writer.
+- **Fewer interruptions:**
+  - combined mode for small, low-risk features
+  - human code review only on risky paths
+  - one daily digest comment listing everything waiting
+- **Escalation** goes to the digest, because there is no one else to escalate to.
+
+#### Adding people
+
+| Step | Action |
+|---|---|
+| 1 | Give them **write** access, either directly or through an organization team. GitHub only counts approvals from users with write access |
+| 2 | Point a role at them in `policy.yaml`, or give them paths in CODEOWNERS (`/services/export/ @org/team-export`) |
+| 3 | Set `solo_mode: false` once the gates have separate people for separate roles |
+| 4 | The `policy.yaml` change merges through a PR that `factory_admins` approve |
+
+When roles point to **teams**, adding a person later is just team membership, with no file change.
+
+SF validates the role mapping at install time and on every policy PR (as part of `sf/validate`). It rejects a mapping where:
+- a role member doesn't have write access, because that gate could never pass, or
+- with `solo_mode: false`, a gate needs two roles that only the same single person can fill.
+
+### 6.3 Enforcing the policy: the `sf/approvals` check
 
 GitHub rules alone can't express "the owners of the packages this spec touches must approve". `specs/` is one path, while the affected packages change from feature to feature.
 
 SF closes that gap with a **required status check, `sf/approvals`**, set on every PR it opens:
 
-- It is recomputed on every `pull_request_review` and every push.
-- It passes only when the reviewers the policy requires have **approved the latest commit**.
-- Its summary lists who is still needed: "Waiting for: @team-export (1 of 1), @team-web (0 of 1)".
+- It is recomputed on every `pull_request_review`, every push and every change to issue assignees.
+- It resolves the gate's roles to people (§6.2). An approval from any member of a role's team counts for that role.
+- It passes only when every required role has an approval **on the latest commit**.
+- Its summary lists what is still needed: "Waiting for: feature_owner ✅ @you · tech_owners services/export ✅ · tech_owners apps/web ⏳ @org/team-web".
 
 Approval is still an ordinary GitHub review. The check only makes sure it's the *right* review.
 
-### 6.3 Policy (`.factory/policy.yaml`)
+### 6.4 Policy (`.factory/policy.yaml`)
 
 ```yaml
 planning:
@@ -431,18 +519,30 @@ planning:
     - risk: low
     - task_count_lte: 3
 
-reviewers:
+roles:                            # §6.2. Today everything resolves to one person
+  feature_owner:     issue_assignee_or_author
+  product_approvers: []                       # empty = not used. Later: ["@org/product"]
+  tech_owners:       codeowners_of_affected_packages
+  factory_admins:    ["@you"]                 # later: ["@org/platform"]
+  release_approvers: ["@you"]                 # enforced by the production environment
+
+solo_mode: true                   # one approval counts for every role the approver holds
+
+# Role notation in gates:
+#   tech_owners      = one approval per affected package
+#   tech_owners:any  = one approval from the owners of any affected package
+gates:
   spec:
-    default: [codeowners_of_affected_packages, specs_owner]
-    low_risk: [one_of_affected_package_owners]
+    require:          [feature_owner, product_approvers, tech_owners]
+    low_risk_require: [feature_owner, tech_owners:any]
   plan:
-    default: [codeowners_of_affected_packages]
-    low_risk: [one_of_affected_package_owners]
+    require:          [tech_owners]
+    low_risk_require: [tech_owners:any]
   code:
     human_required_if:
       - touches_paths: [".github/workflows/**", "**/migrations/**", "**/auth/**"]
       - diff_lines_gt: 400
-    reviewers: codeowners
+    require: [tech_owners]
 
 risk:
   high_if:
@@ -461,15 +561,16 @@ limits:
 
 reminders:
   remind_after: 24h
-  escalate_after: 72h             # to the feature author, then the repo's sf admins
+  escalate_after: 72h             # to feature_owner, then factory_admins; in solo mode, the digest
 ```
 
 **Fixed rules that config can't loosen:**
 - Spec and plan PRs always need **at least one human approval**.
+- Every role member must have write access (§6.2).
 - Changes to `.github/workflows/**` and `.factory/**` always need human review.
 - No gate ever approves itself after a timeout.
 
-### 6.4 Review lifecycle
+### 6.5 Review lifecycle
 
 - **Requesting reviews:** SF marks the PR ready, requests the reviewers the policy names, and comments on the feature issue with a link.
 - **Changes requested:** the writer or decomposer agent receives every review comment. It revises the file and replies in each thread saying what changed, then SF requests review again.
@@ -478,7 +579,7 @@ reminders:
 - **Rejecting the feature:** closing the PR without merging it cancels the feature. Reopening the PR resumes it.
 - **Audit:** the PR's review history is the record of who approved what. SF also stores the approved SHA, the reviewers and the time.
 
-### 6.5 Required repo setup
+### 6.6 Required repo setup
 
 SF checks these at install time and **refuses to run** if a gate can't be enforced:
 
@@ -488,7 +589,9 @@ SF checks these at install time and **refuses to run** if a gate can't be enforc
   - dismiss stale approvals
   - require the status checks `sf/validate` and `sf/approvals`, plus the repo's CI
 - **Auto-merge allowed** in the repo settings.
-- **A `CODEOWNERS` file** that covers the packages and `specs/`.
+- **A `CODEOWNERS` file** that covers the packages, `specs/` and `/.factory/` (`factory_admins`). In solo mode, `* @you` is enough.
+- **Every role member has write access** (§6.2).
+- **Recommended: host the repo in a GitHub organization**, even a free one. Teams (`@org/...`) only exist in organizations. With teams, adding people later needs no file changes. Moving a personal repo into an organization later is possible, but harder.
 - **A `production` environment with required reviewers**, if the repo deploys. Required reviewers on Environments in private repos may need a higher GitHub plan, so check this during setup.
 
 ## 7. Monorepo awareness
@@ -509,7 +612,7 @@ Each provider detects its workspace format: uv/Poetry workspaces, pnpm/npm works
 **Uses:**
 - Impact maps for specs
 - Package and ownership data for decomposition
-- Choosing reviewers (§6.3)
+- Choosing reviewers (§6.4)
 - Path locks (§8.3)
 - Running only the affected tests before opening a PR
 
@@ -556,7 +659,7 @@ The app is **not** on any ruleset bypass list. It merges only through auto-merge
 - **Event-driven.** A webhook is stored in the event log (deduplicated by delivery ID) and then mapped to a state transition.
 - **Idempotent transitions.** Each transition has a key `(issue, from_state, to_state, spec_version, plan_revision, attempt)`. Re-running a job never creates duplicate PRs, issues or comments. SF finds its existing artifacts through hidden markers (`<!-- sf:artifact … -->`) before creating new ones.
 - **Job queue** in Postgres using `SELECT … FOR UPDATE SKIP LOCKED`, with retries and backoff. Temporal is the upgrade path if workflows get more complex.
-- **Waiting for humans** costs nothing. The state is parked, and a later event (review, comment or label) resumes it. Reminder timers follow §6.3.
+- **Waiting for humans** costs nothing. The state is parked, and a later event (review, comment or label) resumes it. Reminder timers follow §6.4.
 
 ### 8.3 Scheduler
 
@@ -667,7 +770,7 @@ SF checks after each run that the agent changed only the paths its role allows.
 **Writing CD:** if an affected deployable package has no pipeline, the plan includes a `pipeline` task. The coder writes `.github/workflows/…` following the conventions in `.factory/cd.md`.
 
 **Guardrails:**
-- Workflow changes always need a human review (a fixed rule in §6.3).
+- Workflow changes always need a human review (a fixed rule in §6.4).
 - The `workflows` permission is granted only if the repo opts in.
 - Production uses GitHub Environments with required reviewers. SF can't approve its own deployments.
 
@@ -749,4 +852,4 @@ specs/
 2. **Issue dependencies:** use GitHub's native API, or only the body text and database?
 3. **Hosting:** one SF instance per organization (multi-repo), or one per repo?
 4. **Where to keep the AC coverage marker:** a test comment convention (`# covers: 123/AC-2`), or a mapping file in the spec folder?
-5. **Self-approval:** should the feature author be allowed to approve their own spec and plan PRs by default?
+5. **Product approvers:** once other people join, who should own product sign-off on specs?

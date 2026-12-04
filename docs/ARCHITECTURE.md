@@ -1,6 +1,10 @@
 # Software Factory: Architecture
 
-Status: draft v0.3 · 2026-12-04
+Status: draft v0.4 · 2026-12-04
+
+Changes in v0.4:
+- New §8.5: event sources. Webhooks, polling or both, including exactly what the poller requests.
+- New §8.6: hosting. The factory doesn't need a public IP.
 
 Changes in v0.3:
 - New §6.2: roles and decision ownership.
@@ -622,11 +626,12 @@ Each provider detects its workspace format: uv/Poetry workspaces, pnpm/npm works
                  ┌───────────────────── GitHub ─────────────────────┐
                  │ issues · PRs · reviews · checks · deployments    │
                  └──────▲──────────────────────────────┬────────────┘
-           REST/GraphQL + check runs               webhooks
+           REST/GraphQL + check runs       webhooks and/or polling (§8.5)
                         │                              ▼
 ┌───────────────────────┴──────────────────────────────────────────────┐
 │ sf-server (Python)                                                   │
-│  ├─ webhook API (FastAPI) ─► event log ─► orchestrator               │
+│  ├─ event sources: webhook API (FastAPI) | poller ─► event log       │
+│  │                                          ─► orchestrator          │
 │  ├─ orchestrator: feature/task state machines, policy, scheduler     │
 │  ├─ checks: sf/validate, sf/approvals                                │
 │  ├─ reconciler: periodic GitHub ↔ DB sync                            │
@@ -656,7 +661,7 @@ The app is **not** on any ruleset bypass list. It merges only through auto-merge
 
 ### 8.2 Orchestrator
 
-- **Event-driven.** A webhook is stored in the event log (deduplicated by delivery ID) and then mapped to a state transition.
+- **Event-driven.** Every event goes into the event log and is then mapped to a state transition. Events come from webhooks or from the poller (§8.5), and they have the same format either way. Duplicates are dropped: webhooks are matched by delivery ID, polled events by object ID and update time.
 - **Idempotent transitions.** Each transition has a key `(issue, from_state, to_state, spec_version, plan_revision, attempt)`. Re-running a job never creates duplicate PRs, issues or comments. SF finds its existing artifacts through hidden markers (`<!-- sf:artifact … -->`) before creating new ones.
 - **Job queue** in Postgres using `SELECT … FOR UPDATE SKIP LOCKED`, with retries and backoff. Temporal is the upgrade path if workflows get more complex.
 - **Waiting for humans** costs nothing. The state is parked, and a later event (review, comment or label) resumes it. Reminder timers follow §6.4.
@@ -670,7 +675,83 @@ The app is **not** on any ruleset bypass list. It merges only through auto-merge
 
 ### 8.4 Reconciler
 
-Runs every few minutes. It compares GitHub (labels, PRs, reviews, sub-issues, merged specs and plans) with the database and fixes any differences, using GitHub and the repo as the truth. This catches missed webhooks and manual edits by people. The key-to-issue map can be rebuilt from the `Plan key:` lines in task bodies.
+A slow full sync, every 10–15 minutes and on startup. It compares GitHub (labels, PRs, reviews, sub-issues, merged specs and plans) with the database and fixes any differences, using GitHub and the repo as the truth.
+
+It catches:
+- missed webhooks
+- changes made while the factory was offline
+- manual edits by people
+
+The key-to-issue map can be rebuilt from the `Plan key:` lines in task bodies.
+
+### 8.5 Event sources: webhooks and polling
+
+```yaml
+# sf-server settings
+event_source: poll        # webhook | poll | both
+poll:
+  active_interval: 20s    # while SF has open PRs or is waiting on CI
+  idle_interval: 3m
+```
+
+| Mode | Needs a public URL | Delay | Use when |
+|---|---|---|---|
+| `webhook` | Yes, a public IP or a tunnel (§8.6) | Seconds | The server is reachable and always on |
+| `poll` | **No** | Up to one interval | Running on a laptop or home machine, with no tunnel |
+| `both` | Yes | Seconds | Production. Polling is the safety net for missed webhooks |
+
+**What the poller requests.** It works in two steps.
+
+**Step 1, change detection, every cycle.** Each probe asks for the first page sorted by "most recently updated" and sends the last ETag in `If-None-Match`. If nothing changed, GitHub answers `304`, which **doesn't count against the rate limit**.
+
+| Probe | Endpoint | Detects |
+|---|---|---|
+| Issues and PRs | `GET /repos/{o}/{r}/issues?state=all&sort=updated&direction=desc` | New features, label or assignee changes, closed or reopened issues and PRs (the API treats PRs as issues) |
+| Conversation comments | `GET /repos/{o}/{r}/issues/comments?sort=updated&direction=desc` | Answers to triage questions, `/sf` commands |
+| Inline review comments | `GET /repos/{o}/{r}/pulls/comments?sort=updated&direction=desc` | Line-by-line feedback on spec, plan and code PRs |
+| Main branch | `GET /repos/{o}/{r}/branches/main` | Merges, including merged specs and plans |
+| CI runs | `GET /repos/{o}/{r}/actions/runs`, filtered by SF branch or head SHA | CI finished on an SF branch |
+| Deployments | `GET /repos/{o}/{r}/deployments` | New deploys of merged tasks |
+
+If a probe returns changes, SF reads further pages until it reaches the last update time it already processed.
+
+**Step 2, details for what changed or is still active:**
+
+| What | Endpoint | When |
+|---|---|---|
+| Reviews | `GET /pulls/{n}/reviews` | Open SF PRs only. There's no repo-wide reviews endpoint |
+| Check status | `GET /commits/{sha}/check-runs` | Head commit of open SF PRs waiting on CI |
+| Deployment status | `GET /deployments/{id}/statuses` | Deployments of tasks in `merged` |
+| Who changed a label | `GET /issues/{n}/events` | When `sf:feature` appears, to check that the person had write access |
+
+Step 2 can be **one GraphQL query** per cycle for all open SF PRs: reviews, check status, labels and head SHA.
+
+**Turning responses into events.** The poller compares each response with the snapshot it stored last time in Postgres. The differences become webhook-style events (`label_added`, `comment_created`, `review_submitted`, `check_completed`, `pr_merged`, `deployment_succeeded`, …) and go into the same event log.
+
+**Cost:**
+- When nothing changes, a cycle costs nothing: about 6 probes, all returning `304`.
+- With 5 active PRs, a cycle makes about 10–15 counted calls. At most that's roughly 900 calls an hour.
+- The GitHub App limit is at least 5,000 calls an hour per installation.
+
+**Why not the repo events feed.** SF doesn't use `GET /repos/{o}/{r}/events`. GitHub documents it as not real-time: delays range from 30 seconds to 6 hours, and it only keeps the last 300 events.
+
+### 8.6 Hosting
+
+**Requirements:**
+- Docker, because every agent run happens in a container (§9.3). That rules out serverless platforms.
+- Postgres.
+- About 4 vCPU and 8 GB RAM for 3 agent runs in parallel.
+- A public IP is **not** required.
+
+| Setup | Public IP | Event source | Notes |
+|---|---|---|---|
+| Your machine | No | `poll`, or `webhook` through smee.io | Phases 0–1. smee.io is for development only: it drops events while you're offline. The factory pauses when the machine sleeps, and the reconciler catches up afterwards |
+| Always-on machine + Cloudflare Tunnel (or ngrok, Tailscale Funnel) | No | `both` | A stable HTTPS hostname, using only outgoing connections. Cloudflare Tunnel needs a domain on Cloudflare |
+| Small VPS (Hetzner, DigitalOcean, Fly.io) | Yes, comes with it | `both` | About €5–20 a month. Running 24/7 from dogfooding in Phase 2 |
+
+**In every setup:**
+- The webhook endpoint verifies the `X-Hub-Signature-256` signature and rejects requests that fail.
+- Webhook deliveries missed while offline can be redelivered from the GitHub App settings or through the API.
 
 ## 9. Agent layer
 
@@ -803,6 +884,7 @@ sf/
 ├─ pyproject.toml                # uv
 ├─ src/sf/
 │  ├─ server/                    # FastAPI webhooks, admin endpoints
+│  ├─ events/                    # webhook intake, poller, snapshots, event normalization
 │  ├─ orchestrator/              # state machines, transitions, scheduler, reconciler
 │  ├─ checks/                    # sf/validate, sf/approvals
 │  ├─ pipelines/
@@ -841,7 +923,7 @@ specs/
 
 | Phase | Scope | Done when |
 |---|---|---|
-| **0. Foundation** | GitHub App, webhooks, event log, job queue, `AgentBackend` with Claude adapter, sandbox, install-time repo checks | A webhook triggers an agent run in a sandbox, and the result is posted as a comment |
+| **0. Foundation** | GitHub App, event sources (poller first, then webhooks), event log, job queue, `AgentBackend` with Claude adapter, sandbox, install-time repo checks | A GitHub event, polled or delivered by webhook, triggers an agent run in a sandbox, and the result is posted as a comment |
 | **1. Planning** | Triage, spec PR, plan PR, `sf/validate`, `sf/approvals`, policy, plan → issues, status block. Humans implement the tasks | A real feature goes through two approved PRs and becomes a valid task graph with no manual editing |
 | **2. Delivery** | Scheduler, path locks, coder, task PR, reviewer, CI loop, auto-merge, deployment tracking. Codex and Agy adapters | An `S` task goes from issue to merged PR on its own |
 | **3. Closed loop** | Spec and plan amendments, re-planning diffs, feature verification, `pipeline` tasks, combined mode, metrics | A spec amended during delivery re-plans only the affected tasks |

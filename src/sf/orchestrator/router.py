@@ -21,6 +21,7 @@ class JobSpec:
     kind: str
     key: str
     payload: dict[str, Any] = field(default_factory=dict)
+    max_attempts: int = 5
 
 
 def parse_command(body: str) -> tuple[str, str] | None:
@@ -48,6 +49,7 @@ def route(event: Event) -> list[JobSpec]:
             JobSpec(
                 kind="ping",
                 key=f"ping:{event.id}",
+                max_attempts=3,
                 payload={
                     "repo": event.repo,
                     "number": event.number,

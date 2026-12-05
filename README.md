@@ -31,5 +31,12 @@ uv run sf jobs           # recent jobs
 uv run sf poll --once    # poller alone, file-backed, prints events
 ```
 
-Comment `/sf ping` on an issue (as a repo owner, member or collaborator) and the
-factory replies.
+Comment `/sf ping [question]` on an issue (as a repo owner, member or collaborator)
+and a read-only Claude agent answers from a fresh checkout.
+
+Agents run in Docker (`docker build -t sf-agent docker/agent`). The sandbox needs
+Claude credentials: run `claude setup-token` and save the token to
+`~/.config/sf/claude-token` (`chmod 600`), or set `ANTHROPIC_API_KEY`.
+`SF_SANDBOX=local` runs agents on the host instead, without isolation (development only).
+
+Progress: [docs/ROADMAP.md](docs/ROADMAP.md).

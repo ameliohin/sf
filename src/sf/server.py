@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
+from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.db import Pool, migrate
 from sf.db.stores import PgEventLog, PgPollStateStore
 from sf.events.models import Event
@@ -14,9 +16,30 @@ from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
 from sf.orchestrator.handlers import make_handlers
 from sf.orchestrator.router import route
+from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
+from sf.workspace import RepoMirror
 
 log = logging.getLogger(__name__)
+
+STATUS_EVERY_S = 300
+
+
+def build_agent(settings: Settings) -> ClaudeBackend:
+    """The Claude backend in the configured sandbox. Fails early without credentials."""
+    sandbox: Sandbox
+    if settings.sandbox == "docker":
+        sandbox = DockerSandbox(image=settings.agent_image)
+        claude_auth_env(settings.claude_token_path)  # raises AgentError with instructions
+    else:
+        log.warning("sandbox=local: agents run on this machine without isolation (dev only)")
+        sandbox = LocalSandbox()
+    return ClaudeBackend(
+        sandbox,
+        runs_dir=settings.state_dir / "runs",
+        model=settings.claude_model,
+        auth_env=lambda: claude_auth_env(settings.claude_token_path),
+    )
 
 
 async def dispatch(events: list[Event], queue: JobQueue) -> int:
@@ -24,7 +47,9 @@ async def dispatch(events: list[Event], queue: JobQueue) -> int:
     created = 0
     for event in events:
         for spec in route(event):
-            job_id = await queue.enqueue(spec.kind, spec.payload, key=spec.key)
+            job_id = await queue.enqueue(
+                spec.kind, spec.payload, key=spec.key, max_attempts=spec.max_attempts
+            )
             if job_id is not None:
                 created += 1
                 log.info("event %s → job %s %s", event.id, job_id, spec.kind)
@@ -58,12 +83,34 @@ async def serve(
         for event in events:
             log.info("event %s", event.summary())
 
+    agent = build_agent(settings)
+
+    async def token() -> str:
+        return await gh.token()
+
+    mirrors = {repo: RepoMirror(settings.state_dir, repo, token=token)}
+    cycles = 0
+    last_status = time.monotonic()
+
     # State is saved after events are stored and routed, so a crash in between
     # re-polls the same changes and the idempotent log and queue drop the repeats.
     async def after_cycle() -> None:
+        nonlocal cycles, last_status
         await states.save(poller.state)
+        cycles += 1
+        if time.monotonic() - last_status >= STATUS_EVERY_S:
+            last_status = time.monotonic()
+            rate = gh.rate_limit
+            log.info(
+                "status: %d cycles, %d counted calls, %d not modified, rate limit %s, jobs %s",
+                cycles,
+                gh.stats.counted,
+                gh.stats.not_modified,
+                f"{rate.remaining}/{rate.limit}" if rate else "?",
+                await queue.counts() or "{}",
+            )
 
-    handlers = make_handlers(gh)
+    handlers = make_handlers(gh, mirrors=mirrors, agent=agent)
     tasks = [
         asyncio.create_task(
             run_poller(
@@ -85,5 +132,11 @@ async def serve(
             for i in range(workers)
         ),
     ]
-    log.info("serving %s with %d workers", repo, workers)
+    log.info(
+        "serving %s with %d workers, agent %s in %s sandbox",
+        repo,
+        workers,
+        settings.claude_model,
+        settings.sandbox,
+    )
     await asyncio.gather(*tasks)

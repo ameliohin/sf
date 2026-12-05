@@ -1,0 +1,66 @@
+# Roadmap
+
+Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan). Status as of 2026-12-05.
+
+✅ done · 🟡 partly done · ⏳ in progress · ⬜ not started
+
+## Phase 0: Foundation
+
+**Goal:** a GitHub event triggers an agent run in a sandbox, and the result comes back to GitHub.
+
+| # | Deliverable | Status |
+|---|---|---|
+| 0.1 | Project skeleton: uv, ruff, pyright, pytest, CI, Postgres (docker-compose) | ✅ Plain SQL migrations instead of Alembic; no pre-commit yet |
+| 0.2 | Pydantic schemas: spec, `TaskPlan`, `policy.yaml`, `config.yaml` | 🟡 `Findings` (critic and reviewer output) still to do |
+| 0.3 | GitHub App auth, event source, event log | ✅ Poller with ETags instead of webhooks (no public IP needed); `sf poll` |
+| 0.4 | Job queue and workers | ✅ Postgres `SKIP LOCKED`, leases, retries with backoff, dead jobs; `sf serve` |
+| 0.5 | Agent layer v0: `AgentBackend`, Claude adapter, Docker sandbox, transcripts | ✅ Local sandbox tested live; Docker sandbox waits for a `claude setup-token` token |
+| 0.6 | End-to-end: `/sf ping` → agent reads the repo → replies | ✅ Live on the playground with a synthetic trusted comment; a real comment from the owner is still to try |
+| 0.7 | Playground monorepo | ✅ `0rgMeliohin/sf-playground` (Python/uv, 3 packages), ruleset, CODEOWNERS, auto-merge |
+
+## Phase 1: Planning flow
+
+**Goal:** a feature issue becomes an approved spec PR and an approved plan PR, and the plan turns into task issues.
+
+| # | Deliverable | Status |
+|---|---|---|
+| 1.1 | `sf doctor` and `sf init`: check repo setup (§6.6), PR adding `.factory/` | ⬜ (`sf github check` exists) |
+| 1.2 | Policy and roles: loader, role resolver, solo mode | 🟡 Loader and validation done |
+| 1.3 | RepoGraph: uv workspace provider | ⬜ |
+| 1.4 | Feature state machine, labels, status block, reconciler v0 | ⬜ |
+| 1.5 | Triage and the `needs_info` loop | ⬜ |
+| 1.6 | Spec writer, `sf/validate` for specs, critic loop | 🟡 Spec parsing and validation done |
+| 1.7 | Spec PR, `sf/approvals`, auto-merge, review comments | ⬜ |
+| 1.8 | Decomposer: `plan.md`, `sf/validate` for plans, plan critic | 🟡 `plan.md` render/parse and all plan checks done |
+| 1.9 | Plan PR → task issues, key↔issue map | ⬜ |
+| 1.10 | Evals: 5–10 sample features | ⬜ |
+
+**Exit:** a real feature in the playground goes through both PRs with no manual editing. Dogfooding on the `sf` repo starts here.
+
+## Phase 2: Delivery flow
+
+**Goal:** an `S` task goes from issue to merged PR on its own.
+
+| # | Deliverable | Status |
+|---|---|---|
+| 2.1 | Task state machine, scheduler, path locks, budgets | ⬜ |
+| 2.2 | Coder role (edit + shell in the sandbox), affected tests | ⬜ |
+| 2.3 | SF owns git: commit, push, PR, allowed-path checks | ⬜ |
+| 2.4 | Reviewer role (Codex), review loop, CI-failure loop | ⬜ |
+| 2.5 | Auto-merge and deployment tracking | ⬜ |
+| 2.6 | Agy adapter | ⬜ |
+
+**Exit:** the factory implements its own `S` tasks.
+
+## Phase 3: Closed loop
+
+| # | Deliverable | Status |
+|---|---|---|
+| 3.1 | Spec amendment PR → plan PR with task changes, affected tasks paused | ⬜ |
+| 3.2 | `/sf replan`, keep/modify/cancel/add applied to issues | ⬜ |
+| 3.3 | Verifier, AC coverage markers, follow-up plan PRs | ⬜ |
+| 3.4 | `pipeline` tasks, `.factory/cd.md`, opt-in `workflows` permission | ⬜ |
+| 3.5 | Combined mode, daily digest, reminders | ⬜ |
+| 3.6 | Metrics and cost reporting | ⬜ |
+
+**Exit:** a spec changed during delivery re-plans only the affected tasks.

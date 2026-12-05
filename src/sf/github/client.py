@@ -65,6 +65,10 @@ class GitHubClient:
         self.rate_limit: RateLimit | None = None
         self.stats = CallStats()
 
+    async def token(self) -> str:
+        """The installation token (for git over HTTPS). Never pass it to an agent."""
+        return await self._auth.installation_token(self.installation_id)
+
     async def request(
         self,
         method: str,

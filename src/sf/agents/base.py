@@ -14,6 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field
 
 from sf.models.config import AgentRole, Backend
+from sf.sandbox import Mount
 
 
 class ToolPolicy(StrEnum):
@@ -35,6 +36,8 @@ class AgentRequest(BaseModel):
     allowed_paths: list[str] = Field(default_factory=lambda: ["**"])
     """Globs the agent may change. SF checks the diff against them after the run."""
     output_schema: type[BaseModel] | None = None
+    mounts: list[Mount] = Field(default_factory=list)
+    """Extra read-only mounts, e.g. the repo mirror a shared clone borrows objects from."""
     timeout_s: int = Field(default=1800, gt=0)
     budget_usd: float = Field(default=5.0, gt=0)
 

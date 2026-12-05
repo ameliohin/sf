@@ -11,6 +11,7 @@ import sys
 import psycopg
 from psycopg_pool import PoolTimeout
 
+from sf.agents.base import AgentError
 from sf.db import migrate, open_pool
 from sf.db.stores import PgEventLog
 from sf.events.log import JsonlEventLog
@@ -163,7 +164,7 @@ async def serve_cmd(repo: str | None, branch: str, workers: int | None) -> int:
             )
         finally:
             await pool.close()
-    except (GitHubError, OSError, psycopg.OperationalError, PoolTimeout) as exc:
+    except (GitHubError, AgentError, OSError, psycopg.OperationalError, PoolTimeout) as exc:
         print(f"✗ {exc}")
         return 1
     finally:

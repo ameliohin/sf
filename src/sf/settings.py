@@ -25,6 +25,10 @@ class Settings(BaseModel):
     poll_idle_interval_s: int = Field(default=180, gt=0)
     database_url: str = "postgresql://sf:sf@127.0.0.1:5433/sf"  # docker-compose.yml
     workers: int = Field(default=2, gt=0)
+    sandbox: Literal["docker", "local"] = "docker"  # local: no isolation, dev only
+    agent_image: str = "sf-agent:latest"
+    claude_model: str = "sonnet"
+    claude_token_path: Path = Path("~/.config/sf/claude-token")  # from `claude setup-token`
     state_dir: Path = DEFAULT_STATE_DIR  # poll snapshots and the local event log
 
 
@@ -54,4 +58,5 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> Settings:
     settings = Settings.model_validate(data)
     settings.github_private_key_path = settings.github_private_key_path.expanduser()
     settings.state_dir = settings.state_dir.expanduser()
+    settings.claude_token_path = settings.claude_token_path.expanduser()
     return settings

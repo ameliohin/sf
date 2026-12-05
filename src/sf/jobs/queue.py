@@ -147,6 +147,12 @@ class JobQueue:
         )
         return status
 
+    async def counts(self) -> dict[str, int]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT status, count(*) AS n FROM jobs GROUP BY status")
+            rows = await cur.fetchall()
+        return {row["status"]: row["n"] for row in rows}
+
     async def get(self, job_id: int) -> Job | None:
         async with self.pool.connection() as conn:
             cur = await conn.execute("SELECT * FROM jobs WHERE id = %s", (job_id,))

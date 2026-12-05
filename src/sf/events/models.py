@@ -49,4 +49,5 @@ class Event(BaseModel):
         who = f" by {self.actor}" if self.actor else ""
         detail = self.payload.get("label") or self.payload.get("state") or ""
         detail = f" {detail}" if detail else ""
-        return f"{self.occurred_at:%H:%M:%S} {self.repo}{where} {self.kind}{detail}{who}"
+        at = self.occurred_at.astimezone()
+        return f"{at:%H:%M:%S} {self.repo}{where} {self.kind}{detail}{who}"

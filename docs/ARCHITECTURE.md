@@ -715,6 +715,10 @@ poll:
 
 If a probe returns changes, SF reads further pages until it reaches the last update time it already processed.
 
+ETags are tied to the token that made the request. The poller keeps its installation token for about 55 minutes, so a restart or a token refresh costs one counted cycle.
+
+**First cycle.** The poller records a baseline (ETags, watermarks, snapshots of open issues and PRs, the main SHA, seen review IDs) and emits nothing. History isn't replayed: the orchestrator is level-triggered and the reconciler reads current state.
+
 **Step 2, details for what changed or is still active:**
 
 | What | Endpoint | When |

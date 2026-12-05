@@ -19,6 +19,10 @@ import httpx
 import jwt
 from pydantic import BaseModel
 
+from sf.github.errors import GitHubAuthError, raise_for_status
+
+__all__ = ["API_HEADERS", "API_URL", "GitHubAppAuth", "GitHubAuthError"]
+
 API_URL = "https://api.github.com"
 API_HEADERS = {
     "Accept": "application/vnd.github+json",
@@ -28,10 +32,6 @@ API_HEADERS = {
 _JWT_BACKDATE_S = 60  # tolerate clock drift between us and GitHub
 _JWT_LIFETIME_S = 9 * 60  # GitHub allows at most 10 minutes
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
-
-
-class GitHubAuthError(RuntimeError):
-    pass
 
 
 class InstallationToken(BaseModel):
@@ -57,6 +57,11 @@ class GitHubAppAuth:
         self._clock = clock
         self._tokens: dict[int, InstallationToken] = {}
         self._lock = asyncio.Lock()
+
+    @property
+    def http(self) -> httpx.AsyncClient:
+        """The shared HTTP client (base URL and API headers already set)."""
+        return self._client
 
     @classmethod
     def from_key_file(cls, app_id: int, path: Path, **kwargs: Any) -> GitHubAppAuth:
@@ -95,7 +100,7 @@ class GitHubAppAuth:
         response = await self._client.get(
             "/installation/repositories", headers={"Authorization": f"Bearer {token}"}
         )
-        _raise_for_status(response)
+        raise_for_status(response, GitHubAuthError)
         return response.json()["repositories"]
 
     async def aclose(self) -> None:
@@ -105,18 +110,5 @@ class GitHubAppAuth:
         response = await self._client.request(
             method, url, headers={"Authorization": f"Bearer {self.app_jwt()}"}
         )
-        _raise_for_status(response)
+        raise_for_status(response, GitHubAuthError)
         return response.json()
-
-
-def _raise_for_status(response: httpx.Response) -> None:
-    if response.is_success:
-        return
-    try:
-        message = response.json().get("message", response.text)
-    except ValueError:
-        message = response.text
-    raise GitHubAuthError(
-        f"GitHub {response.request.method} {response.request.url.path} "
-        f"→ {response.status_code}: {message}"
-    )

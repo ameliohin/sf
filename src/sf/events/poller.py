@@ -1,0 +1,410 @@
+"""Polling event source (ARCHITECTURE.md §8.5).
+
+Each cycle:
+
+1. **Change detection.** Probes ask for the most recently updated issues, comments
+   and review comments, and for the main branch, sending the last ETag. A `304`
+   costs nothing. When a probe changed, pages are read until the watermark (the
+   newest `updated_at` already processed).
+2. **Details.** Reviews of open PRs, also with ETags.
+3. **Diff.** Responses are compared with the snapshot in `PollState`; differences
+   become `Event`s.
+
+The first cycle only records a baseline and emits nothing: the orchestrator is
+level-triggered and the reconciler reads current state, so history isn't replayed.
+Events can repeat across cycles (items updated in the watermark second); the
+event log drops them by id.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from sf.events.log import EventLog
+from sf.events.models import Event, EventKind
+from sf.github.client import GitHubClient
+from sf.github.errors import GitHubError
+
+log = logging.getLogger(__name__)
+
+_SORTED = {"sort": "updated", "direction": "desc"}
+PROBES: dict[str, tuple[str, dict[str, str]]] = {
+    "issues": ("/repos/{repo}/issues", {"state": "all", **_SORTED}),
+    "issue_comments": ("/repos/{repo}/issues/comments", _SORTED),
+    "review_comments": ("/repos/{repo}/pulls/comments", _SORTED),
+}
+ACTIVE_WINDOW = timedelta(minutes=5)
+
+
+class IssueSnapshot(BaseModel):
+    is_pr: bool
+    state: str
+    merged: bool = False
+    labels: list[str] = Field(default_factory=list)
+    content_hash: str = ""
+    updated_at: datetime
+
+
+class PollState(BaseModel):
+    repo: str
+    branch: str = "main"
+    baseline_at: datetime | None = None
+    etags: dict[str, str] = Field(default_factory=dict)
+    watermarks: dict[str, datetime] = Field(default_factory=dict)
+    issues: dict[int, IssueSnapshot] = Field(default_factory=dict)
+    branch_sha: str | None = None
+    reviews: dict[int, list[int]] = Field(default_factory=dict)  # open PR → seen review ids
+    last_event_at: datetime | None = None
+
+    @classmethod
+    def load(cls, path: Path, repo: str, branch: str = "main") -> PollState:
+        if path.exists():
+            state = cls.model_validate_json(path.read_text(encoding="utf-8"))
+            if state.repo == repo and state.branch == branch:
+                return state
+        return cls(repo=repo, branch=branch)
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(self.model_dump_json(indent=1), encoding="utf-8")
+        tmp.replace(path)
+
+    def open_prs(self) -> list[int]:
+        return sorted(n for n, s in self.issues.items() if s.is_pr and s.state == "open")
+
+
+def _ts(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def _login(obj: dict[str, Any] | None) -> str | None:
+    return obj.get("login") if obj else None
+
+
+def _snapshot(item: dict[str, Any]) -> IssueSnapshot:
+    pr = item.get("pull_request")
+    content = f"{item.get('title', '')}\0{item.get('body') or ''}"
+    return IssueSnapshot(
+        is_pr=pr is not None,
+        state=item["state"],
+        merged=bool(pr and pr.get("merged_at")),
+        labels=sorted(label["name"] for label in item.get("labels", [])),
+        content_hash=hashlib.sha256(content.encode()).hexdigest()[:16],
+        updated_at=_ts(item["updated_at"]) or datetime.now(UTC),
+    )
+
+
+class RepoPoller:
+    def __init__(
+        self,
+        gh: GitHubClient,
+        state: PollState,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.gh = gh
+        self.state = state
+        self.repo = state.repo
+        self._clock = clock
+
+    # ---- cycle -----------------------------------------------------------------
+
+    async def poll_once(self) -> list[Event]:
+        if self.state.baseline_at is None:
+            await self._baseline()
+            return []
+        events: list[Event] = []
+        events += await self._poll_issues()
+        events += await self._poll_comments("issue_comments")
+        events += await self._poll_comments("review_comments")
+        events += await self._poll_branch()
+        events += await self._poll_reviews()
+        if events:
+            self.state.last_event_at = self._clock()
+        return events
+
+    def is_active(self) -> bool:
+        """Poll at the short interval while PRs are open or something just happened."""
+        recent = self.state.last_event_at and self._clock() - self.state.last_event_at < (
+            ACTIVE_WINDOW
+        )
+        return bool(self.state.open_prs() or recent)
+
+    async def _baseline(self) -> None:
+        for item in await self.gh.get_all(f"/repos/{self.repo}/issues", params={"state": "open"}):
+            self.state.issues[item["number"]] = _snapshot(item)
+        for probe in PROBES:
+            for item in await self._changed(probe):
+                if probe == "issues":
+                    self.state.issues[item["number"]] = _snapshot(item)
+        await self._poll_branch()
+        for number in self.state.open_prs():
+            reviews = await self._reviews(number)
+            self.state.reviews[number] = [r["id"] for r in reviews or []]
+        self.state.baseline_at = self._clock()
+
+    # ---- change detection ------------------------------------------------------
+
+    async def _changed(self, probe: str) -> list[dict[str, Any]]:
+        """Items updated since the probe's watermark ([] on a 304)."""
+        path, params = PROBES[probe]
+        page = await self.gh.get(
+            path.format(repo=self.repo),
+            params={**params, "per_page": 100},
+            etag=self.state.etags.get(probe),
+        )
+        if page.not_modified:
+            return []
+        if page.etag:
+            self.state.etags[probe] = page.etag
+        mark = self.state.watermarks.get(probe)
+        items: list[dict[str, Any]] = []
+        while True:
+            for item in page.data:
+                updated = _ts(item["updated_at"])
+                if mark and updated and updated < mark:
+                    page.next_url = None
+                    break
+                items.append(item)
+            if not page.next_url or mark is None:  # the baseline reads one page only
+                break
+            page = await self.gh.get(page.next_url)
+        newest = [t for t in (_ts(i["updated_at"]) for i in items) if t]
+        if newest:
+            self.state.watermarks[probe] = max([*newest, *([mark] if mark else [])])
+        return items
+
+    # ---- issues and PRs --------------------------------------------------------
+
+    async def _poll_issues(self) -> list[Event]:
+        events: list[Event] = []
+        for item in reversed(await self._changed("issues")):  # oldest change first
+            number = item["number"]
+            new = _snapshot(item)
+            events += self._diff_issue(item, self.state.issues.get(number), new)
+            self.state.issues[number] = new
+            if not (new.is_pr and new.state == "open"):
+                self.state.reviews.pop(number, None)
+                self.state.etags.pop(f"reviews:{number}", None)
+        return events
+
+    def _diff_issue(
+        self, item: dict[str, Any], old: IssueSnapshot | None, new: IssueSnapshot
+    ) -> list[Event]:
+        number = item["number"]
+        stamp = item["updated_at"]
+        assert self.state.baseline_at is not None
+
+        def event(kind: EventKind, at: str | None, key: str = "", **payload: Any) -> Event:
+            return Event(
+                id=f"{self.repo}#{number}:{kind}:{key or stamp}",
+                kind=kind,
+                source="poll",
+                repo=self.repo,
+                number=number,
+                actor=payload.pop("actor", None),
+                occurred_at=_ts(at) or new.updated_at,
+                payload={"is_pr": new.is_pr, "title": item.get("title"), **payload},
+            )
+
+        events: list[Event] = []
+        if old is None:
+            created = _ts(item["created_at"])
+            if created and created < self.state.baseline_at:
+                return [event(EventKind.ISSUE_UPDATED, stamp, state=new.state, labels=new.labels)]
+            kind = EventKind.PR_OPENED if new.is_pr else EventKind.ISSUE_OPENED
+            actor = _login(item.get("user"))
+            events.append(event(kind, item["created_at"], "created", actor=actor))
+            old = IssueSnapshot(is_pr=new.is_pr, state="open", updated_at=new.updated_at)
+            old.content_hash = new.content_hash
+
+        if old.state == "open" and new.state == "closed":
+            if new.merged:
+                merged_at = item["pull_request"]["merged_at"]
+                events.append(event(EventKind.PR_MERGED, merged_at, merged_at))
+            else:
+                kind = EventKind.PR_CLOSED if new.is_pr else EventKind.ISSUE_CLOSED
+                events.append(
+                    event(kind, item.get("closed_at"), state_reason=item.get("state_reason"))
+                )
+        elif old.state == "closed" and new.state == "open":
+            kind = EventKind.PR_REOPENED if new.is_pr else EventKind.ISSUE_REOPENED
+            events.append(event(kind, stamp))
+        for label in sorted(set(new.labels) - set(old.labels)):
+            events.append(event(EventKind.LABEL_ADDED, stamp, f"{stamp}:+{label}", label=label))
+        for label in sorted(set(old.labels) - set(new.labels)):
+            events.append(event(EventKind.LABEL_REMOVED, stamp, f"{stamp}:-{label}", label=label))
+        if new.content_hash != old.content_hash:
+            events.append(event(EventKind.ISSUE_EDITED, stamp, f"{stamp}:edit"))
+        return events
+
+    # ---- comments --------------------------------------------------------------
+
+    async def _poll_comments(self, probe: str) -> list[Event]:
+        review = probe == "review_comments"
+        events = []
+        for item in reversed(await self._changed(probe)):
+            created = item["created_at"] == item["updated_at"]
+            if review:
+                kind = (
+                    EventKind.REVIEW_COMMENT_CREATED if created else EventKind.REVIEW_COMMENT_EDITED
+                )
+                number = int(item["pull_request_url"].rsplit("/", 1)[1])
+                extra = {
+                    "path": item.get("path"),
+                    "line": item.get("line"),
+                    "review_id": item.get("pull_request_review_id"),
+                    "in_reply_to_id": item.get("in_reply_to_id"),
+                }
+            else:
+                kind = EventKind.COMMENT_CREATED if created else EventKind.COMMENT_EDITED
+                number = int(item["issue_url"].rsplit("/", 1)[1])
+                extra = {}
+            key = f"{item['id']}" if created else f"{item['id']}:{item['updated_at']}"
+            events.append(
+                Event(
+                    id=f"{self.repo}:{kind}:{key}",
+                    kind=kind,
+                    source="poll",
+                    repo=self.repo,
+                    number=number,
+                    actor=_login(item.get("user")),
+                    occurred_at=_ts(item["updated_at"]) or self._clock(),
+                    payload={
+                        "comment_id": item["id"],
+                        "body": item.get("body") or "",
+                        "author_association": item.get("author_association"),
+                        "url": item.get("html_url"),
+                        **extra,
+                    },
+                )
+            )
+        return events
+
+    # ---- main branch -----------------------------------------------------------
+
+    async def _poll_branch(self) -> list[Event]:
+        branch = self.state.branch
+        page = await self.gh.get(
+            f"/repos/{self.repo}/branches/{branch}", etag=self.state.etags.get("branch")
+        )
+        if page.not_modified:
+            return []
+        if page.etag:
+            self.state.etags["branch"] = page.etag
+        commit = page.data["commit"]
+        before, after = self.state.branch_sha, commit["sha"]
+        self.state.branch_sha = after
+        if before is None or before == after:
+            return []
+        return [
+            Event(
+                id=f"{self.repo}:push:{branch}:{after}",
+                kind=EventKind.PUSH,
+                source="poll",
+                repo=self.repo,
+                actor=_login(commit.get("author")),
+                occurred_at=_ts(commit["commit"]["committer"]["date"]) or self._clock(),
+                payload={
+                    "branch": branch,
+                    "before": before,
+                    "after": after,
+                    "message": commit["commit"]["message"].split("\n", 1)[0],
+                },
+            )
+        ]
+
+    # ---- reviews ---------------------------------------------------------------
+
+    async def _reviews(self, number: int) -> list[dict[str, Any]] | None:
+        """Reviews of one PR, or None when unchanged since the last call."""
+        key = f"reviews:{number}"
+        page = await self.gh.get(
+            f"/repos/{self.repo}/pulls/{number}/reviews",
+            params={"per_page": 100},
+            etag=self.state.etags.get(key),
+        )
+        if page.not_modified:
+            return None
+        if page.etag:
+            self.state.etags[key] = page.etag
+        reviews = list(page.data)
+        while page.next_url:
+            page = await self.gh.get(page.next_url)
+            reviews.extend(page.data)
+        return reviews
+
+    async def _poll_reviews(self) -> list[Event]:
+        events = []
+        for number in self.state.open_prs():
+            reviews = await self._reviews(number)
+            if reviews is None:
+                continue
+            seen = set(self.state.reviews.get(number, []))
+            for review in reviews:
+                if review["id"] in seen or review.get("state") == "PENDING":
+                    continue
+                seen.add(review["id"])
+                events.append(
+                    Event(
+                        id=f"{self.repo}:review:{review['id']}",
+                        kind=EventKind.REVIEW_SUBMITTED,
+                        source="poll",
+                        repo=self.repo,
+                        number=number,
+                        actor=_login(review.get("user")),
+                        occurred_at=_ts(review.get("submitted_at")) or self._clock(),
+                        payload={
+                            "review_id": review["id"],
+                            "state": review["state"].lower(),
+                            "commit_id": review.get("commit_id"),
+                            "body": review.get("body") or "",
+                            "author_association": review.get("author_association"),
+                        },
+                    )
+                )
+            self.state.reviews[number] = sorted(seen)
+        return events
+
+
+async def run_poller(
+    poller: RepoPoller,
+    event_log: EventLog,
+    *,
+    active_interval_s: float,
+    idle_interval_s: float,
+    on_events: Callable[[list[Event]], Awaitable[None]] | None = None,
+    after_cycle: Callable[[], None] | None = None,
+    stop: asyncio.Event | None = None,
+    once: bool = False,
+) -> None:
+    """Poll forever (or once): new events go to the log, then to `on_events`."""
+    stop = stop or asyncio.Event()
+    while not stop.is_set():
+        interval = idle_interval_s
+        try:
+            new = await event_log.append(await poller.poll_once())
+            if new and on_events:
+                await on_events(new)
+            interval = active_interval_s if poller.is_active() else idle_interval_s
+        except GitHubError as exc:
+            log.warning("poll cycle failed: %s", exc)
+            rate = poller.gh.rate_limit
+            if exc.status in (403, 429) and rate and rate.remaining == 0:
+                interval = max(interval, (rate.reset_at - datetime.now(UTC)).total_seconds() + 1)
+        if after_cycle:
+            after_cycle()
+        if once:
+            return
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=interval)

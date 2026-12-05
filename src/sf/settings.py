@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 DEFAULT_ENV_FILE = Path("~/.config/sf/env")
 DEFAULT_KEY_PATH = Path("~/.config/sf/github-app.pem")
+DEFAULT_STATE_DIR = Path("~/.local/state/sf")
 
 
 class Settings(BaseModel):
@@ -22,6 +23,7 @@ class Settings(BaseModel):
     event_source: Literal["poll", "webhook", "both"] = "poll"
     poll_active_interval_s: int = Field(default=20, gt=0)
     poll_idle_interval_s: int = Field(default=180, gt=0)
+    state_dir: Path = DEFAULT_STATE_DIR  # poll snapshots and the local event log
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -47,6 +49,7 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> Settings:
         for name in Settings.model_fields
         if f"SF_{name.upper()}" in merged
     }
-    if "github_private_key_path" in data:
-        data["github_private_key_path"] = str(Path(data["github_private_key_path"]).expanduser())
-    return Settings.model_validate(data)
+    settings = Settings.model_validate(data)
+    settings.github_private_key_path = settings.github_private_key_path.expanduser()
+    settings.state_dir = settings.state_dir.expanduser()
+    return settings

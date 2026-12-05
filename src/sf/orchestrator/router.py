@@ -1,0 +1,61 @@
+"""Map events to jobs (ARCHITECTURE.md §8.2).
+
+Phase 0 only knows `/sf ping`. The feature and task state machines plug in here
+in Phase 1. Job keys derive from event ids, so an event routed twice (a restart,
+or a webhook and a poll of the same change) still makes one job.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from sf.events.models import Event, EventKind
+
+# Who may give the factory commands. Repo roles come later with the policy (§6.2).
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+@dataclass(frozen=True)
+class JobSpec:
+    kind: str
+    key: str
+    payload: dict[str, Any] = field(default_factory=dict)
+
+
+def parse_command(body: str) -> tuple[str, str] | None:
+    """`/sf <command> [args]` on the first non-blank line → (command, args)."""
+    for line in body.strip().splitlines()[:1]:
+        parts = line.strip().split(maxsplit=2)
+        if len(parts) >= 2 and parts[0] == "/sf":
+            return parts[1].lower(), parts[2] if len(parts) == 3 else ""
+    return None
+
+
+def route(event: Event) -> list[JobSpec]:
+    if event.kind != EventKind.COMMENT_CREATED:
+        return []
+    if not event.actor or event.actor.endswith("[bot]"):
+        return []  # never react to bots, including ourselves
+    if event.payload.get("author_association") not in TRUSTED_ASSOCIATIONS:
+        return []
+    command = parse_command(event.payload.get("body", ""))
+    if command is None:
+        return []
+    name, args = command
+    if name == "ping":
+        return [
+            JobSpec(
+                kind="ping",
+                key=f"ping:{event.id}",
+                payload={
+                    "repo": event.repo,
+                    "number": event.number,
+                    "comment_id": event.payload.get("comment_id"),
+                    "actor": event.actor,
+                    "args": args,
+                    "event_id": event.id,
+                },
+            )
+        ]
+    return []

@@ -12,8 +12,9 @@ Each cycle:
 
 The first cycle only records a baseline and emits nothing: the orchestrator is
 level-triggered and the reconciler reads current state, so history isn't replayed.
-Events can repeat across cycles (items updated in the watermark second); the
-event log drops them by id.
+Items updated in the same second as the watermark are re-read; `edges` remembers
+which of them were already processed, so they aren't emitted twice. The event log
+also drops repeats by id.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ class PollState(BaseModel):
     baseline_at: datetime | None = None
     etags: dict[str, str] = Field(default_factory=dict)
     watermarks: dict[str, datetime] = Field(default_factory=dict)
+    edges: dict[str, list[str]] = Field(default_factory=dict)  # "id@updated_at" at the mark
     issues: dict[int, IssueSnapshot] = Field(default_factory=dict)
     branch_sha: str | None = None
     reviews: dict[int, list[int]] = Field(default_factory=dict)  # open PR → seen review ids
@@ -85,6 +87,10 @@ class PollState(BaseModel):
 
 def _ts(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def _edge_key(item: dict[str, Any]) -> str:
+    return f"{item['id']}@{item['updated_at']}"
 
 
 def _login(obj: dict[str, Any] | None) -> str | None:
@@ -168,6 +174,7 @@ class RepoPoller:
         if page.etag:
             self.state.etags[probe] = page.etag
         mark = self.state.watermarks.get(probe)
+        edge = set(self.state.edges.get(probe, []))
         items: list[dict[str, Any]] = []
         while True:
             for item in page.data:
@@ -175,13 +182,20 @@ class RepoPoller:
                 if mark and updated and updated < mark:
                     page.next_url = None
                     break
+                if mark and updated == mark and _edge_key(item) in edge:
+                    continue  # processed in an earlier cycle
                 items.append(item)
             if not page.next_url or mark is None:  # the baseline reads one page only
                 break
             page = await self.gh.get(page.next_url)
-        newest = [t for t in (_ts(i["updated_at"]) for i in items) if t]
-        if newest:
-            self.state.watermarks[probe] = max([*newest, *([mark] if mark else [])])
+        stamps = [t for t in (_ts(i["updated_at"]) for i in items) if t]
+        if stamps:
+            new_mark: datetime = max([*stamps, mark] if mark else stamps)
+            at_mark = {_edge_key(i) for i in items if _ts(i["updated_at"]) == new_mark}
+            if new_mark == mark:
+                at_mark |= edge
+            self.state.watermarks[probe] = new_mark
+            self.state.edges[probe] = sorted(at_mark)
         return items
 
     # ---- issues and PRs --------------------------------------------------------
@@ -383,17 +397,27 @@ async def run_poller(
     *,
     active_interval_s: float,
     idle_interval_s: float,
+    on_polled: Callable[[list[Event]], Awaitable[None]] | None = None,
     on_events: Callable[[list[Event]], Awaitable[None]] | None = None,
-    after_cycle: Callable[[], None] | None = None,
+    after_cycle: Callable[[], Awaitable[None]] | None = None,
     stop: asyncio.Event | None = None,
     once: bool = False,
 ) -> None:
-    """Poll forever (or once): new events go to the log, then to `on_events`."""
+    """Poll forever (or once).
+
+    Every polled event goes to `on_polled` *before* the log, so a crash between
+    the two can't lose an event: the next cycle polls it again. `on_polled` must
+    therefore be idempotent (the job queue is, by key). Events new to the log then
+    go to `on_events`.
+    """
     stop = stop or asyncio.Event()
     while not stop.is_set():
         interval = idle_interval_s
         try:
-            new = await event_log.append(await poller.poll_once())
+            polled = await poller.poll_once()
+            if polled and on_polled:
+                await on_polled(polled)  # must be idempotent: may see repeats
+            new = await event_log.append(polled)
             if new and on_events:
                 await on_events(new)
             interval = active_interval_s if poller.is_active() else idle_interval_s
@@ -403,7 +427,7 @@ async def run_poller(
             if exc.status in (403, 429) and rate and rate.remaining == 0:
                 interval = max(interval, (rate.reset_at - datetime.now(UTC)).total_seconds() + 1)
         if after_cycle:
-            after_cycle()
+            await after_cycle()
         if once:
             return
         with contextlib.suppress(TimeoutError):

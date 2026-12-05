@@ -8,12 +8,19 @@ import logging
 import signal
 import sys
 
+import psycopg
+from psycopg_pool import PoolTimeout
+
+from sf.db import migrate, open_pool
+from sf.db.stores import PgEventLog
 from sf.events.log import JsonlEventLog
 from sf.events.models import Event
 from sf.events.poller import PollState, RepoPoller, run_poller
 from sf.github.auth import GitHubAppAuth
 from sf.github.client import GitHubClient
 from sf.github.errors import GitHubError
+from sf.jobs.queue import JobQueue
+from sf.server import serve
 from sf.settings import Settings, load_settings
 
 
@@ -53,6 +60,16 @@ async def github_check() -> int:
     return 0
 
 
+async def _resolve_repo(auth: GitHubAppAuth, installation_id: int, repo: str | None) -> str | None:
+    if repo:
+        return repo
+    repos = await auth.installation_repositories(installation_id)
+    if len(repos) != 1:
+        print("✗ the installation has several repos: pass --repo owner/name")
+        return None
+    return repos[0]["full_name"]
+
+
 async def poll(repo: str | None, branch: str, once: bool) -> int:
     """Poll one repo and print new events (ARCHITECTURE.md §8.5)."""
     settings = load_settings()
@@ -63,13 +80,9 @@ async def poll(repo: str | None, branch: str, once: bool) -> int:
     if auth is None:
         return 1
     try:
+        repo = await _resolve_repo(auth, settings.github_installation_id, repo)
         if repo is None:
-            repos = await auth.installation_repositories(settings.github_installation_id)
-            if len(repos) != 1:
-                print("✗ the installation has several repos: pass --repo owner/name")
-                return 1
-            repo = repos[0]["full_name"]
-        assert repo is not None
+            return 1
         gh = GitHubClient(auth, settings.github_installation_id)
         slug = repo.replace("/", "__")
         state_path = settings.state_dir / "poll" / f"{slug}.json"
@@ -85,7 +98,7 @@ async def poll(repo: str | None, branch: str, once: bool) -> int:
             for event in events:
                 print(event.summary(), flush=True)
 
-        def after_cycle() -> None:
+        async def after_cycle() -> None:
             state.save(state_path)
             rate = gh.rate_limit
             remaining = f", rate limit {rate.remaining}/{rate.limit}" if rate else ""
@@ -96,10 +109,7 @@ async def poll(repo: str | None, branch: str, once: bool) -> int:
                 remaining,
             )
 
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop.set)
+        stop = _stop_on_signals()
         await run_poller(
             poller,
             event_log,
@@ -118,6 +128,76 @@ async def poll(repo: str | None, branch: str, once: bool) -> int:
     return 0
 
 
+def _stop_on_signals() -> asyncio.Event:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    return stop
+
+
+async def serve_cmd(repo: str | None, branch: str, workers: int | None) -> int:
+    """Run the factory: poller, router and workers backed by Postgres."""
+    settings = load_settings()
+    if settings.github_installation_id is None:
+        print("✗ SF_GITHUB_INSTALLATION_ID is not set (see `sf github check`)")
+        return 1
+    auth = _auth(settings)
+    if auth is None:
+        return 1
+    try:
+        repo = await _resolve_repo(auth, settings.github_installation_id, repo)
+        if repo is None:
+            return 1
+        pool = await open_pool(settings.database_url)
+        try:
+            gh = GitHubClient(auth, settings.github_installation_id)
+            await serve(
+                settings,
+                pool,
+                gh,
+                repo,
+                branch=branch,
+                workers=workers or settings.workers,
+                stop=_stop_on_signals(),
+            )
+        finally:
+            await pool.close()
+    except (GitHubError, OSError, psycopg.OperationalError, PoolTimeout) as exc:
+        print(f"✗ {exc}")
+        return 1
+    finally:
+        await auth.aclose()
+    return 0
+
+
+async def db_cmd(action: str) -> int:
+    settings = load_settings()
+    try:
+        pool = await open_pool(settings.database_url)
+    except (psycopg.OperationalError, PoolTimeout) as exc:
+        print(f"✗ cannot connect to {settings.database_url}: {exc}")
+        print("  start it with `docker compose up -d`")
+        return 1
+    try:
+        if action == "migrate":
+            applied = await migrate(pool)
+            print("\n".join(f"✓ applied {name}" for name in applied) or "✓ up to date")
+        elif action == "jobs":
+            for job in reversed(await JobQueue(pool).list()):
+                error = (job.last_error or "").strip().splitlines()[-1:] or [""]
+                print(
+                    f"{job.id:>5} {job.kind:<10} {job.status:<8} "
+                    f"attempt {job.attempts}/{job.max_attempts} {job.key or ''} {error[0]}"
+                )
+        elif action == "events":
+            for event in await PgEventLog(pool).recent():
+                print(event.summary())
+    finally:
+        await pool.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sf", description="Software Factory")
     parser.add_argument("-v", "--verbose", action="store_true", help="log each poll cycle")
@@ -129,6 +209,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", help="owner/name (default: the installation's only repo)")
     p.add_argument("--branch", default="main")
     p.add_argument("--once", action="store_true", help="run one cycle and exit")
+    srv = sub.add_parser("serve", help="run the factory (poller, router, workers)")
+    srv.add_argument("--repo", help="owner/name (default: the installation's only repo)")
+    srv.add_argument("--branch", default="main")
+    srv.add_argument("--workers", type=int, help="number of workers (default: SF_WORKERS or 2)")
+    db = sub.add_parser("db", help="database commands")
+    db.add_argument("action", choices=["migrate"])
+    sub.add_parser("jobs", help="list recent jobs")
+    sub.add_parser("events", help="list recent events")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -141,6 +229,12 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(github_check())
     if args.command == "poll":
         return asyncio.run(poll(args.repo, args.branch, args.once))
+    if args.command == "serve":
+        return asyncio.run(serve_cmd(args.repo, args.branch, args.workers))
+    if args.command == "db":
+        return asyncio.run(db_cmd(args.action))
+    if args.command in ("jobs", "events"):
+        return asyncio.run(db_cmd(args.command))
     parser.error("unknown command")
     return 2
 

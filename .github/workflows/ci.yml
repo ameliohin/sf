@@ -8,6 +8,23 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: sf
+          POSTGRES_PASSWORD: sf
+          POSTGRES_DB: sf
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sf"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      SF_TEST_DATABASE_URL: postgresql://sf:sf@127.0.0.1:5432/sf
+      SF_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

@@ -134,3 +134,6 @@ def key_pair() -> tuple[str, str]:
         .decode()
     )
     return private, public
+
+
+from .db_fixtures import database_url, pool  # noqa: E402, F401  (fixtures)

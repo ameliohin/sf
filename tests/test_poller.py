@@ -35,6 +35,7 @@ class FakeGitHub:
     # data helpers
     def issue(self, number: int, minutes: int, *, pr: bool = False, **fields: Any) -> None:
         item = self.issues.get(number) or {
+            "id": 1000 + number,
             "number": number,
             "title": f"Issue {number}",
             "body": "",
@@ -239,3 +240,19 @@ async def test_memory_log_dedupes() -> None:
     log = MemoryEventLog()
     assert len(await log.append(events)) == 1
     assert await log.append(events) == []
+
+
+async def test_items_at_the_watermark_are_not_emitted_again() -> None:
+    fake = FakeGitHub()
+    fake.issue(1, 0)
+    fake.comment(10, 1, 2, "old, seen by the baseline")
+    poller = await baseline(fake)
+
+    fake.comment(11, 1, 2, "same second as the watermark, but new")
+    events = await poller.poll_once()
+    assert [e.payload["comment_id"] for e in events] == [11]
+
+    fake.comment(12, 1, 3, "later")
+    events = await poller.poll_once()
+    assert [e.payload["comment_id"] for e in events] == [12]
+    assert poller.state.edges["issue_comments"] == [f"12@{iso(3)}"]

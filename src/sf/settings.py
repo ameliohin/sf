@@ -23,6 +23,8 @@ class Settings(BaseModel):
     event_source: Literal["poll", "webhook", "both"] = "poll"
     poll_active_interval_s: int = Field(default=20, gt=0)
     poll_idle_interval_s: int = Field(default=180, gt=0)
+    database_url: str = "postgresql://sf:sf@127.0.0.1:5433/sf"  # docker-compose.yml
+    workers: int = Field(default=2, gt=0)
     state_dir: Path = DEFAULT_STATE_DIR  # poll snapshots and the local event log
 
 

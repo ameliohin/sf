@@ -15,7 +15,7 @@ from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.github.client import GitHubClient
 from sf.jobs.queue import Job, JobStatus
 from sf.models.config import AgentRole, Backend
-from sf.orchestrator.handlers import PingAnswer, make_handlers
+from sf.orchestrator.handlers import PingAnswer, make_handlers, strip_greeting
 from sf.sandbox import DockerSandbox, LocalSandbox, Mount
 from sf.workspace import RepoMirror
 
@@ -261,3 +261,9 @@ async def test_ping_handler_answers_once(tmp_path: Path, repo: Path) -> None:
     retry = job.model_copy(update={"attempts": 2})
     assert await handlers["ping"](retry) == {"comment_id": 1, "reused": True}
     assert len(agent.requests) == 1 and len(gh.comments) == 1  # no second run, no second reply
+
+
+def test_strip_greeting() -> None:
+    assert strip_greeting("@maintainer Software Factory works.") == "Software Factory works."
+    assert strip_greeting("Hi @ameliohin, here it is") == "here it is"
+    assert strip_greeting("Use `@app.get` in app.py") == "Use `@app.get` in app.py"

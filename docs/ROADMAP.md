@@ -15,7 +15,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 | 0.3 | GitHub App auth, event source, event log | ✅ Poller with ETags instead of webhooks (no public IP needed); `sf poll` |
 | 0.4 | Job queue and workers | ✅ Postgres `SKIP LOCKED`, leases, retries with backoff, dead jobs; `sf serve` |
 | 0.5 | Agent layer v0: `AgentBackend`, Claude adapter, Docker sandbox, transcripts | ✅ Local sandbox tested live; Docker sandbox waits for a `claude setup-token` token |
-| 0.6 | End-to-end: `/sf ping` → agent reads the repo → replies | ✅ Live on the playground with a synthetic trusted comment; a real comment from the owner is still to try |
+| 0.6 | End-to-end: `/sf ping` → agent reads the repo → replies | ✅ Real comment on the playground answered in 14 s for $0.002 |
 | 0.7 | Playground monorepo | ✅ `0rgMeliohin/sf-playground` (Python/uv, 3 packages), ruleset, CODEOWNERS, auto-merge |
 
 ## Phase 1: Planning flow

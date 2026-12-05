@@ -26,7 +26,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 |---|---|---|
 | 1.1 | `sf doctor` and `sf init`: check repo setup (§6.6), PR adding `.factory/` | ⬜ (`sf github check` exists) |
 | 1.2 | Policy and roles: loader, role resolver, solo mode | 🟡 Loader and validation done |
-| 1.3 | RepoGraph: uv workspace provider | ⬜ |
+| 1.3 | RepoGraph: uv workspace provider | ✅ uv workspace and top-level-directory fallback, CODEOWNERS, `sf repo graph` |
 | 1.4 | Feature state machine, labels, status block, reconciler v0 | 🟡 State machine, store with history, labels, status block, `/sf start`, `/sf cancel`, write-access check done; reconciler to do |
 | 1.5 | Triage and the `needs_info` loop | ⬜ |
 | 1.6 | Spec writer, `sf/validate` for specs, critic loop | 🟡 Spec parsing and validation done |

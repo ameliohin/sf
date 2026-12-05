@@ -611,6 +611,8 @@ class RepoGraph(Protocol):
     def test_command(self, pkgs: set[str]) -> list[str]: ...    # how to test only these
 ```
 
+Packages are identified by their repo-relative path (`apps/web`), the same id specs and plans use. Owners come from CODEOWNERS with GitHub's rules (last match wins). A package depends on another when one of its requirements names the other's distribution. `affected` returns the touched packages plus everything that depends on them; root build files (`pyproject.toml`, `uv.lock`) affect every package. A package counts as deployable if it lives under `services/` or `apps/`, unless its manifest sets `[tool.sf] deployable`.
+
 Each provider detects its workspace format: uv/Poetry workspaces, pnpm/npm workspaces, Nx, Turborepo, Bazel and Go modules. If none is found, the fallback treats each top-level directory as a package and uses CODEOWNERS for owners.
 
 **Uses:**

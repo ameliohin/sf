@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import signal
 import sys
+from pathlib import Path
 
 import psycopg
 from psycopg_pool import PoolTimeout
@@ -199,6 +201,24 @@ async def db_cmd(action: str) -> int:
     return 0
 
 
+def repo_graph_cmd(path: str, as_json: bool, changed: list[str] | None) -> int:
+    from sf.repo import GraphError, load_repo_graph
+
+    try:
+        graph = load_repo_graph(Path(path).expanduser().resolve())
+    except (GraphError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if changed is not None:
+        print("\n".join(sorted(graph.affected(changed))))
+    elif as_json:
+        print(json.dumps([p.model_dump() for p in graph.packages()], indent=2))
+    else:
+        print(graph.describe())
+        print(f"\nCODEOWNERS: {graph.codeowners.source or 'none'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sf", description="Software Factory")
     parser.add_argument("-v", "--verbose", action="store_true", help="log each poll cycle")
@@ -216,6 +236,14 @@ def main(argv: list[str] | None = None) -> int:
     srv.add_argument("--workers", type=int, help="number of workers (default: SF_WORKERS or 2)")
     db = sub.add_parser("db", help="database commands")
     db.add_argument("action", choices=["migrate"])
+    rp = sub.add_parser("repo", help="repo structure commands")
+    rp_sub = rp.add_subparsers(dest="repo_command", required=True)
+    rg = rp_sub.add_parser("graph", help="show the packages of a checkout")
+    rg.add_argument("path", nargs="?", default=".", help="checkout to read (default: .)")
+    rg.add_argument("--json", action="store_true", help="print packages as JSON")
+    rg.add_argument(
+        "--affected", nargs="*", metavar="PATH", help="print packages affected by these paths"
+    )
     sub.add_parser("jobs", help="list recent jobs")
     sub.add_parser("events", help="list recent events")
     args = parser.parse_args(argv)
@@ -234,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(serve_cmd(args.repo, args.branch, args.workers))
     if args.command == "db":
         return asyncio.run(db_cmd(args.action))
+    if args.command == "repo":
+        return repo_graph_cmd(args.path, args.json, args.affected)
     if args.command in ("jobs", "events"):
         return asyncio.run(db_cmd(args.command))
     parser.error("unknown command")

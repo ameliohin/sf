@@ -6,6 +6,9 @@ import asyncio
 import logging
 import time
 
+import psycopg
+from psycopg_pool import PoolTimeout
+
 from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.db import Pool, migrate
 from sf.db.stores import PgEventLog, PgPollStateStore
@@ -126,6 +129,7 @@ async def serve(
                 on_events=on_events,
                 after_cycle=after_cycle,
                 stop=stop,
+                transient=(psycopg.OperationalError, PoolTimeout),
             ),
             name="poller",
         ),

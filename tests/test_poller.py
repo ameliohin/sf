@@ -256,3 +256,72 @@ async def test_items_at_the_watermark_are_not_emitted_again() -> None:
     events = await poller.poll_once()
     assert [e.payload["comment_id"] for e in events] == [12]
     assert poller.state.edges["issue_comments"] == [f"12@{iso(3)}"]
+
+
+async def test_network_errors_fail_the_cycle_not_the_loop(monkeypatch: Any) -> None:
+    import asyncio
+
+    import httpx
+
+    import sf.events.poller as poller_mod
+
+    fake = FakeGitHub()
+    fake.issue(1, 0)
+    poller = await baseline(fake)
+    fake.comment(50, 1, 10, "/sf ping")
+
+    real_get, outages = fake.get, [2]
+
+    async def flaky_get(url: str, **kw: Any) -> Page:
+        if outages[0]:
+            outages[0] -= 1
+            raise httpx.ConnectTimeout("timed out")
+        return await real_get(url, **kw)
+
+    monkeypatch.setattr(fake, "get", flaky_get)
+    waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def record_wait(aw: Any, timeout: float) -> Any:
+        waits.append(timeout)
+        return await real_wait_for(aw, timeout=0)
+
+    monkeypatch.setattr(poller_mod.asyncio, "wait_for", record_wait)
+    stop, log, cycles = asyncio.Event(), MemoryEventLog(), [0]
+
+    async def after_cycle() -> None:
+        cycles[0] += 1
+        if cycles[0] == 3:
+            stop.set()
+
+    await run_poller(
+        poller, log, active_interval_s=1, idle_interval_s=10, after_cycle=after_cycle, stop=stop
+    )
+    assert waits == [10, 20, 1]  # backoff doubles while failing, resets on success
+    assert [e.kind for e in log.events] == [EventKind.COMMENT_CREATED]  # third cycle recovered
+
+
+async def test_a_cycle_that_fails_halfway_loses_nothing(monkeypatch: Any) -> None:
+    import httpx
+
+    fake = FakeGitHub()
+    fake.issue(1, 0)
+    poller = await baseline(fake)
+    fake.issue(1, 60, title="Renamed")
+    fake.comment(60, 1, 61, "/sf ping")
+
+    real_get, failed = fake.get, []
+
+    async def comments_time_out_once(url: str, **kw: Any) -> Page:
+        if url.endswith("/issues/comments") and not failed:
+            failed.append(url)
+            raise httpx.ReadTimeout("timed out")
+        return await real_get(url, **kw)
+
+    monkeypatch.setattr(fake, "get", comments_time_out_once)
+    log = MemoryEventLog()
+    await run_poller(poller, log, active_interval_s=1, idle_interval_s=1, once=True)
+    assert failed and log.events == []  # the issue probe had succeeded, but nothing stuck
+
+    await run_poller(poller, log, active_interval_s=1, idle_interval_s=1, once=True)
+    assert {e.kind for e in log.events} == {EventKind.ISSUE_EDITED, EventKind.COMMENT_CREATED}

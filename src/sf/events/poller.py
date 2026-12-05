@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field
 
 from sf.events.log import EventLog
@@ -36,6 +37,8 @@ from sf.github.client import GitHubClient
 from sf.github.errors import GitHubError
 
 log = logging.getLogger(__name__)
+
+MAX_BACKOFF_S = 300.0  # cap on the wait after repeated failed cycles
 
 _SORTED = {"sort": "updated", "direction": "desc"}
 PROBES: dict[str, tuple[str, dict[str, str]]] = {
@@ -402,8 +405,12 @@ async def run_poller(
     after_cycle: Callable[[], Awaitable[None]] | None = None,
     stop: asyncio.Event | None = None,
     once: bool = False,
+    transient: tuple[type[Exception], ...] = (),
 ) -> None:
     """Poll forever (or once).
+
+    GitHub errors, network errors and anything in `transient` (say, a database
+    blip) fail the cycle and back off; they never end the loop.
 
     Every polled event goes to `on_polled` *before* the log, so a crash between
     the two can't lose an event: the next cycle polls it again. `on_polled` must
@@ -411,8 +418,12 @@ async def run_poller(
     go to `on_events`.
     """
     stop = stop or asyncio.Event()
+    failures = 0
     while not stop.is_set():
         interval = idle_interval_s
+        # A cycle is all or nothing: if any step fails, the watermarks and ETags go
+        # back to where they were so the next cycle sees the same changes again.
+        before = poller.state.model_copy(deep=True)
         try:
             polled = await poller.poll_once()
             if polled and on_polled:
@@ -421,13 +432,25 @@ async def run_poller(
             if new and on_events:
                 await on_events(new)
             interval = active_interval_s if poller.is_active() else idle_interval_s
-        except GitHubError as exc:
-            log.warning("poll cycle failed: %s", exc)
+            failures = 0
+        except (GitHubError, httpx.TransportError, *transient) as exc:
+            # Network blips and GitHub errors fail the cycle, never the process.
+            poller.state = before
+            failures += 1
+            interval = min(idle_interval_s * 2 ** (failures - 1), MAX_BACKOFF_S)
+            log.warning(
+                "poll cycle failed (%d in a row, next try in %.0fs): %s",
+                failures, interval, f"{type(exc).__name__}: {exc}".rstrip(": "),
+            )  # fmt: skip
             rate = poller.gh.rate_limit
-            if exc.status in (403, 429) and rate and rate.remaining == 0:
+            status = getattr(exc, "status", None)
+            if status in (403, 429) and rate and rate.remaining == 0:
                 interval = max(interval, (rate.reset_at - datetime.now(UTC)).total_seconds() + 1)
         if after_cycle:
-            await after_cycle()
+            try:
+                await after_cycle()
+            except (httpx.TransportError, *transient) as exc:
+                log.warning("after-cycle hook failed: %s: %s", type(exc).__name__, exc)
         if once:
             return
         with contextlib.suppress(TimeoutError):

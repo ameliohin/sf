@@ -1,0 +1,202 @@
+"""The feature state machine (ARCHITECTURE.md §4.1) and its Postgres store.
+
+Transitions use optimistic concurrency: `UPDATE … WHERE state = <from>`. If two
+workers race, one wins and the other gets `TransitionConflict` and re-reads.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any
+
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel
+
+from sf.db import Pool
+
+
+class FeatureState(StrEnum):
+    TRIAGE = "triage"
+    NEEDS_INFO = "needs_info"
+    SPEC_DRAFTING = "spec_drafting"
+    SPEC_REVIEW = "spec_review"
+    SPEC_APPROVAL = "spec_approval"
+    DECOMPOSING = "decomposing"
+    PLAN_REVIEW = "plan_review"
+    PLAN_APPROVAL = "plan_approval"
+    IN_DELIVERY = "in_delivery"
+    VERIFYING = "verifying"
+    DONE = "done"
+    BLOCKED_HUMAN = "blocked_human"
+    CANCELLED = "cancelled"
+
+    @property
+    def label(self) -> str:
+        return f"sf:state/{self.value}"
+
+    @property
+    def display(self) -> str:
+        return self.value.replace("_", " ")
+
+
+S = FeatureState
+_DIAGRAM: dict[FeatureState, set[FeatureState]] = {
+    S.TRIAGE: {S.NEEDS_INFO, S.SPEC_DRAFTING},
+    S.NEEDS_INFO: {S.TRIAGE},
+    S.SPEC_DRAFTING: {S.SPEC_REVIEW},
+    S.SPEC_REVIEW: {S.SPEC_DRAFTING, S.SPEC_APPROVAL},
+    S.SPEC_APPROVAL: {S.SPEC_DRAFTING, S.DECOMPOSING},
+    S.DECOMPOSING: {S.PLAN_REVIEW},
+    S.PLAN_REVIEW: {S.DECOMPOSING, S.PLAN_APPROVAL},
+    S.PLAN_APPROVAL: {S.DECOMPOSING, S.IN_DELIVERY},
+    S.IN_DELIVERY: {S.SPEC_DRAFTING, S.DECOMPOSING, S.VERIFYING},
+    S.VERIFYING: {S.DECOMPOSING, S.DONE},
+    S.DONE: set(),
+    S.BLOCKED_HUMAN: set(),  # resumed by /sf retry into the state it was blocked in
+    S.CANCELLED: set(),
+}
+TERMINAL = frozenset({S.DONE, S.CANCELLED})
+ACTIVE_STATES = [s for s in FeatureState if s not in TERMINAL]
+
+
+def allowed(src: FeatureState, dst: FeatureState) -> bool:
+    """Diagram edges, plus: any non-terminal state may block or be cancelled."""
+    if dst in _DIAGRAM[src]:
+        return True
+    return src not in TERMINAL and dst in (S.BLOCKED_HUMAN, S.CANCELLED) and src != dst
+
+
+class InvalidTransition(ValueError):
+    pass
+
+
+class TransitionConflict(RuntimeError):
+    """The feature was not in the expected state any more (another worker moved it)."""
+
+
+class Feature(BaseModel):
+    repo: str
+    number: int
+    title: str
+    state: FeatureState
+    started_by: str | None = None
+    spec_version: int | None = None
+    plan_revision: int | None = None
+    cost_usd: Decimal = Decimal(0)
+    data: dict[str, Any] = {}
+    created_at: datetime
+    updated_at: datetime
+
+
+class Transition(BaseModel):
+    from_state: FeatureState | None
+    to_state: FeatureState
+    reason: str
+    actor: str | None
+    at: datetime
+
+
+class FeatureStore:
+    def __init__(self, pool: Pool) -> None:
+        self.pool = pool
+
+    async def get(self, repo: str, number: int) -> Feature | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features WHERE repo = %s AND number = %s", (repo, number)
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else None
+
+    async def create(
+        self, repo: str, number: int, title: str, *, actor: str | None, reason: str
+    ) -> Feature | None:
+        """Start tracking a feature in `triage`. None if it is already tracked."""
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "INSERT INTO features (repo, number, title, state, started_by)"
+                " VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING *",
+                (repo, number, title, S.TRIAGE.value, actor),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            await self._record(conn, repo, number, None, S.TRIAGE, reason, actor)
+        return Feature.model_validate(row)
+
+    async def restart(self, feature: Feature, *, actor: str | None, reason: str) -> Feature:
+        """A cancelled or finished feature started again goes back to `triage`."""
+        if feature.state not in TERMINAL:
+            raise InvalidTransition(f"#{feature.number} is active ({feature.state})")
+        return await self._move(feature, S.TRIAGE, actor=actor, reason=reason)
+
+    async def transition(
+        self,
+        feature: Feature,
+        to: FeatureState,
+        *,
+        reason: str,
+        actor: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> Feature:
+        if not allowed(feature.state, to):
+            raise InvalidTransition(f"#{feature.number}: {feature.state} → {to} is not allowed")
+        return await self._move(feature, to, actor=actor, reason=reason, data=data)
+
+    async def history(self, repo: str, number: int) -> list[Transition]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT from_state, to_state, reason, actor, at FROM feature_transitions"
+                " WHERE repo = %s AND number = %s ORDER BY id",
+                (repo, number),
+            )
+            rows = await cur.fetchall()
+        return [Transition.model_validate(row) for row in rows]
+
+    async def active(self, repo: str) -> list[Feature]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features WHERE repo = %s AND state = ANY(%s) ORDER BY number",
+                (repo, [s.value for s in ACTIVE_STATES]),
+            )
+            rows = await cur.fetchall()
+        return [Feature.model_validate(row) for row in rows]
+
+    async def _move(
+        self,
+        feature: Feature,
+        to: FeatureState,
+        *,
+        actor: str | None,
+        reason: str,
+        data: dict[str, Any] | None = None,
+    ) -> Feature:
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "UPDATE features SET state = %s, data = data || %s, updated_at = now()"
+                " WHERE repo = %s AND number = %s AND state = %s RETURNING *",
+                (to.value, Jsonb(data or {}), feature.repo, feature.number, feature.state.value),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise TransitionConflict(f"#{feature.number} is no longer in {feature.state}")
+            await self._record(conn, feature.repo, feature.number, feature.state, to, reason, actor)
+        return Feature.model_validate(row)
+
+    @staticmethod
+    async def _record(
+        conn: Any,
+        repo: str,
+        number: int,
+        src: FeatureState | None,
+        dst: FeatureState,
+        reason: str,
+        actor: str | None,
+    ) -> None:
+        await conn.execute(
+            "INSERT INTO feature_transitions (repo, number, from_state, to_state, reason, actor)"
+            " VALUES (%s, %s, %s, %s, %s, %s)",
+            (repo, number, src.value if src else None, dst.value, reason, actor),
+        )

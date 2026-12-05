@@ -12,6 +12,7 @@ from sf.github.client import GitHubClient
 from sf.jobs.queue import Job
 from sf.jobs.worker import Handler
 from sf.models.config import AgentRole
+from sf.orchestrator.planning import PlanningFlow
 from sf.workspace import RepoMirror
 
 PING_PROMPT = """\
@@ -46,6 +47,7 @@ def make_handlers(
     *,
     mirrors: dict[str, RepoMirror],
     agent: AgentBackend,
+    planning: PlanningFlow | None = None,
     budget_usd: float = 0.5,
 ) -> dict[str, Handler]:
     async def ping(job: Job) -> dict[str, Any]:
@@ -89,4 +91,7 @@ def make_handlers(
             "transcript": str(result.transcript_path),
         }
 
-    return {"ping": ping}
+    handlers: dict[str, Handler] = {"ping": ping}
+    if planning is not None:
+        handlers |= {"feature.start": planning.start, "feature.cancel": planning.cancel}
+    return handlers

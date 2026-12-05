@@ -1,0 +1,157 @@
+"""Planning flow: feature intake and GitHub mirroring (ARCHITECTURE.md §3, §4.1).
+
+Level-triggered: `advance` looks at the feature's current state and does whatever
+that state needs, so a retried or repeated job carries on where the last one
+stopped instead of starting over. Jobs it enqueues use keys derived from the
+state's entry time, so repeating `advance` never enqueues twice.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from datetime import UTC
+from typing import Any
+
+from sf.github.issues import Issues
+from sf.jobs.queue import Job, JobQueue
+from sf.orchestrator.feature import (
+    TERMINAL,
+    Feature,
+    FeatureState,
+    FeatureStore,
+    InvalidTransition,
+)
+
+log = logging.getLogger(__name__)
+
+S = FeatureState
+WAITING_ON_HUMAN = frozenset({S.NEEDS_INFO, S.SPEC_APPROVAL, S.PLAN_APPROVAL, S.BLOCKED_HUMAN})
+_DENIED_MARKER = "<!-- sf:artifact start-denied -->"
+
+
+def render_status(feature: Feature, last_step: str) -> str:
+    spec = f"v{feature.spec_version}" if feature.spec_version else "—"
+    plan = f"rev {feature.plan_revision}" if feature.plan_revision else "—"
+    started = f" · started by @{feature.started_by}" if feature.started_by else ""
+    updated = feature.updated_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return (
+        "<!-- sf:status -->\n"
+        f"**State:** {feature.state.display}\n"
+        f"**Spec:** {spec}\n"
+        f"**Plan:** {plan}\n"
+        "**Tasks:** —\n"
+        f"**Cost so far:** ${feature.cost_usd:.2f}\n\n"
+        f"<sub>Software Factory status, updated {updated}{started} · last step: {last_step}. "
+        "Edits inside this block are overwritten.</sub>\n"
+        "<!-- /sf:status -->"
+    )
+
+
+class PlanningFlow:
+    def __init__(
+        self, store: FeatureStore, queue: JobQueue, issues: Callable[[str], Issues]
+    ) -> None:
+        self.store = store
+        self.queue = queue
+        self.issues = issues
+
+    # ---- job handlers ----------------------------------------------------------------
+
+    async def start(self, job: Job) -> dict[str, Any]:
+        """`sf:feature` added, or `/sf start`: begin (or resume) planning a feature."""
+        p = job.payload
+        repo, number = p["repo"], p["number"]
+        issues = self.issues(repo)
+        issue = await issues.get(number)
+        if "pull_request" in issue:
+            return {"ignored": "pull request"}
+        if issue["state"] != "open":
+            return {"ignored": "issue is closed"}
+
+        actor = p.get("actor")
+        if p.get("via") == "label":
+            actor = await issues.labeled_by(number, "sf:feature")
+        if actor and actor.endswith("[bot]"):
+            return {"ignored": f"label added by {actor}"}  # e.g. our own, after /sf start
+        if not actor or not await issues.can_write(actor):
+            await self._deny_once(issues, number, actor)
+            return {"ignored": f"{actor or 'unknown'} can't start features"}
+
+        feature = await self.store.get(repo, number)
+        if feature is None:
+            feature = await self.store.create(
+                repo, number, issue["title"], actor=actor, reason=f"started by @{actor}"
+            ) or await self._must_get(repo, number)
+        elif feature.state in TERMINAL:
+            feature = await self.store.restart(
+                feature, actor=actor, reason=f"restarted by @{actor}"
+            )
+        if p.get("via") == "command":
+            await issues.add_labels(issue, ["sf:feature"])
+        feature = await self.advance(feature)
+        return {"state": feature.state.value}
+
+    async def cancel(self, job: Job) -> dict[str, Any]:
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state in TERMINAL:
+            return {"ignored": "not an active feature"}
+        feature = await self.store.transition(
+            feature, S.CANCELLED, reason=f"cancelled by @{p['actor']}", actor=p["actor"]
+        )
+        await self.sync(feature)
+        return {"state": feature.state.value}
+
+    # ---- the flow --------------------------------------------------------------------
+
+    async def advance(self, feature: Feature) -> Feature:
+        """Do what the current state needs, then mirror the result to GitHub."""
+        if feature.state == S.TRIAGE:
+            # Triage (clarity check, `needs_info`) is roadmap 1.5; until then every
+            # feature goes straight to drafting.
+            feature = await self.store.transition(
+                feature, S.SPEC_DRAFTING, reason="triage skipped (not built yet)"
+            )
+        if feature.state == S.SPEC_DRAFTING:
+            key = f"spec.draft:{feature.repo}#{feature.number}:{feature.updated_at.isoformat()}"
+            job_id = await self.queue.enqueue(
+                "spec.draft", {"repo": feature.repo, "number": feature.number}, key=key
+            )
+            if job_id:
+                log.info("feature #%s: spec.draft job %s", feature.number, job_id)
+        await self.sync(feature)
+        return feature
+
+    async def sync(self, feature: Feature) -> None:
+        """Make the issue's labels and status block match the database."""
+        issues = self.issues(feature.repo)
+        issue = await issues.get(feature.number)
+        history = await self.store.history(feature.repo, feature.number)
+        last_step = history[-1].reason if history else "—"
+        await issues.set_state_label(issue, feature.state.label)
+        if feature.state in WAITING_ON_HUMAN:
+            await issues.add_labels(issue, ["sf:human"])
+        else:
+            await issues.remove_label(issue, "sf:human")
+        await issues.set_status_block(issue, render_status(feature, last_step))
+
+    # ---- helpers ---------------------------------------------------------------------
+
+    async def _must_get(self, repo: str, number: int) -> Feature:
+        feature = await self.store.get(repo, number)
+        if feature is None:
+            raise InvalidTransition(f"{repo}#{number} vanished")
+        return feature
+
+    async def _deny_once(self, issues: Issues, number: int, actor: str | None) -> None:
+        comments = await issues.gh.get_all(f"/repos/{issues.repo}/issues/{number}/comments")
+        if any(_DENIED_MARKER in (c.get("body") or "") for c in comments):
+            return
+        who = f"@{actor}" if actor else "Whoever added the label"
+        await issues.comment(
+            number,
+            f"{who} can't start planning: only people with write access to this repository "
+            f"can. A maintainer can add the `sf:feature` label or comment `/sf start`.\n\n"
+            f"{_DENIED_MARKER}",
+        )

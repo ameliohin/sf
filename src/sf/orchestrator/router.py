@@ -34,6 +34,13 @@ def parse_command(body: str) -> tuple[str, str] | None:
 
 
 def route(event: Event) -> list[JobSpec]:
+    if (
+        event.kind == EventKind.LABEL_ADDED
+        and event.payload.get("label") == "sf:feature"
+        and not event.payload.get("is_pr")
+    ):
+        # Who added the label isn't in polled data: the handler checks it.
+        return [_feature_job("feature.start", event, via="label")]
     if event.kind != EventKind.COMMENT_CREATED:
         return []
     if not event.actor or event.actor.endswith("[bot]"):
@@ -44,6 +51,10 @@ def route(event: Event) -> list[JobSpec]:
     if command is None:
         return []
     name, args = command
+    if name == "start":
+        return [_feature_job("feature.start", event, via="command")]
+    if name == "cancel":
+        return [_feature_job("feature.cancel", event, via="command")]
     if name == "ping":
         return [
             JobSpec(
@@ -61,3 +72,17 @@ def route(event: Event) -> list[JobSpec]:
             )
         ]
     return []
+
+
+def _feature_job(kind: str, event: Event, *, via: str) -> JobSpec:
+    return JobSpec(
+        kind=kind,
+        key=f"{kind}:{event.id}",
+        payload={
+            "repo": event.repo,
+            "number": event.number,
+            "actor": event.actor if via == "command" else None,
+            "via": via,
+            "event_id": event.id,
+        },
+    )

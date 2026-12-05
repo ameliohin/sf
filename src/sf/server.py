@@ -12,9 +12,12 @@ from sf.db.stores import PgEventLog, PgPollStateStore
 from sf.events.models import Event
 from sf.events.poller import RepoPoller, run_poller
 from sf.github.client import GitHubClient
+from sf.github.issues import Issues
 from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
+from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
+from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.router import route
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
@@ -110,7 +113,8 @@ async def serve(
                 await queue.counts() or "{}",
             )
 
-    handlers = make_handlers(gh, mirrors=mirrors, agent=agent)
+    planning = PlanningFlow(FeatureStore(pool), queue, lambda r: Issues(gh, r))
+    handlers = make_handlers(gh, mirrors=mirrors, agent=agent, planning=planning)
     tasks = [
         asyncio.create_task(
             run_poller(

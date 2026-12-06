@@ -185,6 +185,8 @@ class FakeRepo:
         self.checks: dict[str, dict[str, Any]] = {}
         self.state, self.merged = "open", False
         self.gh = None
+        self.auto_merge_enabled = 0
+        self.disabled_by: str | None = None
 
     def pr(self) -> dict[str, Any]:
         return {
@@ -208,7 +210,11 @@ class FakeRepo:
         return self.pr()
 
     async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
+        self.auto_merge_enabled += 1
         return None
+
+    async def auto_merge_disabled_by(self, number: int) -> str | None:
+        return self.disabled_by
 
     async def pull(self, number: int) -> dict[str, Any]:
         return self.pr()
@@ -408,3 +414,20 @@ async def test_reconciler_queues_each_active_feature_once_per_window(pool: Pool)
     assert await reconcile_once(store, queue, REPO, window="w1") == 0  # same window
     assert await reconcile_once(store, queue, REPO, window="w2") == 2
     assert tick(1200.0, every_s=600) == "2"
+
+
+async def test_auto_merge_turned_off_by_github_is_turned_back_on(
+    at_approval: tuple[PlanningFlow, FakeRepo, ScriptedAgent],
+) -> None:
+    flow, fake, _ = at_approval  # auto-merge was enabled when the PR opened
+    enabled = fake.auto_merge_enabled
+    await flow.pr_review(job("pr.review", 20))
+    assert fake.auto_merge_enabled == enabled  # nobody turned it off: nothing to do
+
+    fake.disabled_by = "ameliohin"  # a person turned it off: leave it off
+    await flow.pr_review(job("pr.review", 20))
+    assert fake.auto_merge_enabled == enabled
+
+    fake.disabled_by = "orgmeliohin-software-factory[bot]"  # GitHub did, on close/reopen
+    await flow.pr_review(job("pr.review", 20))
+    assert fake.auto_merge_enabled == enabled + 1

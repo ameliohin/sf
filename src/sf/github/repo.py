@@ -192,6 +192,17 @@ class Repo:
                 f"{self.base}/pulls/{number}/requested_reviewers", {"reviewers": users}
             )
 
+    async def auto_merge_disabled_by(self, number: int) -> str | None:
+        """Who last turned auto-merge off, from the PR's timeline (None if nobody).
+
+        When GitHub turns it off itself (the PR was closed, the base changed), the
+        event's actor is whoever enabled it: for us, the App."""
+        events = await self.gh.get_all(f"{self.base}/issues/{number}/timeline")
+        for event in reversed(events):
+            if event.get("event") == "auto_merge_disabled":
+                return (event.get("actor") or {}).get("login")
+        return None
+
     async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
         """Turn on auto-merge: GitHub merges once every rule passes. SF never merges
         itself (§6.1). Returns an error message, or None on success."""

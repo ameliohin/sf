@@ -415,9 +415,9 @@ class PlanningFlow:
         if pr["state"] != "open":
             return {"ignored": "PR is not open"}
         info = feature.data[doc.pr_key]
-        if "auto_merge" not in info and pr.get("auto_merge") is None:
-            # Opened before auto-merge existed: try once, and remember the outcome.
+        if pr.get("auto_merge") is None and await self._auto_merge_lost(repo, pr, info):
             error = await repo.enable_auto_merge(pr["node_id"])
+            log.info("#%s: auto-merge re-enabled%s", pr["number"], f": {error}" if error else "")
             feature = await self.store.merge_data(
                 feature, {doc.pr_key: info | {"auto_merge": error or "enabled"}}
             )
@@ -472,6 +472,21 @@ class PlanningFlow:
         return result | {"state": feature.state.value, "revision_round": rounds}
 
     spec_pr_review = pr_review
+
+    @staticmethod
+    async def _auto_merge_lost(repo: Repo, pr: dict[str, Any], info: dict[str, Any]) -> bool:
+        """Whether auto-merge is off without a person having turned it off.
+
+        Opened before auto-merge existed: try once. Otherwise only when GitHub disabled
+        it itself (e.g. the PR was closed and reopened): a person who turned it off
+        meant it, and SF leaves it off.
+        """
+        if "auto_merge" not in info:
+            return True
+        if info["auto_merge"] != "enabled":
+            return False  # enabling failed before (e.g. not allowed in the repo)
+        by = await repo.auto_merge_disabled_by(pr["number"])
+        return by is not None and by.endswith("[bot]")
 
     async def _finish_approvals_check(
         self, feature: Feature, pr: dict[str, Any], kind: str = "spec"

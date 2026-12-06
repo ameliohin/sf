@@ -133,5 +133,13 @@ def make_handlers(
                 return await delivery.retry(job)
             return await planning_retry(job)
 
+        planning_review = handlers.get("pr.review")
+
+        async def pr_review(job: Job) -> dict[str, Any] | None:
+            if await delivery.owns_pr(job.payload["repo"], job.payload["number"]):
+                return await delivery.pr_review(job)
+            return await planning_review(job) if planning_review else {"ignored": "no handler"}
+
         handlers["pr.closed"], handlers["feature.retry"] = pr_closed, retry
+        handlers["pr.review"] = pr_review
     return handlers

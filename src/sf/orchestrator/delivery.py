@@ -22,7 +22,7 @@ from sf.github.repo import FileChange, Repo
 from sf.jobs.queue import Job, JobQueue
 from sf.models.plan import PlannedTask, TaskPlan
 from sf.orchestrator.feature import FeatureState, FeatureStore
-from sf.orchestrator.planning import PlanningFlow
+from sf.orchestrator.planning import ALREADY_MERGEABLE, PlanningFlow
 from sf.orchestrator.tasks import (
     BUSY,
     DONE,
@@ -32,6 +32,7 @@ from sf.orchestrator.tasks import (
 )
 from sf.pipelines.delivery.coder import Coder, CodeResult
 from sf.pipelines.planning.plan_md import parse_plan
+from sf.policy.approvals import latest_reviews
 from sf.repo.paths import overlap
 
 log = logging.getLogger(__name__)
@@ -132,6 +133,12 @@ class DeliveryFlow:
         """`task.schedule`: start ready tasks while path locks and limits allow."""
         repo = job.payload["repo"]
         busy = await self.tasks.in_states(repo, set(BUSY))
+        for t in busy:  # re-check PRs under review, in case an event was missed
+            if t.state == T.IN_REVIEW and t.pr:
+                await self.queue.enqueue(
+                    "pr.review", {"repo": repo, "number": t.pr},
+                    key=f"pr.review:{repo}#{t.pr}:{job.key or job.id}",
+                )  # fmt: skip
         locks = [(t, await self._planned(t)) for t in busy]
         started, waiting = [], {}
         for task in await self.tasks.in_states(repo, {T.READY}):
@@ -227,9 +234,14 @@ class DeliveryFlow:
                 title=f"{planned.title} (#{task.feature} {task.key})",
                 body=render_task_pr_body(task, planned, result),
             )
+        auto_merge = task.data.get("auto_merge")
+        if auto_merge is None and "node_id" in pr:
+            # GitHub merges once the ruleset's reviews and checks pass; SF never merges.
+            auto_merge = await repo.enable_auto_merge(pr["node_id"]) or "enabled"
         task = await self.tasks.move(
-            task, T.IN_REVIEW, pr=pr["number"], branch=branch, data={"feedback": None}
-        )
+            task, T.IN_REVIEW, pr=pr["number"], branch=branch,
+            data={"feedback": None, "auto_merge": auto_merge},
+        )  # fmt: skip
         await self.issues(task.repo).comment(
             task.issue_number,
             f"🛠️ Implemented in #{pr['number']}"
@@ -287,6 +299,49 @@ class DeliveryFlow:
 
     async def owns_pr(self, repo: str, pr: int) -> bool:
         return await self.tasks.by_pr(repo, pr) is not None
+
+    async def pr_review(self, job: Job) -> dict[str, Any]:
+        """`pr.review` on a task PR: make sure an approved PR gets merged.
+
+        Auto-merge is armed when the PR opens. If it is off (the PR predates it, or
+        was closed and reopened) GitHub won't arm it on a PR that is already
+        mergeable; then SF merges through the API, which enforces the same ruleset,
+        but only at a head commit a writer approved. Review loops are roadmap 2.4.
+        """
+        p = job.payload
+        task = await self.tasks.by_pr(p["repo"], p["number"])
+        if task is None or task.state != T.IN_REVIEW:
+            return {"ignored": f"task is {task.state if task else 'untracked'}"}
+        repo = self.repos(task.repo)
+        pr = await repo.pull(p["number"])
+        if pr["state"] != "open" or pr.get("auto_merge") is not None:
+            return {"ignored": "closed, or auto-merge is on"}
+        state = task.data.get("auto_merge")
+        if state not in (None, "enabled") and ALREADY_MERGEABLE not in state:
+            return {"ignored": f"auto-merge unavailable: {state}"}
+        if state == "enabled":
+            by = await repo.auto_merge_disabled_by(pr["number"])
+            if by is None or not by.endswith("[bot]"):
+                return {"ignored": "auto-merge was turned off by a person"}
+        error = await repo.enable_auto_merge(pr["node_id"])
+        if error and ALREADY_MERGEABLE in error:
+            head = pr["head"]["sha"]
+            issues = self.issues(task.repo)
+            approvers = [
+                u for u, r in latest_reviews(await repo.reviews(pr["number"])).items()
+                if r["state"] == "APPROVED" and r.get("commit_id") == head
+                and not u.endswith("[bot]") and await issues.can_write(u)
+            ]  # fmt: skip
+            if not approvers:
+                return {"waiting": "no approval of the head commit yet"}
+            error = await repo.merge(pr["number"], head)
+            log.info(
+                "task PR #%s merged via the API%s", pr["number"], f": {error}" if error else ""
+            )
+            if error is None:
+                return {"merged": True, "approvers": approvers}
+        await self.tasks.update(task, data={"auto_merge": error or "enabled"})
+        return {"auto_merge": error or "enabled"}
 
     async def pr_closed(self, job: Job) -> dict[str, Any]:
         """A task PR merged: the task is done and its dependents may start."""

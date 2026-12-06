@@ -175,9 +175,17 @@ class TaskRepo(PlanRepo):
     async def open_pull(self, **kw: Any) -> dict[str, Any]:
         if not kw["head"].startswith("sf/task-"):
             return await super().open_pull(**kw)
-        pr = {"number": 30 + len(self.pulls), "head": {"ref": kw["head"]}, **kw}
+        n = 30 + len(self.pulls)
+        pr = {**kw, "number": n, "head": {"ref": kw["head"], "sha": "t1"},
+              "node_id": f"PR_{n}", "state": "open"}  # fmt: skip
         self.pulls[kw["head"]] = pr
         return pr
+
+    async def pull(self, number: int) -> dict[str, Any]:
+        for pr in self.pulls.values():
+            if pr["number"] == number:
+                return pr
+        return await super().pull(number)
 
 
 class StubCoder:
@@ -333,3 +341,25 @@ async def test_path_locks_and_blocked_tasks(
     assert "comment `/sf retry`" in gh.comments[100][-1]["body"]
     retried = await delivery.retry(job("feature.retry", 100))
     assert retried == {"state": "ready"}
+
+
+async def test_task_prs_merge_on_approval(
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
+) -> None:
+    delivery, fake, coder = in_delivery
+    await run_delivery(delivery, pool, "task.schedule")
+    coder.results.append(done())
+    [coded] = await run_delivery(delivery, pool, "task.code")
+    assert fake.auto_merge_enabled >= 1  # armed when the PR opened
+    t1 = await TaskStore(pool).by_issue(REPO, 100)
+    assert t1 and t1.data["auto_merge"] == "enabled"
+
+    # Closed and reopened: GitHub turned auto-merge off, and the PR is already mergeable.
+    fake.disabled_by = "orgmeliohin-software-factory[bot]"
+    fake.enable_error = "Pull request Pull request is in clean status"
+    review = job("pr.review", coded["pr"])
+    assert await delivery.pr_review(review) == {"waiting": "no approval of the head commit yet"}
+    fake.reviews_.append({"id": 5, "user": {"login": "ameliohin"}, "state": "APPROVED",
+                          "commit_id": "t1"})  # fmt: skip
+    assert await delivery.pr_review(review) == {"merged": True, "approvers": ["ameliohin"]}
+    assert fake.merged_via_api == ["t1"]

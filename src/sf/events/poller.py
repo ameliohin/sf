@@ -211,7 +211,12 @@ class RepoPoller:
         for item in reversed(await self._changed("issues")):  # oldest change first
             number = item["number"]
             new = _snapshot(item)
-            events += self._diff_issue(item, self.state.issues.get(number), new)
+            old = self.state.issues.get(number)
+            if old and old.is_pr and old.state == "open" and new.state != "open":
+                # A review and the merge it allowed can land in one cycle: read the
+                # PR's reviews one last time, before it leaves the open set.
+                events += await self._new_reviews(number)
+            events += self._diff_issue(item, old, new)
             self.state.issues[number] = new
             if not (new.is_pr and new.state == "open"):
                 self.state.reviews.pop(number, None)
@@ -409,9 +414,13 @@ class RepoPoller:
     async def _poll_reviews(self) -> list[Event]:
         events = []
         for number in self.state.open_prs():
-            reviews = await self._reviews(number)
-            if reviews is None:
-                continue
+            events += await self._new_reviews(number)
+        return events
+
+    async def _new_reviews(self, number: int) -> list[Event]:
+        events: list[Event] = []
+        reviews = await self._reviews(number)
+        if reviews is not None:
             seen = set(self.state.reviews.get(number, []))
             for review in reviews:
                 if review["id"] in seen or review.get("state") == "PENDING":

@@ -93,13 +93,17 @@ class ApprovalsCheck:
         )
         return SpecGate(policy=policy, verdict=verdict, reviews=reviews)
 
-    async def report(self, repo_name: str, sha: str, verdict: Verdict) -> dict[str, Any]:
+    async def report(
+        self, repo_name: str, sha: str, verdict: Verdict, *, merged: bool = False
+    ) -> dict[str, Any]:
+        """Pending stays `in_progress`. Once the PR is merged the run must finish:
+        `neutral` records a merge the gate didn't allow (e.g. the check wasn't required)."""
+        conclusion = "success" if verdict.approved else ("neutral" if merged else None)
+        title = verdict.title()
+        if merged and not verdict.approved:
+            title = f"Merged without the factory's approval ({title[0].lower()}{title[1:]})"
         return await self.repos(repo_name).report_check_run(
-            name=CHECK_NAME,
-            sha=sha,
-            conclusion="success" if verdict.approved else None,
-            title=verdict.title(),
-            summary=verdict.summary(),
+            name=CHECK_NAME, sha=sha, conclusion=conclusion, title=title, summary=verdict.summary()
         )
 
     @staticmethod

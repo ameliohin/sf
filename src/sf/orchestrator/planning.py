@@ -319,6 +319,16 @@ class PlanningFlow:
         feature = await self.advance(feature)
         return result | {"state": feature.state.value, "revision_round": rounds}
 
+    async def _finish_approvals_check(self, feature: Feature, pr: dict[str, Any]) -> None:
+        """Leave `sf/approvals` finished on the merged commit, not pending forever."""
+        assert self.approvals is not None
+        try:
+            issue = await self.issues(feature.repo).get(feature.number)
+            gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue)
+            await self.approvals.report(feature.repo, pr["head"]["sha"], gate.verdict, merged=True)
+        except Exception:  # cosmetic: never block recording the merge
+            log.warning("couldn't finish %s on #%s", "sf/approvals", pr["number"], exc_info=True)
+
     async def spec_pr_closed(self, job: Job) -> dict[str, Any]:
         """`pr.closed`: a merged spec PR approves the spec; closed unmerged cancels."""
         assert self.repos is not None
@@ -353,6 +363,7 @@ class PlanningFlow:
             u for u, r in latest_reviews(await repo.reviews(p["number"])).items()
             if r["state"] == "APPROVED" and r.get("commit_id") == pr["head"]["sha"]
         )  # fmt: skip
+        await self._finish_approvals_check(feature, pr)
         version = feature.data["spec_draft"]["version"]
         feature = await self.store.set_spec_version(feature, version)
         feature = await self.store.transition(

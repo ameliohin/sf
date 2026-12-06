@@ -214,6 +214,25 @@ async def test_pr_reviews_merge_and_push() -> None:
     assert poller.state.open_prs() == [] and 5 not in poller.state.reviews
 
 
+async def test_review_that_lands_with_the_merge_is_not_lost() -> None:
+    # Approve → GitHub auto-merges within seconds: both show up in one cycle.
+    fake = FakeGitHub()
+    fake.issue(5, 0, pr=True)
+    fake.reviews[5] = []
+    poller = await baseline(fake)
+
+    fake.reviews[5] = [
+        {"id": 9, "state": "APPROVED", "user": {"login": "ameliohin"}, "commit_id": "abc"}
+    ]
+    fake.issue(5, 40, state="closed", merged_at=iso(40))
+    events = await poller.poll_once()
+    assert kinds(events) == [
+        (EventKind.REVIEW_SUBMITTED, 5, "approved"),
+        (EventKind.PR_MERGED, 5, None),
+    ]
+    assert 5 not in poller.state.reviews
+
+
 async def test_old_issue_first_seen_after_baseline_is_an_update() -> None:
     fake = FakeGitHub()
     fake.issue(7, -600, state="closed")

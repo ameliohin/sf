@@ -347,9 +347,23 @@ async def test_merge_approves_and_close_cancels(
     feature = await FeatureStore(pool).get(REPO, 3)
     assert feature and feature.spec_version == 1
     assert feature.data["spec_approved"]["approvers"] == ["ameliohin"]
+    assert fake.checks[fake.head]["conclusion"] == "success"  # finished, not left pending
     assert gh.labels_of(3) == ["sf:feature", "sf:state/decomposing"]
     assert any("Spec v1 is approved and merged" in c["body"] for c in gh.comments[3])
     assert "ignored" in await flow.spec_pr_closed(merged)  # repeat: nothing more
+
+
+async def test_merge_without_approval_finishes_the_check_as_neutral(
+    at_approval: tuple[PlanningFlow, FakeRepo, ScriptedAgent], pool: Pool
+) -> None:
+    flow, fake, _ = at_approval  # sf/approvals wasn't required: merged unapproved
+    fake.state, fake.merged = "closed", True
+    payload = {"repo": REPO, "number": 20, "merged": True}
+    result = await flow.spec_pr_closed(job("pr.closed", 20).model_copy(update={"payload": payload}))
+    assert result == {"state": "decomposing", "approvers": []}
+    check = fake.checks[fake.head]
+    assert check["conclusion"] == "neutral"
+    assert check["title"].startswith("Merged without the factory's approval (waiting for")
 
 
 async def test_closing_the_spec_pr_cancels_the_feature(

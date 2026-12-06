@@ -9,6 +9,7 @@ top-level directory.
 from __future__ import annotations
 
 import re
+import shlex
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
@@ -41,6 +42,7 @@ class RepoGraph(Protocol):
     def owners(self, path: str) -> list[str]: ...
     def affected(self, changed: Iterable[str]) -> set[str]: ...
     def test_command(self, pkgs: set[str]) -> list[str]: ...
+    def check_commands(self, files: list[str] | None = None) -> list[list[str]]: ...
     def describe(self) -> str: ...
 
 
@@ -120,6 +122,11 @@ class BaseGraph:
     def test_command(self, pkgs: set[str]) -> list[str]:
         raise NotImplementedError
 
+    def check_commands(self, files: list[str] | None = None) -> list[list[str]]:
+        """The repo's lint and format checks that CI runs besides the tests: over
+        `files` (repo-relative) when given, else over the whole repo."""
+        return []
+
     def describe(self) -> str:
         """A Markdown table of the packages, for agent prompts and comments."""
         lines = [
@@ -141,6 +148,8 @@ class BaseGraph:
 
 _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 UV_GLOBAL_FILES = frozenset({"pyproject.toml", "uv.lock", ".python-version"})
+RUFF_CONFIGS = ("ruff.toml", ".ruff.toml")
+PYTHON_SUFFIXES = (".py", ".pyi")
 
 
 def normalize(name: str) -> str:
@@ -225,6 +234,29 @@ class UvWorkspaceGraph(BaseGraph):
         if unknown:
             raise GraphError(f"unknown packages: {', '.join(sorted(unknown))}")
         return ["uv", "run", "pytest", *sorted(pkgs)] if pkgs else ["uv", "run", "pytest"]
+
+    def check_commands(self, files: list[str] | None = None) -> list[list[str]]:
+        """`[tool.sf] checks` in the root pyproject.toml (commands run over the whole
+        repo), else ruff's lint and format checks when the repo configures ruff."""
+        root = _read_toml(self.root / "pyproject.toml")
+        configured = root.get("tool", {}).get("sf", {}).get("checks")
+        if configured is not None:
+            return [shlex.split(c) for c in configured]
+        if "ruff" not in root.get("tool", {}) and not any(
+            (self.root / c).is_file() for c in RUFF_CONFIGS
+        ):
+            return []
+        if files is None:
+            targets: list[str] = []
+        else:
+            targets = sorted(f for f in files if f.endswith(PYTHON_SUFFIXES))
+            if not targets:
+                return []
+        # --force-exclude: files named explicitly still honour ruff's excludes.
+        return [
+            ["uv", "run", "ruff", "check", "--force-exclude", *targets],
+            ["uv", "run", "ruff", "format", "--check", "--force-exclude", *targets],
+        ]
 
 
 # ---- fallback --------------------------------------------------------------------------

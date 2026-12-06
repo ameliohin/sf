@@ -141,6 +141,28 @@ async def test_coder_retries_on_paths_and_tests_then_hands_over_the_change(repo:
     assert result.cost_usd == Decimal("1.2")
 
 
+async def test_coder_runs_the_repos_lint_checks_before_the_tests(repo: Path) -> None:
+    root = repo / "pyproject.toml"
+    root.write_text(root.read_text() + "[tool.ruff]\nline-length = 100\n")
+    git_repo(repo)
+    core = "packages/notes-core/src/core.py"
+    agent = EditingAgent({core: "x  =  1\n"}, {core: "x = 1\n"})
+    sandbox = ScriptedTests(0, 1, 0, 0, 0)  # lint ok, format fails; then all pass
+    coder = Coder(agent, cast(dict[str, RepoMirror], {REPO: GitMirror(repo)}), sandbox)
+    result = await coder.run(
+        REPO, feature=3, task=task("T1", "packages/notes-core"), spec_path="s.md", spec_text=spec()
+    )
+
+    assert result.status == "done" and result.attempts == 2
+    check = ["uv", "run", "ruff", "check", "--force-exclude", core]
+    fmt = ["uv", "run", "ruff", "format", "--check", "--force-exclude", core]
+    tests = ["uv", "run", "pytest", "apps/notes-cli", "packages/notes-core"]
+    assert sandbox.commands == [check, fmt, check, fmt, tests]
+    assert "the check `uv run ruff format --check" in result.problems[0]
+    assert "`uv run ruff check --force-exclude`" in agent.requests[0].prompt
+    assert [c.passed for c in result.checks] == [True, True]
+
+
 # ---- the flow --------------------------------------------------------------------------
 
 

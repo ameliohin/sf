@@ -3,7 +3,8 @@
 The agent edits a fresh working copy inside the isolated sandbox, with a shell to
 run the tests. It never commits or pushes. Afterwards SF reads the change from
 git (never from the agent), rejects files outside the task's `touches`, and runs
-the affected tests itself in the sandbox. Problems go back to the agent in the
+the repo's lint and format checks and the affected tests itself in the sandbox
+(what CI would reject never reaches a PR). Problems go back to the agent in the
 same working copy, up to `max_attempts` runs. SF then commits through the API.
 """
 
@@ -66,6 +67,8 @@ Rules:
   If the task can't be done within them, stop and say so (status `blocked`).
 - Write or update the tests listed above, and make them pass. Run them with:
   `{test_command}`. Leave `main` green: don't break other tests.
+- Your change must also pass the repo's lint and format checks, which CI runs:
+  {checks}.
 - Follow the style and patterns of the surrounding code. No unrelated refactoring.
 - Don't run git commands that change history or the index (no commit, add, stash,
   checkout, reset): SF reads your change from the working tree and commits it.
@@ -126,6 +129,7 @@ class CodeResult(BaseModel):
     attempts: int
     cost_usd: Decimal
     transcripts: list[str]
+    checks: list[TestResult] = []  # the lint and format checks of the last attempt
     files: dict[str, Any] = {}  # path → FileChange | None, when status is done
 
 
@@ -139,6 +143,14 @@ def _test_command(ws: Workspace, changed: list[str]) -> tuple[list[str] | None, 
         return graph.test_command(pkgs), None
     except GraphError as exc:
         return None, f"no test command: {exc}"
+
+
+def _check_commands(ws: Workspace, files: list[str] | None) -> list[list[str]]:
+    """The repo's lint and format checks (§7) over these files, or the whole repo."""
+    try:
+        return load_repo_graph(ws.path).check_commands(files)
+    except GraphError:
+        return []
 
 
 def _read_change(root: Path, path: str) -> FileChange | None:
@@ -193,6 +205,8 @@ class Coder:
                 spec_path=spec_path, spec=spec_text.strip(),
                 touches=", ".join(f"`{t}`" for t in task.touches),
                 test_command=" ".join(planned_cmd or ["(the repo's test runner)"]),
+                checks=", ".join(f"`{' '.join(c)}`" for c in _check_commands(ws, None))
+                or "none configured; keep to the style of the surrounding code",
             )  # fmt: skip
             if feedback:
                 prompt += FEEDBACK.format(feedback=feedback)
@@ -203,6 +217,7 @@ class Coder:
             out: CoderOutput | None = None
             changed: list[str] = []
             tests = TestResult(skipped="not run")
+            checks: list[TestResult] = []
             while attempt < self.max_attempts:
                 attempt += 1
                 text = prompt + (RETRY.format(problems="\n".join(f"- {p}" for p in problems))
@@ -238,6 +253,15 @@ class Coder:
                 changed = [f for f in await ws.changed_files() if not allowed(f, ARTIFACTS)]
                 problems = self._check(changed, task)
                 if not problems:
+                    checks = await self._run_checks(ws, changed)
+                    problems = [
+                        f"the check `{' '.join(c.command)}` failed (exit {c.exit_code}); fix "
+                        f"the code or apply the formatter. Output, last lines:\n\n```\n"
+                        f"{c.output}\n```"
+                        for c in checks
+                        if not c.passed
+                    ]
+                if not problems:
                     tests = await self._run_tests(ws, changed)
                     if not tests.passed:
                         problems = [
@@ -267,6 +291,7 @@ class Coder:
                 base_sha=ws.sha,
                 changed=changed,
                 tests=tests,
+                checks=checks,
                 problems=history,
                 attempts=attempt,
                 cost_usd=cost,
@@ -287,10 +312,17 @@ class Coder:
             ]
         return []
 
+    async def _run_checks(self, ws: Workspace, changed: list[str]) -> list[TestResult]:
+        present = [f for f in changed if (ws.path / f).is_file()]  # deleted files: nothing to lint
+        return [await self._exec(ws, c) for c in _check_commands(ws, present)]
+
     async def _run_tests(self, ws: Workspace, changed: list[str]) -> TestResult:
         command, skipped = _test_command(ws, changed)
         if command is None:
             return TestResult(skipped=skipped)
+        return await self._exec(ws, command)
+
+    async def _exec(self, ws: Workspace, command: list[str]) -> TestResult:
         result = await self.sandbox.exec(
             command, workdir=ws.path, mounts=ws.mounts(), timeout_s=self.test_timeout_s
         )

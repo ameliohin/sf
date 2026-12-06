@@ -149,6 +149,28 @@ def test_test_command_and_description(workspace: Path) -> None:
     )
 
 
+def test_check_commands(workspace: Path) -> None:
+    assert load_repo_graph(workspace).check_commands(["a.py"]) == []  # no ruff configured
+    root = workspace / "pyproject.toml"
+    root.write_text(root.read_text() + "[tool.ruff]\nline-length = 100\n")
+    graph = load_repo_graph(workspace)
+    assert graph.check_commands(["b.py", "README.md", "a.pyi"]) == [
+        ["uv", "run", "ruff", "check", "--force-exclude", "a.pyi", "b.py"],
+        ["uv", "run", "ruff", "format", "--check", "--force-exclude", "a.pyi", "b.py"],
+    ]
+    assert graph.check_commands(["README.md"]) == []
+    assert graph.check_commands() == [
+        ["uv", "run", "ruff", "check", "--force-exclude"],
+        ["uv", "run", "ruff", "format", "--check", "--force-exclude"],
+    ]
+    root.write_text(
+        root.read_text() + '[tool.sf]\nchecks = ["make lint", "npm run \'fmt check\'"]\n'
+    )
+    assert load_repo_graph(workspace).check_commands(["a.py"]) == [
+        ["make", "lint"], ["npm", "run", "fmt check"],
+    ]  # fmt: skip
+
+
 def test_spec_validation_uses_graph_paths(workspace: Path, spec_md: str) -> None:
     from sf.models.spec import parse_spec
 

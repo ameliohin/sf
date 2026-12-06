@@ -169,6 +169,29 @@ class Repo:
         data = await self.gh.download(f"{self.base}/actions/jobs/{job_id}/logs")
         return data.decode(errors="replace")
 
+    # ---- deployments -----------------------------------------------------------------
+
+    async def deployments(self, environment: str, *, per_page: int = 30) -> list[dict[str, Any]]:
+        """The newest deployments to an environment, newest first."""
+        page = await self.gh.get(
+            f"{self.base}/deployments", params={"environment": environment, "per_page": per_page}
+        )
+        return page.data
+
+    async def deployment_statuses(self, deployment_id: int) -> list[dict[str, Any]]:
+        """A deployment's statuses, newest first."""
+        page = await self.gh.get(
+            f"{self.base}/deployments/{deployment_id}/statuses", params={"per_page": 100}
+        )
+        return page.data
+
+    async def contains(self, sha: str, commit: str) -> bool:
+        """Whether `sha` is `commit` or one of its ancestors."""
+        if sha == commit:
+            return True
+        page = await self.gh.get(f"{self.base}/compare/{sha}...{commit}", params={"per_page": 1})
+        return page.data.get("status") in ("identical", "ahead")
+
     async def report_check_run(
         self,
         *,

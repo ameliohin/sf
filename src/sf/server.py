@@ -30,6 +30,7 @@ from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
 from sf.orchestrator.tasks import TaskStore
 from sf.pipelines.delivery.coder import Coder
+from sf.pipelines.delivery.deploys import DeployTracker
 from sf.pipelines.delivery.reviewer import Reviewer
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
@@ -153,6 +154,7 @@ async def serve(
             lambda r: Issues(gh, r), lambda r: Repo(gh, r), planning=planning,
             coder=Coder(agent, mirrors, agent.sandbox, budget_usd=settings.coder_budget_usd),
             reviewer=Reviewer(agent, mirrors, budget_usd=settings.reviewer_budget_usd),
+            deploys=DeployTracker(mirrors),
             max_parallel=settings.max_parallel_tasks,
         )  # fmt: skip
     else:

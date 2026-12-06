@@ -49,6 +49,8 @@ PROBES: dict[str, tuple[str, dict[str, str]]] = {
 ACTIVE_WINDOW = timedelta(minutes=5)
 OWN_CHECKS = "sf/"  # the factory's own check runs (sf/validate, sf/approvals, sf/review)
 FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+DEPLOYS_WATCHED = 30  # the newest deployments whose statuses are followed
+DEPLOY_FINAL = frozenset({"success", "failure", "error"})
 
 
 class IssueSnapshot(BaseModel):
@@ -72,6 +74,9 @@ class PollState(BaseModel):
     reviews: dict[int, list[int]] = Field(default_factory=dict)  # open PR → seen review ids
     pr_heads: dict[int, str] = Field(default_factory=dict)  # open PR → head commit
     checks: dict[int, str] = Field(default_factory=dict)  # open PR → "sha:conclusion" emitted
+    # Recent deployment → its latest status ("" none yet). None: not recorded yet, so the
+    # first look (the baseline, or an older state file) records without emitting.
+    deployments: dict[int, str] | None = None
     last_event_at: datetime | None = None
 
     @classmethod
@@ -144,6 +149,7 @@ class RepoPoller:
         events += await self._poll_pulls()
         events += await self._poll_reviews()
         events += await self._poll_checks()
+        events += await self._poll_deployments()
         if events:
             self.state.last_event_at = self._clock()
         return events
@@ -168,6 +174,7 @@ class RepoPoller:
             reviews = await self._reviews(number)
             self.state.reviews[number] = [r["id"] for r in reviews or []]
         await self._poll_checks()  # records what has finished; emits nothing yet
+        await self._poll_deployments()
         self.state.baseline_at = self._clock()
 
     # ---- change detection ------------------------------------------------------
@@ -512,6 +519,71 @@ class RepoPoller:
                     },
                 )
             )
+        return events
+
+    # ---- deployments ---------------------------------------------------------------
+
+    async def _poll_deployments(self) -> list[Event]:
+        """`deployment_finished` when one of the newest deployments gets its first
+        final status (success, failure or error). Running ones are re-checked every
+        cycle; ETags make the unchanged ones free."""
+        first = self.state.deployments is None
+        known = self.state.deployments or {}
+        page = await self.gh.get(
+            f"/repos/{self.repo}/deployments",
+            params={"per_page": DEPLOYS_WATCHED},
+            etag=self.state.etags.get("deployments"),
+        )
+        listed: dict[int, dict[str, Any]] = {}
+        if not page.not_modified:
+            if page.etag:
+                self.state.etags["deployments"] = page.etag
+            listed = {d["id"]: d for d in page.data}
+            known = {i: known.get(i, "") for i in listed}
+            for gone in set(self.state.deployments or {}) - set(known):
+                self.state.etags.pop(f"deploy:{gone}", None)
+        events: list[Event] = []
+        for dep_id, seen in known.items():
+            if seen in DEPLOY_FINAL:
+                continue
+            key = f"deploy:{dep_id}"
+            statuses = await self.gh.get(
+                f"/repos/{self.repo}/deployments/{dep_id}/statuses",
+                params={"per_page": 1},
+                etag=self.state.etags.get(key),
+            )
+            if statuses.not_modified:
+                continue
+            if statuses.etag:
+                self.state.etags[key] = statuses.etag
+            if not statuses.data:
+                continue
+            latest = statuses.data[0]
+            known[dep_id] = latest["state"]
+            if first or latest["state"] not in DEPLOY_FINAL:
+                continue
+            dep = (
+                listed.get(dep_id)
+                or (await self.gh.get(f"/repos/{self.repo}/deployments/{dep_id}")).data
+            )
+            events.append(
+                Event(
+                    id=f"{self.repo}:deployment:{dep_id}:{latest['state']}",
+                    kind=EventKind.DEPLOYMENT_FINISHED,
+                    source="poll",
+                    repo=self.repo,
+                    actor=_login(dep.get("creator")),
+                    occurred_at=_ts(latest.get("created_at")) or self._clock(),
+                    payload={
+                        "deployment": dep_id,
+                        "environment": dep.get("environment"),
+                        "sha": dep.get("sha"),
+                        "state": latest["state"],
+                        "url": latest.get("environment_url") or latest.get("log_url"),
+                    },
+                )
+            )
+        self.state.deployments = known
         return events
 
 

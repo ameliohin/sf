@@ -17,11 +17,12 @@ from sf.github.client import Page
 from sf.github.repo import FileChange, Repo
 from sf.jobs.queue import JobQueue
 from sf.models.config import Backend
-from sf.orchestrator.delivery import JOB_TRAILER, DeliveryFlow, TaskRunStore
+from sf.orchestrator.delivery import JOB_TRAILER, DeliveryFlow, TaskRunStore, delivered
 from sf.orchestrator.feature import FeatureState, FeatureStore
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.tasks import TaskState, TaskStore
 from sf.pipelines.delivery.coder import Coder, CodeResult, CoderOutput, TestResult
+from sf.pipelines.delivery.deploys import DeployTracker
 from sf.pipelines.delivery.reviewer import Finding, Reviewer, ReviewResult
 from sf.repo.paths import allowed, matches, overlap
 from sf.sandbox import ExecResult, Mount
@@ -304,7 +305,8 @@ async def in_delivery(
 async def run_delivery(d: DeliveryFlow, pool: Pool, kind: str) -> list[dict[str, Any]]:
     queue, results = JobQueue(pool), []
     handlers = {"task.schedule": d.schedule, "task.code": d.code, "task.review": d.review,
-                "pr.review": d.pr_review, "feature.retry": d.retry}  # fmt: skip
+                "pr.review": d.pr_review, "feature.retry": d.retry,
+                "task.deployments": d.deployments}  # fmt: skip
     while claimed := await queue.claim("w", kinds=[kind]):
         results.append(await handlers[kind](claimed))
         await queue.complete(claimed, "w", results[-1])
@@ -352,7 +354,7 @@ async def test_task_goes_from_ready_to_merged_and_unblocks_its_dependent(
 
     # Merged: T1 done, T2 ready and scheduled next.
     result = await delivery.pr_closed(merged_job(30))
-    assert result == {"state": "merged", "unblocked": [101]}
+    assert result == {"state": "merged", "unblocked": [101], "deploy_targets": []}
     assert gh.labels_of(101) == ["sf:state/ready", "sf:task"]
     [scheduled] = await run_delivery(delivery, pool, "task.schedule")
     assert scheduled["started"] == [101]
@@ -643,3 +645,73 @@ async def test_reviewer_keeps_inline_comments_on_diff_lines_and_decides_the_verd
     body = render_review(result, marker="<!-- m -->")
     assert "1 blocking issue**" in body and "`packages/notes-core/src/core.py:99`" in body
     assert render_feedback(result).endswith(f"- {CORE}:99: Off-by-one in the loop")
+
+
+class StubDeploys(DeployTracker):
+    """Real deployment matching; every change targets `staging`."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+
+    async def targets(self, repo: str, sha: str, changed: list[str]) -> list[str]:
+        return ["staging"]
+
+
+def deployment(dep_id: int, sha: str, at: str, *statuses: dict[str, Any]) -> dict[str, Any]:
+    return {"id": dep_id, "sha": sha, "created_at": at, "statuses": list(statuses)}
+
+
+async def test_merged_task_is_deployed_when_its_environments_have_it(
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool, gh: Any
+) -> None:
+    delivery, fake, coder = in_delivery
+    delivery.deploys = StubDeploys()
+    deps: list[dict[str, Any]] = []  # newest first
+    ancestors = {"m1": {"m1", "m2", "m3"}}
+
+    async def deployments(environment: str, **_: Any) -> list[dict[str, Any]]:
+        assert environment == "staging"
+        return deps
+
+    async def deployment_statuses(dep_id: int) -> list[dict[str, Any]]:
+        return next(d["statuses"] for d in deps if d["id"] == dep_id)
+
+    async def contains(sha: str, commit: str) -> bool:
+        return commit in ancestors.get(sha, {sha})
+
+    fake.__dict__.update(deployments=deployments, deployment_statuses=deployment_statuses,
+                         contains=contains)  # fmt: skip
+    tasks = TaskStore(pool)
+    await run_delivery(delivery, pool, "task.schedule")
+    coder.results.append(done())
+    [coded] = await run_delivery(delivery, pool, "task.code")
+    fake.pulls["sf/task-100"].update(merge_commit_sha="m1", merged_at="2026-12-06T12:00:00Z")
+
+    result = await delivery.pr_closed(merged_job(coded["pr"]))
+    assert result["state"] == "merged" and result["deploy_targets"] == ["staging"]
+    assert result["unblocked"] == [101]  # dependents start on merge, not on deploy
+    assert "**Deploys:** `staging` ⏳" in gh.issues[100]["body"]
+    [checked] = await run_delivery(delivery, pool, "task.deployments")
+    assert checked == {"tasks": {"T1": {"staging": "waiting"}}}
+
+    # A deploy from before the merge doesn't count; a later one that failed is reported once.
+    deps[:0] = [deployment(2, "m2", "2026-12-06T12:05:00Z", {"state": "failure"}),
+                deployment(1, "m0", "2026-12-06T11:00:00Z", {"state": "success"})]  # fmt: skip
+    for jid in (1, 2):
+        checked = await delivery.deployments(as_job("task.deployments", 0, jid))
+        assert checked == {"tasks": {"T1": {"staging": "failure"}}}
+    assert sum("❌ The deployment" in c["body"] for c in gh.comments[100]) == 1
+    assert "**Deploys:** `staging` ❌" in gh.issues[100]["body"]
+
+    # The next deploy succeeds: it carries the merge, so the task is deployed.
+    url = "https://staging.example.test"
+    success = {"state": "success", "environment_url": url}
+    deps.insert(0, deployment(3, "m3", "2026-12-06T12:10:00Z", {"state": "inactive"}, success))
+    checked = await delivery.deployments(as_job("task.deployments", 0, 3))
+    assert checked == {"tasks": {"T1": {"staging": "success"}}}
+    t1 = await tasks.by_issue(REPO, 100)
+    assert t1 and t1.state == T.DEPLOYED and delivered(t1)
+    assert gh.comments[100][-1]["body"] == f"🚀 Deployed to [staging]({url})."
+    assert gh.labels_of(100) == ["sf:state/deployed", "sf:task"]
+    assert f"**Deploys:** [staging]({url}) ✅" in gh.issues[100]["body"]
+    assert await delivery.deployments(as_job("task.deployments", 0, 4)) == {"tasks": {}}

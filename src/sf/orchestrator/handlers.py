@@ -123,6 +123,8 @@ def make_handlers(
             handlers["task.code"] = delivery.code
         if delivery.reviewer is not None:
             handlers["task.review"] = delivery.review
+        if delivery.deploys is not None:
+            handlers["task.deployments"] = delivery.deployments
         planning_closed, planning_retry = handlers["pr.closed"], handlers["feature.retry"]
 
         async def pr_closed(job: Job) -> dict[str, Any] | None:

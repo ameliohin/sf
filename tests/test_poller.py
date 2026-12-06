@@ -29,6 +29,7 @@ class FakeGitHub:
         self.reviews: dict[int, list[dict[str, Any]]] = {}
         self.sha = "sha0"
         self.check_runs: dict[str, list[dict[str, Any]]] = {}  # head sha → runs
+        self.deployments: list[dict[str, Any]] = []  # newest first, with their "statuses"
         self.counted = 0
         self.not_modified = 0
         self.rate_limit = None
@@ -124,6 +125,14 @@ class FakeGitHub:
             return self.reviews.get(int(url.split("/")[-2]), [])
         if url.startswith(f"{base}/commits/") and url.endswith("/check-runs"):
             return {"check_runs": self.check_runs.get(url.split("/")[-2], [])}
+        if url == f"{base}/deployments":
+            return [{k: v for k, v in d.items() if k != "statuses"} for d in self.deployments]
+        if url.startswith(f"{base}/deployments/") and url.endswith("/statuses"):
+            dep_id = int(url.split("/")[-2])
+            return next(d["statuses"] for d in self.deployments if d["id"] == dep_id)
+        if url.startswith(f"{base}/deployments/"):
+            dep = next(d for d in self.deployments if d["id"] == int(url.split("/")[-1]))
+            return {k: v for k, v in dep.items() if k != "statuses"}
         raise AssertionError(f"unexpected GET {url}")
 
 
@@ -153,8 +162,8 @@ async def test_baseline_emits_nothing_and_quiet_cycle_costs_nothing() -> None:
     counted = fake.counted
     assert await poller.poll_once() == []
     assert fake.counted == counted  # every probe answered 304
-    # issues, 2 comment probes, branch, pulls, and PR 2's reviews and check runs
-    assert fake.not_modified == 7
+    # issues, 2 comment probes, branch, pulls, PR 2's reviews and check runs, deployments
+    assert fake.not_modified == 8
 
 
 async def test_labels_comments_and_new_issue() -> None:
@@ -407,3 +416,43 @@ async def test_ci_outcome_on_a_pr_head_is_reported_once() -> None:
     fake.check_runs["b2"] = [run("ci"), run("lint", conclusion="cancelled")]
     kinds = [(e.kind, e.payload.get("state")) for e in await poller.poll_once()]
     assert (EventKind.CHECKS_COMPLETED, "success") in kinds
+
+
+def deploy(dep_id: int, *states: str) -> dict[str, Any]:
+    statuses = [{"state": st, "created_at": iso(60), "environment_url": "https://stg.test"}
+                for st in reversed(states)]  # fmt: skip
+    return {"id": dep_id, "sha": f"m{dep_id}", "environment": "staging",
+            "creator": {"login": "github-actions[bot]"}, "statuses": statuses}  # fmt: skip
+
+
+async def test_finished_deployments_are_reported_once() -> None:
+    fake = FakeGitHub()
+    fake.deployments = [deploy(1, "success")]  # old: recorded by the baseline, not replayed
+    poller = await baseline(fake)
+    assert poller.state.deployments == {1: "success"}
+
+    fake.deployments.insert(0, deploy(2, "queued"))
+    assert await poller.poll_once() == []  # running: no event yet
+    fake.deployments[0] = deploy(2, "queued", "in_progress", "success")
+    events = await poller.poll_once()
+    assert [(e.kind, e.payload["deployment"], e.payload["environment"], e.payload["sha"],
+             e.payload["state"], e.payload["url"]) for e in events] == [
+        (EventKind.DEPLOYMENT_FINISHED, 2, "staging", "m2", "success", "https://stg.test")
+    ]  # fmt: skip
+    assert events[0].actor == "github-actions[bot]"
+    assert await poller.poll_once() == []  # once
+
+    fake.deployments.insert(0, deploy(3, "failure"))  # finished within one cycle
+    assert [e.payload["state"] for e in await poller.poll_once()] == ["failure"]
+    fake.deployments = fake.deployments[:1]  # older ones fall off the list: forgotten
+    await poller.poll_once()
+    assert poller.state.deployments == {3: "failure"}
+
+
+async def test_a_state_file_from_before_deployments_does_not_replay_them() -> None:
+    fake = FakeGitHub()
+    poller = await baseline(fake)
+    poller.state.deployments = None  # as loaded from an older state file
+    fake.deployments = [deploy(1, "success")]
+    assert await poller.poll_once() == []
+    assert poller.state.deployments == {1: "success"}

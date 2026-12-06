@@ -481,6 +481,8 @@ def test_human_review_reasons_for_a_task_pr() -> None:
 def test_review_check_events_route_to_pr_review() -> None:
     [r] = route(event(EventKind.CHECKS_COMPLETED, is_pr=True, head_sha="h", state="failure"))
     assert r.kind == "pr.review" and r.payload == {"repo": REPO, "number": 7}
+    [d] = route(event(EventKind.DEPLOYMENT_FINISHED, deployment=4, state="success"))
+    assert d.kind == "task.deployments" and d.payload == {"repo": REPO}
 
 
 async def test_code_gate_needs_the_agent_and_humans_only_when_the_policy_says(

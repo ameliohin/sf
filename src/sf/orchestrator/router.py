@@ -65,6 +65,15 @@ def route(event: Event) -> list[JobSpec]:
                 payload={"repo": event.repo, "number": event.number},
             )
         ]
+    if event.kind == EventKind.DEPLOYMENT_FINISHED:
+        # The repo's CD finished a deployment: merged tasks it carries may be deployed.
+        return [
+            JobSpec(
+                kind="task.deployments",
+                key=f"task.deployments:{event.id}",
+                payload={"repo": event.repo},
+            )
+        ]
     if event.kind == EventKind.REVIEW_SUBMITTED:
         return [
             JobSpec(

@@ -224,8 +224,10 @@ A task cancelled by re-planning is closed as "not planned".
   - After `limits.max_review_rounds` rounds SF stops sending the task back and labels it `sf:human`.
     - A human can fix the branch, approve the PR (which stands in for the reviewer agent), or comment `/sf retry` for more rounds.
 - **merged:**
-  - SF watches the GitHub Deployments API and workflow runs.
-  - A task is `deployed` when every environment in its `deploy_targets` reports success.
+  - SF watches the GitHub Deployments API (GitHub Actions reports there when a job names an `environment`).
+  - A task's `deploy_targets` are the environments of the packages its change affects (`[tool.sf] deploy_targets` in each package's manifest), read at the merge commit.
+  - A task is `deployed` when every target has a successful deployment of a commit that contains the task's merge commit. A later deploy carries earlier merges too.
+  - A failed deployment is reported on the task issue once; the task stays `merged` until a later deployment succeeds.
   - If no CD applies to the task, `merged` counts as final.
 - **spec_change_requested:**
   - Raised by the coder agent through structured output (`{"status": "spec_problem", "reason": …}`), or by a human with a command.
@@ -619,7 +621,7 @@ class RepoGraph(Protocol):
     def test_command(self, pkgs: set[str]) -> list[str]: ...    # how to test only these
 ```
 
-Packages are identified by their repo-relative path (`apps/web`), the same id specs and plans use. Owners come from CODEOWNERS with GitHub's rules (last match wins). A package depends on another when one of its requirements names the other's distribution. `affected` returns the touched packages plus everything that depends on them; root build files (`pyproject.toml`, `uv.lock`) affect every package. A package counts as deployable if it lives under `services/` or `apps/`, unless its manifest sets `[tool.sf] deployable`.
+Packages are identified by their repo-relative path (`apps/web`), the same id specs and plans use. Owners come from CODEOWNERS with GitHub's rules (last match wins). A package depends on another when one of its requirements names the other's distribution. `affected` returns the touched packages plus everything that depends on them; root build files (`pyproject.toml`, `uv.lock`) affect every package. A package counts as deployable if it lives under `services/` or `apps/`, unless its manifest sets `[tool.sf] deployable`. Its manifest's `[tool.sf] deploy_targets` lists the GitHub environments its CD deploys it to, e.g. `["staging", "production"]`; `deploy_targets(changed)` returns the targets of every affected package.
 
 Each provider detects its workspace format: uv/Poetry workspaces, pnpm/npm workspaces, Nx, Turborepo, Bazel and Go modules. If none is found, the fallback treats each top-level directory as a package and uses CODEOWNERS for owners.
 

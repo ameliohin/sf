@@ -33,6 +33,7 @@ class EventKind(StrEnum):
     REVIEW_COMMENT_EDITED = "review_comment_edited"
     REVIEW_SUBMITTED = "review_submitted"
     CHECKS_COMPLETED = "checks_completed"  # every CI check on a PR's head commit finished
+    DEPLOYMENT_FINISHED = "deployment_finished"  # a deployment succeeded or failed
     PUSH = "push"
 
 

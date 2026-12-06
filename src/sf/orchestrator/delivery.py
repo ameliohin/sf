@@ -5,7 +5,8 @@ the coder job implements one; SF commits through the API and opens the task PR.
 The reviewer agent reviews every head commit; failed CI, its blocking findings and
 humans' change requests send the task back to the coder, up to the round limit.
 `sf/approvals` reports the code gate. A merged task PR unblocks the tasks that
-depended on it.
+depended on it. If the change reaches packages the repo's CD deploys, the task is
+`deployed` once every one of their environments has it; otherwise merged is final.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from sf.orchestrator.tasks import (
     TaskStore,
 )
 from sf.pipelines.delivery.coder import Coder, CodeResult
+from sf.pipelines.delivery.deploys import DeployTracker, EnvDeploy, ts
 from sf.pipelines.delivery.reviewer import Reviewer, render_feedback, render_review
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.policy.approvals import Verdict, latest_reviews
@@ -86,13 +88,37 @@ class TaskRunStore:
             return await cur.fetchone()
 
 
+DEPLOY_ICONS = {"waiting": "⏳", "in_progress": "🔄", "success": "✅", "failure": "❌"}
+
+
+def deploys(task: Task) -> dict[str, EnvDeploy]:
+    """The task's deploy targets and where each stands ({} when no CD applies)."""
+    return {env: EnvDeploy.model_validate(d) for env, d in task.data.get("deploy", {}).items()}
+
+
+def delivered(task: Task) -> bool:
+    """Finished: deployed, or merged when no CD applies to it."""
+    if task.state == T.DEPLOYED:
+        return True
+    return task.state == T.MERGED and all(d.state == "success" for d in deploys(task).values())
+
+
 def render_task_status(task: Task) -> str:
     pr = f"#{task.pr}" if task.pr else "—"
+    targets = deploys(task)
+    deploy = (
+        "**Deploys:** "
+        + " · ".join(f"{d.link(env)} {DEPLOY_ICONS[d.state]}" for env, d in targets.items())
+        + "\n"
+        if targets
+        else ""
+    )
     return (
         "<!-- sf:status -->\n"
         f"**State:** {task.state.display}\n"
         f"**Feature:** #{task.feature}\n"
         f"**PR:** {pr}\n"
+        f"{deploy}"
         f"**Attempts:** {task.attempts} · **Cost:** ${task.cost_usd:.2f}\n\n"
         "<sub>Software Factory status. Edits inside this block are overwritten.</sub>\n"
         "<!-- /sf:status -->"
@@ -133,6 +159,7 @@ class DeliveryFlow:
         planning: PlanningFlow,
         coder: Coder | None = None,
         reviewer: Reviewer | None = None,
+        deploys: DeployTracker | None = None,
         max_parallel: int = 1,
         max_task_attempts: int = 3,
     ) -> None:
@@ -145,6 +172,7 @@ class DeliveryFlow:
         self.planning = planning
         self.coder = coder
         self.reviewer = reviewer
+        self.deploys = deploys
         self.max_parallel = max_parallel
         self.max_task_attempts = max_task_attempts
         self._plans: dict[tuple[str, int, str], TaskPlan] = {}
@@ -161,6 +189,8 @@ class DeliveryFlow:
                     "pr.review", {"repo": repo, "number": t.pr},
                     key=f"pr.review:{repo}#{t.pr}:{job.key or job.id}",
                 )  # fmt: skip
+        if any(not delivered(t) for t in await self.tasks.in_states(repo, {T.MERGED})):
+            await self.enqueue_deployments(repo, reason=str(job.key or job.id))
         locks = [(t, await self._planned(t)) for t in busy]
         started, waiting = [], {}
         for task in await self.tasks.in_states(repo, {T.READY}):
@@ -657,13 +687,85 @@ class DeliveryFlow:
             await self._sync_feature(task)
             return {"state": task.state.value}
 
-        task = await self.tasks.move(task, T.MERGED)
+        assert task.pr is not None
+        pr = await self.repos(task.repo).pull(task.pr)
+        merge_sha, merged_at = pr.get("merge_commit_sha"), pr.get("merged_at")
+        data: dict[str, Any] = {"merge_sha": merge_sha, "merged_at": merged_at}
+        targets: list[str] = []
+        if self.deploys is not None and merge_sha and merged_at:
+            files = await self.repos(task.repo).pull_files(task.pr)
+            changed = [f["filename"] for f in files] + [
+                f["previous_filename"] for f in files if f.get("previous_filename")
+            ]
+            targets = await self.deploys.targets(task.repo, merge_sha, changed)
+            data["deploy"] = {env: EnvDeploy().model_dump(exclude_none=True) for env in targets}
+        task = await self.tasks.move(task, T.MERGED, data=data)
         await self._finish_gate(task)
         await self.sync_task(task)
         unblocked = await self._unblock(task)
         await self._sync_feature(task, finished=True)
         await self.enqueue_schedule(task.repo, reason=f"merged-{task.pr}")
-        return {"state": task.state.value, "unblocked": unblocked}
+        if targets:
+            await self.enqueue_deployments(task.repo, reason=f"merged-{task.pr}")
+        return {"state": task.state.value, "unblocked": unblocked, "deploy_targets": targets}
+
+    # ---- deployments -----------------------------------------------------------------------
+
+    async def enqueue_deployments(self, repo: str, *, reason: str) -> None:
+        await self.queue.enqueue(
+            "task.deployments", {"repo": repo}, key=f"task.deployments:{repo}:{reason}"
+        )
+
+    async def deployments(self, job: Job) -> dict[str, Any]:
+        """`task.deployments`: move merged tasks whose deploy targets all have them to
+        `deployed` (level-triggered: a deployment event, a merge or the reconciler)."""
+        repo = job.payload["repo"]
+        out: dict[str, Any] = {}
+        for task in await self.tasks.in_states(repo, {T.MERGED}):
+            if deploys(task) and not delivered(task):
+                out[task.key] = await self._check_deploys(task)
+        return {"tasks": out}
+
+    async def _check_deploys(self, task: Task) -> dict[str, str]:
+        assert self.deploys is not None
+        repo = self.repos(task.repo)
+        merged_at = ts(task.data["merged_at"])
+        before = deploys(task)
+        now = dict(before)
+        for env, old in before.items():
+            if old.state != "success":
+                now[env] = await self.deploys.status(repo, env, task.data["merge_sha"], merged_at)
+        failed = [
+            env for env, d in now.items()
+            if d.state == "failure" and (before[env].state, before[env].deployment)
+            != ("failure", d.deployment)
+        ]  # fmt: skip
+        states = {env: d.state for env, d in now.items()}
+        if now == before:
+            return states
+        data = {"deploy": {env: d.model_dump(exclude_none=True) for env, d in now.items()}}
+        issues = self.issues(task.repo)
+        if all(d.state == "success" for d in now.values()):
+            try:
+                task = await self.tasks.move(task, T.DEPLOYED, data=data)
+            except TaskConflict:
+                return states
+            links = ", ".join(d.link(env) for env, d in now.items())
+            await issues.comment(task.issue_number, f"🚀 Deployed to {links}.")
+            log.info("task #%s (%s) deployed to %s", task.issue_number, task.key, ", ".join(now))
+            await self.sync_task(task)
+            await self._sync_feature(task, finished=True)
+            return states
+        task = await self.tasks.update(task, data=data)
+        for env in failed:
+            await issues.comment(
+                task.issue_number,
+                f"❌ The deployment of this change to {now[env].link(env)} failed. The task "
+                f"stays merged; it counts as deployed once a later deployment to `{env}` "
+                "that includes it succeeds.",
+            )
+        await self.sync_task(task)
+        return states
 
     async def _finish_gate(self, task: Task) -> None:
         """A merged PR's `sf/approvals` must not stay pending (`neutral` if the gate
@@ -741,10 +843,10 @@ class DeliveryFlow:
         if finished and feature.state == FeatureState.IN_DELIVERY:
             live = [t for t in await self.tasks.for_feature(task.repo, task.feature)
                     if t.state != T.CANCELLED]  # fmt: skip
-            if live and all(t.state in DONE for t in live):
+            if live and all(delivered(t) for t in live):
                 feature = await self.features.transition(
                     feature, FeatureState.VERIFYING,
-                    reason=f"all {len(live)} tasks merged (the verifier isn't built yet)",
+                    reason=f"all {len(live)} tasks delivered (the verifier isn't built yet)",
                 )  # fmt: skip
         await self.planning.sync(feature)
 

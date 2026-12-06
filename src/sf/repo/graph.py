@@ -31,6 +31,9 @@ class Package(BaseModel):
     depends_on: list[str] = []  # paths of workspace packages this one depends on
     owners: list[str] = []  # CODEOWNERS owners of the package directory
     deployable: bool = False
+    # GitHub environments the repo's CD deploys this package to (`[tool.sf] deploy_targets`).
+    # A merged change to it counts as deployed once every one of them has it.
+    deploy_targets: list[str] = []
 
 
 class RepoGraph(Protocol):
@@ -41,6 +44,7 @@ class RepoGraph(Protocol):
     def dependents(self, pkg: str) -> set[str]: ...
     def owners(self, path: str) -> list[str]: ...
     def affected(self, changed: Iterable[str]) -> set[str]: ...
+    def deploy_targets(self, changed: Iterable[str]) -> list[str]: ...
     def test_command(self, pkgs: set[str]) -> list[str]: ...
     def check_commands(self, files: list[str] | None = None) -> list[list[str]]: ...
     def describe(self) -> str: ...
@@ -116,6 +120,12 @@ class BaseGraph:
             pkgs |= self.dependents(pkg)
         return pkgs
 
+    def deploy_targets(self, changed: Iterable[str]) -> list[str]:
+        """The environments a change must reach: the deploy targets of every affected
+        package (ARCHITECTURE.md §4.3 merged). Empty when no CD applies."""
+        found = {t for p in self.affected(changed) for t in self._packages[p].deploy_targets}
+        return sorted(found)
+
     def is_global(self, path: str) -> bool:
         return False
 
@@ -138,10 +148,16 @@ class BaseGraph:
         for p in self._packages.values():
             lines.append(
                 f"| `{p.path}` | {p.name} | {', '.join(f'`{d}`' for d in p.depends_on) or '—'} "
-                f"| {' '.join(p.owners) or '—'} | {'yes' if p.deployable else 'no'} "
+                f"| {' '.join(p.owners) or '—'} | {_deploys(p)} "
                 f"| {p.description or '—'} |"
             )
         return "\n".join(lines)
+
+
+def _deploys(p: Package) -> str:
+    if p.deploy_targets:
+        return f"yes ({', '.join(p.deploy_targets)})"
+    return "yes" if p.deployable else "no"
 
 
 # ---- uv workspace ----------------------------------------------------------------------
@@ -150,6 +166,12 @@ _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 UV_GLOBAL_FILES = frozenset({"pyproject.toml", "uv.lock", ".python-version"})
 RUFF_CONFIGS = ("ruff.toml", ".ruff.toml")
 PYTHON_SUFFIXES = (".py", ".pyi")
+
+
+def _targets(d: Path, value: Any) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise GraphError(f"{d / 'pyproject.toml'}: [tool.sf] deploy_targets must list names")
+    return sorted({v.strip() for v in value})
 
 
 def normalize(name: str) -> str:
@@ -222,6 +244,7 @@ class UvWorkspaceGraph(BaseGraph):
                     description=data["project"].get("description", ""),
                     depends_on=sorted(deps),
                     deployable=sf_conf.get("deployable", path.split("/")[0] in DEPLOYABLE_DIRS),
+                    deploy_targets=_targets(d, sf_conf.get("deploy_targets", [])),
                 )
             )
         return cls(root, packages, codeowners or CodeOwners.load(root))

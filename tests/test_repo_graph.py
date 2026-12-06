@@ -208,3 +208,22 @@ def test_fallback_is_top_level_directories(tmp_path: Path) -> None:
         ("web", ["@me"]),
     ]
     assert graph.affected(["api/x.go", "README.md"]) == {"api"}
+
+
+def test_deploy_targets(workspace: Path) -> None:
+    api = workspace / "services/notes-api/pyproject.toml"
+    api.write_text(api.read_text() + '[tool.sf]\ndeploy_targets = ["staging", "production"]\n')
+    cli = workspace / "apps/notes-cli/pyproject.toml"
+    cli.write_text(cli.read_text() + '[tool.sf]\ndeploy_targets = ["staging"]\n')
+    graph = load_repo_graph(workspace)
+    api_pkg = graph.package("services/notes-api")
+    assert api_pkg and api_pkg.deploy_targets == ["production", "staging"]
+    # A core change reaches everything that depends on it: the API and, via search, the CLI.
+    assert graph.deploy_targets(["packages/notes-core/src/x.py"]) == ["production", "staging"]
+    assert graph.deploy_targets(["apps/notes-cli/src/main.py"]) == ["staging"]
+    assert graph.deploy_targets(["docs/x.md"]) == []  # no CD applies
+    assert "| yes (production, staging) |" in graph.describe()
+
+    cli.write_text(cli.read_text().replace('["staging"]', '"staging"'))
+    with pytest.raises(GraphError, match="deploy_targets"):
+        load_repo_graph(workspace)

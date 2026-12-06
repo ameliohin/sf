@@ -104,6 +104,10 @@ def make_handlers(
             handlers["spec.draft"] = planning.draft_spec
         if planning.repos is not None:
             handlers["spec.pr"] = planning.open_spec_pr
+            handlers["pr.closed"] = planning.spec_pr_closed
+        if planning.approvals is not None:
+            handlers["pr.review"] = planning.spec_pr_review
+        handlers["feature.advance"] = planning.advance_job
     if validator is not None:
         handlers["pr.validate"] = validator.handle
     return handlers

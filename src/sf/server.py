@@ -10,6 +10,7 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from sf.agents.claude import ClaudeBackend, claude_auth_env
+from sf.checks.approvals import ApprovalsCheck
 from sf.checks.validate import Validator
 from sf.db import Pool, migrate
 from sf.db.stores import PgEventLog, PgPollStateStore
@@ -23,6 +24,7 @@ from sf.jobs.worker import Worker, worker_name
 from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
 from sf.orchestrator.planning import PlanningFlow
+from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
@@ -120,13 +122,15 @@ async def serve(
             )
 
     writer = SpecWriter(agent, mirrors, SpecDraftStore(pool))
+    features = FeatureStore(pool)
     planning = PlanningFlow(
-        FeatureStore(pool),
+        features,
         queue,
         lambda r: Issues(gh, r),
         writer=writer,
         drafts=writer.drafts,
         repos=lambda r: Repo(gh, r),
+        approvals=ApprovalsCheck(lambda r: Repo(gh, r), mirrors),
     )
     validator = Validator(lambda r: Repo(gh, r), mirrors)
     handlers = make_handlers(
@@ -147,6 +151,7 @@ async def serve(
             ),
             name="poller",
         ),
+        asyncio.create_task(run_reconciler(features, queue, repo, stop=stop), name="reconciler"),
         *(
             asyncio.create_task(
                 Worker(queue, handlers, name=worker_name(i)).run(stop), name=f"w{i}"

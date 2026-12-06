@@ -112,6 +112,40 @@ class Repo:
         )
         return page.data.get("check_runs", [])
 
+    async def report_check_run(
+        self,
+        *,
+        name: str,
+        sha: str,
+        conclusion: str | None,
+        title: str,
+        summary: str,
+        annotations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Create the check run on `sha`, or update ours if it exists. No conclusion
+        means still waiting (`in_progress`): pending, not failed."""
+        output: dict[str, Any] = {"title": title, "summary": summary}
+        if annotations:
+            output["annotations"] = annotations[:50]  # the API's per-request limit
+        body: dict[str, Any] = {"output": output}
+        if conclusion is None:
+            body["status"] = "in_progress"
+        else:
+            body |= {"status": "completed", "conclusion": conclusion}
+        existing = await self.check_runs(sha, name)
+        if existing:
+            run = existing[0]
+            if (
+                run.get("conclusion") == conclusion
+                and (run.get("output") or {}).get("summary") == summary
+            ):
+                return run  # nothing changed
+            page = await self.gh.request("PATCH", f"{self.base}/check-runs/{run['id']}", json=body)
+            return page.data
+        return await self.gh.post(
+            f"{self.base}/check-runs", {"name": name, "head_sha": sha, **body}
+        )
+
     async def create_check_run(
         self,
         *,
@@ -120,12 +154,9 @@ class Repo:
         conclusion: str,
         title: str,
         summary: str,
-        text: str | None = None,
         annotations: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         output: dict[str, Any] = {"title": title, "summary": summary}
-        if text:
-            output["text"] = text
         if annotations:
             output["annotations"] = annotations[:50]  # the API's per-request limit
         return await self.gh.post(
@@ -138,3 +169,40 @@ class Repo:
                 "output": output,
             },
         )
+
+    # ---- reviews and merging ---------------------------------------------------------
+
+    async def reviews(self, number: int) -> list[dict[str, Any]]:
+        return await self.gh.get_all(f"{self.base}/pulls/{number}/reviews")
+
+    async def review_comments(self, number: int, review_id: int) -> list[dict[str, Any]]:
+        return await self.gh.get_all(f"{self.base}/pulls/{number}/reviews/{review_id}/comments")
+
+    async def pull_comments(self, number: int) -> list[dict[str, Any]]:
+        return await self.gh.get_all(f"{self.base}/pulls/{number}/comments")
+
+    async def reply_to_review_comment(self, number: int, comment_id: int, body: str) -> None:
+        await self.gh.post(
+            f"{self.base}/pulls/{number}/comments/{comment_id}/replies", {"body": body}
+        )
+
+    async def request_reviewers(self, number: int, users: list[str]) -> None:
+        if users:
+            await self.gh.post(
+                f"{self.base}/pulls/{number}/requested_reviewers", {"reviewers": users}
+            )
+
+    async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
+        """Turn on auto-merge: GitHub merges once every rule passes. SF never merges
+        itself (§6.1). Returns an error message, or None on success."""
+        data = await self.gh.post(
+            "/graphql",
+            {
+                "query": "mutation($id: ID!, $method: PullRequestMergeMethod!) {"
+                " enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method})"
+                " { pullRequest { number } } }",
+                "variables": {"id": node_id, "method": method},
+            },
+        )
+        errors = (data or {}).get("errors")
+        return "; ".join(e.get("message", "?") for e in errors) if errors else None

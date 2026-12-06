@@ -111,6 +111,13 @@ class RepoMirror:
                 "+refs/heads/*:refs/heads/*", cwd=self.path, env=env,
             )  # fmt: skip
 
+    async def show(self, ref: str, path: str) -> str | None:
+        """A file's text at `ref` in the mirror (no fetch), or None if it isn't there."""
+        try:
+            return await git("show", f"{ref}:{path}", cwd=self.path)
+        except GitError:
+            return None
+
     async def resolve(self, ref: str) -> str:
         return (await git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=self.path)).strip()
 

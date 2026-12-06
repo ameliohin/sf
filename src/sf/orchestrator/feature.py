@@ -163,6 +163,35 @@ class FeatureStore:
             row = await cur.fetchone()
         return Feature.model_validate(row) if row else feature
 
+    async def by_spec_pr(self, repo: str, pr: int) -> Feature | None:
+        """The feature whose spec PR this is, if any."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features WHERE repo = %s AND (data->'spec_pr'->>'number')::int = %s",
+                (repo, pr),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else None
+
+    async def merge_data(self, feature: Feature, data: dict[str, Any]) -> Feature:
+        """Merge top-level keys into `data` without a transition (or touching updated_at)."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET data = data || %s WHERE repo = %s AND number = %s RETURNING *",
+                (Jsonb(data), feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
+
+    async def set_spec_version(self, feature: Feature, version: int) -> Feature:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET spec_version = %s WHERE repo = %s AND number = %s RETURNING *",
+                (version, feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
+
     async def history(self, repo: str, number: int) -> list[Transition]:
         async with self.pool.connection() as conn:
             cur = await conn.execute(

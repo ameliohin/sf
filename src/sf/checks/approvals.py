@@ -1,0 +1,125 @@
+"""The `sf/approvals` check run (ARCHITECTURE.md §6.3).
+
+It resolves the gate's roles to people and passes only when every required role
+has an approval of the latest commit. The policy and CODEOWNERS are read from the
+base branch, never from the PR: a PR can't loosen its own gate.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from pydantic import BaseModel
+
+from sf.github.errors import GitHubError
+from sf.github.repo import Repo
+from sf.models.common import Risk
+from sf.models.policy import Policy
+from sf.models.spec import SpecParseError, parse_spec
+from sf.orchestrator.feature import Feature
+from sf.policy import POLICY_PATH, load_policy
+from sf.policy.approvals import Verdict, evaluate, gate_roles, requirements
+from sf.repo.codeowners import LOCATIONS, CodeOwners
+from sf.workspace import RepoMirror
+
+CHECK_NAME = "sf/approvals"
+
+
+class SpecGate(BaseModel):
+    policy: Policy
+    verdict: Verdict
+    reviews: list[dict[str, Any]]
+
+
+def feature_owners(issue: dict[str, Any], feature: Feature) -> list[str]:
+    """Assignees, else the author; a bot author (we opened the issue) falls back to
+    whoever started the feature."""
+    assignees = [a["login"] for a in issue.get("assignees") or [] if a.get("type") != "Bot"]
+    if assignees:
+        return assignees
+    author = (issue.get("user") or {}).get("login", "")
+    if author and not author.endswith("[bot]"):
+        return [author]
+    return [feature.started_by] if feature.started_by else []
+
+
+class ApprovalsCheck:
+    def __init__(self, repos: Callable[[str], Repo], mirrors: dict[str, RepoMirror]) -> None:
+        self.repos = repos
+        self.mirrors = mirrors
+
+    async def base_policy(self, repo_name: str, base: str) -> tuple[Policy, CodeOwners]:
+        mirror = self.mirrors[repo_name]
+        await mirror.sync()
+        policy = load_policy(await mirror.show(f"refs/heads/{base}", POLICY_PATH))
+        for location in LOCATIONS:
+            text = await mirror.show(f"refs/heads/{base}", location)
+            if text is not None:
+                return policy, CodeOwners.parse(text, location)
+        return policy, CodeOwners([], None)
+
+    async def spec_gate(
+        self, repo_name: str, pr: dict[str, Any], feature: Feature, issue: dict[str, Any]
+    ) -> SpecGate:
+        repo = self.repos(repo_name)
+        sha = pr["head"]["sha"]
+        policy, codeowners = await self.base_policy(repo_name, pr["base"]["ref"])
+        path = feature.data["spec_draft"]["path"]
+        text = await self.mirrors[repo_name].show(sha, path)
+        try:
+            spec = parse_spec(text or "")
+            risk, packages = spec.front.risk, spec.front.packages
+        except SpecParseError:
+            risk, packages = Risk.HIGH, []  # unreadable: ask for the stricter gate
+        reqs = requirements(
+            policy,
+            gate_roles(policy.gates.spec, risk),
+            feature_owners=feature_owners(issue, feature),
+            packages=packages,
+            codeowners=codeowners,
+        )
+        reviews = await repo.reviews(pr["number"])
+        excluded = [pr["user"]["login"]]  # the PR's author (our App) never approves
+        if policy.forbid_self_approval:
+            excluded.append((issue.get("user") or {}).get("login", ""))
+        verdict = await evaluate(
+            reqs,
+            reviews,
+            head_sha=sha,
+            solo_mode=policy.solo_mode,
+            is_member=self._membership(repo),
+            excluded=excluded,
+        )
+        return SpecGate(policy=policy, verdict=verdict, reviews=reviews)
+
+    async def report(self, repo_name: str, sha: str, verdict: Verdict) -> dict[str, Any]:
+        return await self.repos(repo_name).report_check_run(
+            name=CHECK_NAME,
+            sha=sha,
+            conclusion="success" if verdict.approved else None,
+            title=verdict.title(),
+            summary=verdict.summary(),
+        )
+
+    @staticmethod
+    def _membership(repo: Repo) -> Callable[[str, str], Any]:
+        cache: dict[tuple[str, str], bool] = {}
+
+        async def is_member(login: str, member: str) -> bool:
+            name = member.removeprefix("@")
+            if "/" not in name:
+                return login.lower() == name.lower()
+            key = (login.lower(), name.lower())
+            if key not in cache:
+                org, team = name.split("/", 1)
+                try:
+                    page = await repo.gh.get(f"/orgs/{org}/teams/{team}/memberships/{login}")
+                    cache[key] = page.data.get("state") == "active"
+                except GitHubError as exc:
+                    if exc.status != 404:
+                        raise
+                    cache[key] = False
+            return cache[key]
+
+        return is_member

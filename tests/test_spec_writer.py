@@ -18,6 +18,7 @@ from sf.orchestrator.feature import FeatureState, FeatureStore
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.router import route
 from sf.pipelines.planning.spec_writer import (
+    Reply,
     SpecDraftOutput,
     SpecDraftStore,
     SpecWriter,
@@ -95,13 +96,18 @@ class ScriptedAgent:
     def __init__(self, *drafts: str) -> None:
         self.drafts = list(drafts)
         self.requests: list[AgentRequest] = []
+        self.replies: list[tuple[int, str]] = []
 
     async def run(self, request: AgentRequest) -> AgentResult:
         self.requests.append(request)
         markdown = self.drafts.pop(0)
         return AgentResult(
             backend=self.name,
-            output=SpecDraftOutput(markdown=markdown, summary="Adds AND tag filters. CLI only."),
+            output=SpecDraftOutput(
+                markdown=markdown,
+                summary="Adds AND tag filters. CLI only.",
+                replies=[Reply(comment_id=c, reply=r) for c, r in self.replies],
+            ),
             changed_files=[],
             usage=Usage(cost_usd=0.25, duration_s=30),
             transcript_path=Path(f"/runs/spec-{len(self.requests)}.jsonl"),

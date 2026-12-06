@@ -25,12 +25,12 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 | # | Deliverable | Status |
 |---|---|---|
 | 1.1 | `sf doctor` and `sf init`: check repo setup (§6.6), PR adding `.factory/` | ⬜ (`sf github check` exists) |
-| 1.2 | Policy and roles: loader, role resolver, solo mode | 🟡 Loader and validation done |
+| 1.2 | Policy and roles: loader, role resolver, solo mode | 🟡 Loader, validation, spec-gate role resolver and solo mode done; plan and code gates, team-role validation at install to do |
 | 1.3 | RepoGraph: uv workspace provider | ✅ uv workspace and top-level-directory fallback, CODEOWNERS, `sf repo graph` |
-| 1.4 | Feature state machine, labels, status block, reconciler v0 | 🟡 State machine, store with history, labels, status block, `/sf start`, `/sf cancel`, `/sf retry`, write-access check done; reconciler to do |
+| 1.4 | Feature state machine, labels, status block, reconciler v0 | 🟡 State machine, store with history, labels, status block, `/sf start`, `/sf cancel`, `/sf retry`, write-access check, reconciler v0 (re-advances active features every 10 min and at startup) done |
 | 1.5 | Triage and the `needs_info` loop | ⬜ |
 | 1.6 | Spec writer, `sf/validate` for specs, critic loop | 🟡 Spec parsing and validation; spec writer with validation retries (≤3), drafts stored, `blocked_human` with questions and `/sf retry`. `sf/validate` check run on every PR head (annotations, re-run on pushes via the open-PRs probe). To do: critic loop |
-| 1.7 | Spec PR, `sf/approvals`, auto-merge, review comments | 🟡 Spec PR opened by the App (verified commit via the contents API, one branch per draft), issue comment and status. To do: `sf/approvals`, auto-merge, review comments → revision |
+| 1.7 | Spec PR, `sf/approvals`, auto-merge, review comments | ✅ Spec PR opened by the App (verified commit), `sf/approvals` (roles from the base branch's policy and CODEOWNERS, solo mode, approvals of the head commit only), auto-merge, changes requested → revision on the same PR with per-comment replies and re-requested review, review-round limit, merge → `decomposing`, close → cancelled |
 | 1.8 | Decomposer: `plan.md`, `sf/validate` for plans, plan critic | 🟡 `plan.md` render/parse and all plan checks done |
 | 1.9 | Plan PR → task issues, key↔issue map | ⬜ |
 | 1.10 | Evals: 5–10 sample features | ⬜ |

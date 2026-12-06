@@ -44,11 +44,36 @@ def route(event: Event) -> list[JobSpec]:
     if event.kind == EventKind.PR_SYNCHRONIZED:
         # Every head commit of every PR gets `sf/validate`, whoever pushed it (us included).
         sha = event.payload["head_sha"]
+        pr = {"repo": event.repo, "number": event.number}
         return [
             JobSpec(
                 kind="pr.validate",
                 key=f"pr.validate:{event.repo}#{event.number}:{sha}",
-                payload={"repo": event.repo, "number": event.number, "head_sha": sha},
+                payload=pr | {"head_sha": sha},
+            ),
+            # A new commit makes earlier approvals stale: recompute `sf/approvals`.
+            JobSpec(
+                kind="pr.review", key=f"pr.review:{event.repo}#{event.number}:{sha}", payload=pr
+            ),
+        ]
+    if event.kind == EventKind.REVIEW_SUBMITTED:
+        return [
+            JobSpec(
+                kind="pr.review",
+                key=f"pr.review:{event.id}",
+                payload={"repo": event.repo, "number": event.number},
+            )
+        ]
+    if event.kind in (EventKind.PR_MERGED, EventKind.PR_CLOSED):
+        return [
+            JobSpec(
+                kind="pr.closed",
+                key=f"pr.closed:{event.id}",
+                payload={
+                    "repo": event.repo,
+                    "number": event.number,
+                    "merged": event.kind == EventKind.PR_MERGED,
+                },
             )
         ]
     if event.kind != EventKind.COMMENT_CREATED:

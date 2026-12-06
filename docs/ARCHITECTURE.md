@@ -432,7 +432,7 @@ The policy and the gates refer only to **roles**, never to people. Today every r
 
 | Role | Owns | Resolved from |
 |---|---|---|
-| `feature_owner` | Starting, prioritizing and cancelling a feature. Behavior and scope at the spec gate. Unblocking `blocked_human` | Issue assignee, falling back to the issue author |
+| `feature_owner` | Starting, prioritizing and cancelling a feature. Behavior and scope at the spec gate. Unblocking `blocked_human` | Issue assignee, falling back to the issue author (or, if a bot opened the issue, whoever started the feature) |
 | `product_approvers` | Optional product sign-off on specs. If the list is empty, the role is not used | A list of users or teams |
 | `tech_owners` | Contracts and risks at the spec gate. The plan gate. Risky code PRs | CODEOWNERS of the affected packages |
 | `factory_admins` | `.factory/` (policy, config, prompts), budgets, overriding factory decisions | A list of users or teams. Also the CODEOWNERS of `/.factory/` |

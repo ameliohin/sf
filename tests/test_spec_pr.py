@@ -64,13 +64,14 @@ def test_check_spec_path_feature_and_stable_ids() -> None:
     assert report.issues == []  # a broken base version doesn't block
 
 
-def test_pr_pushes_route_to_validation() -> None:
-    [spec_job] = route(
+def test_pr_pushes_route_to_validation_and_approvals() -> None:
+    validate, review = route(
         event(EventKind.PR_SYNCHRONIZED, head_sha="abc", head_ref="b", base_ref="main").model_copy(
             update={"actor": "orgmeliohin-software-factory[bot]"}
         )
     )
-    assert spec_job.kind == "pr.validate" and spec_job.key == f"pr.validate:{REPO}#7:abc"
+    assert validate.kind == "pr.validate" and validate.key == f"pr.validate:{REPO}#7:abc"
+    assert review.kind == "pr.review" and review.key == f"pr.review:{REPO}#7:abc"
 
 
 # ---- validation against a real git repo ------------------------------------------------
@@ -164,12 +165,17 @@ class FakeRepo:
         self.last_message = message
         return self.branches[branch]
 
+    async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
+        self.auto_merge = node_id
+        return None
+
     async def open_pull(self, *, head: str, base: str, title: str, body: str) -> dict[str, Any]:
         for pr in self.pulls:
             if pr["head"]["ref"] == head:
                 return pr
         pr = {
             "number": 20 + len(self.pulls),
+            "node_id": f"PR_{20 + len(self.pulls)}",
             "html_url": f"https://github.com/{REPO}/pull/{20 + len(self.pulls)}",
             "head": {"ref": head, "sha": self.branches[head]},
             "title": title,
@@ -207,6 +213,7 @@ async def test_valid_draft_becomes_a_spec_pr(pool: Pool, gh: FakeGitHub, repo: P
     feature = await FeatureStore(pool).get(REPO, 3)
     assert feature and feature.state == S.SPEC_APPROVAL
     assert feature.data["spec_pr"]["number"] == 20
+    assert feature.data["spec_pr"]["auto_merge"] == "enabled" and fake.auto_merge == "PR_20"
     assert gh.labels_of(3) == ["sf:feature", "sf:human", "sf:state/spec_approval"]
     assert "draft v1 in #20, waiting for review" in gh.issues[3]["body"]
     assert sum("ready for review in #20" in c["body"] for c in gh.comments[3]) == 1

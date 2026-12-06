@@ -14,6 +14,8 @@ from collections.abc import Callable
 from datetime import UTC
 from typing import Any
 
+from sf.checks.approvals import ApprovalsCheck
+from sf.github.errors import GitHubError
 from sf.github.issues import Issues
 from sf.github.repo import Repo
 from sf.jobs.queue import Job, JobQueue
@@ -25,10 +27,13 @@ from sf.orchestrator.feature import (
     InvalidTransition,
 )
 from sf.pipelines.planning.spec_writer import (
+    ReviewNote,
+    Revision,
     SpecDraft,
     SpecDraftStore,
     SpecWriter,
 )
+from sf.policy.approvals import latest_reviews
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +49,8 @@ def render_status(feature: Feature, last_step: str) -> str:
         spec = f"draft v{draft['version']}, `{draft['path']}` (not in a PR yet)"
         if pr := feature.data.get("spec_pr"):
             spec = f"draft v{draft['version']} in #{pr['number']}, waiting for review"
+            if feature.data.get("revision"):
+                spec = f"draft v{draft['version']} in #{pr['number']}, being revised after review"
     plan = f"rev {feature.plan_revision}" if feature.plan_revision else "—"
     started = f" · started by @{feature.started_by}" if feature.started_by else ""
     updated = feature.updated_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -70,6 +77,7 @@ class PlanningFlow:
         writer: SpecWriter | None = None,
         drafts: SpecDraftStore | None = None,
         repos: Callable[[str], Repo] | None = None,
+        approvals: ApprovalsCheck | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
@@ -77,6 +85,7 @@ class PlanningFlow:
         self.writer = writer
         self.drafts = drafts
         self.repos = repos
+        self.approvals = approvals
 
     # ---- job handlers ----------------------------------------------------------------
 
@@ -153,16 +162,20 @@ class PlanningFlow:
             comments = await issues.gh.get_all(
                 f"/repos/{feature.repo}/issues/{feature.number}/comments"
             )
-            draft = await self.writer.write(job.id, feature.repo, issue, comments)
+            revision = await self._revision(feature)
+            draft = await self.writer.write(
+                job.id, feature.repo, issue, comments, revision=revision
+            )
             feature = await self.store.add_cost(feature, draft.cost_usd)
 
         info = {"id": draft.id, "version": draft.version, "path": draft.path}
         if draft.valid:
             tries = f"{draft.attempts} attempt{'s' if draft.attempts > 1 else ''}"
+            what = "revised" if draft.branch else "drafted"
             feature = await self.store.transition(
                 feature,
                 S.SPEC_REVIEW,
-                reason=f"spec v{draft.version} drafted ({tries}, ${draft.cost_usd:.2f})",
+                reason=f"spec v{draft.version} {what} ({tries}, ${draft.cost_usd:.2f})",
                 data={"spec_draft": info},
             )
         else:
@@ -192,6 +205,8 @@ class PlanningFlow:
             return {"ignored": f"not in spec review ({feature.state if feature else 'untracked'})"}
         draft = await self.drafts.get(feature.data["spec_draft"]["id"])
         repo = self.repos(feature.repo)
+        if draft.branch and draft.pr:
+            return await self._push_revision(feature, draft, repo)
 
         # One branch per draft: a redraft never rewrites a branch a human may have touched.
         branch = f"sf/spec/{feature.number}-draft-{draft.id}"
@@ -207,16 +222,23 @@ class PlanningFlow:
             title=f"Spec: {spec_title} (#{feature.number})",
             body=render_spec_pr_body(feature, draft),
         )
-        await self.queue.enqueue(
-            "pr.validate",
-            {"repo": feature.repo, "number": pr["number"], "head_sha": pr["head"]["sha"]},
-            key=f"pr.validate:{feature.repo}#{pr['number']}:{pr['head']['sha']}",
-        )
+        await self._validate(feature.repo, pr["number"], pr["head"]["sha"])
+        # GitHub merges once the ruleset's reviews and checks pass; SF never merges (§6.1).
+        merge_error = await repo.enable_auto_merge(pr["node_id"])
+        if merge_error:
+            log.warning("#%s: auto-merge not enabled: %s", pr["number"], merge_error)
         feature = await self.store.transition(
             feature,
             S.SPEC_APPROVAL,
             reason=f"spec PR #{pr['number']} opened (critics not built yet)",
-            data={"spec_pr": {"number": pr["number"], "branch": branch, "url": pr["html_url"]}},
+            data={
+                "spec_pr": {
+                    "number": pr["number"],
+                    "branch": branch,
+                    "url": pr["html_url"],
+                    "auto_merge": merge_error or "enabled",
+                }
+            },
         )
         await self._comment_once(
             self.issues(feature.repo),
@@ -229,10 +251,152 @@ class PlanningFlow:
         await self.advance(feature)
         return {"state": feature.state.value, "pr": pr["number"], "branch": branch}
 
+    async def spec_pr_review(self, job: Job) -> dict[str, Any]:
+        """`pr.review`: recompute `sf/approvals`; changes requested start a revision."""
+        assert self.repos is not None and self.approvals is not None
+        p = job.payload
+        feature = await self.store.by_spec_pr(p["repo"], p["number"])
+        if feature is None:
+            return {"ignored": "not a spec PR"}
+        repo = self.repos(feature.repo)
+        pr = await repo.pull(p["number"])
+        if pr["state"] != "open":
+            return {"ignored": "PR is not open"}
+        spec_pr = feature.data["spec_pr"]
+        if "auto_merge" not in spec_pr and pr.get("auto_merge") is None:
+            # Opened before auto-merge existed: try once, and remember the outcome.
+            error = await repo.enable_auto_merge(pr["node_id"])
+            feature = await self.store.merge_data(
+                feature, {"spec_pr": spec_pr | {"auto_merge": error or "enabled"}}
+            )
+        issues = self.issues(feature.repo)
+        issue = await issues.get(feature.number)
+        gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue)
+        await self.approvals.report(feature.repo, pr["head"]["sha"], gate.verdict)
+        result: dict[str, Any] = {
+            "approved": gate.verdict.approved,
+            "waiting": [r.label for r in gate.verdict.requirements if not r.approved_by],
+        }
+        if feature.state != S.SPEC_APPROVAL:
+            return result | {"state": feature.state.value}
+
+        handled = set(feature.data.get("handled_reviews", []))
+        pending = [
+            r for u, r in latest_reviews(gate.reviews).items()
+            if r["state"] == "CHANGES_REQUESTED" and r["id"] not in handled
+            and not u.endswith("[bot]") and await issues.can_write(u)
+        ]  # fmt: skip
+        if not pending:
+            return result | {"state": feature.state.value}
+
+        ids = sorted(r["id"] for r in pending)
+        who = ", ".join(sorted("@" + r["user"]["login"] for r in pending))
+        rounds = feature.data.get("review_rounds", 0) + 1
+        data = {"handled_reviews": sorted(handled | set(ids)), "review_rounds": rounds}
+        if rounds > gate.policy.limits.max_review_rounds:
+            feature = await self.store.transition(
+                feature,
+                S.BLOCKED_HUMAN,
+                reason=f"changes requested by {who}, past {rounds - 1} review rounds",
+                data=data | {"blocked_from": S.SPEC_APPROVAL.value},
+            )
+            await self._comment_once(
+                issues,
+                feature.number,
+                f"<!-- sf:artifact review-limit pr={pr['number']} round={rounds} -->",
+                f"The spec in #{pr['number']} has been through {rounds - 1} review rounds, the "
+                "policy's limit. Edit the spec in the PR yourself and approve it, or close the "
+                "PR to cancel the feature. `/sf retry` allows one more automatic revision.",
+            )
+        else:
+            feature = await self.store.transition(
+                feature,
+                S.SPEC_DRAFTING,
+                reason=f"changes requested by {who} in #{pr['number']} (round {rounds})",
+                data=data
+                | {"revision": {"pr": pr["number"], "branch": pr["head"]["ref"], "reviews": ids}},
+            )
+        feature = await self.advance(feature)
+        return result | {"state": feature.state.value, "revision_round": rounds}
+
+    async def spec_pr_closed(self, job: Job) -> dict[str, Any]:
+        """`pr.closed`: a merged spec PR approves the spec; closed unmerged cancels."""
+        assert self.repos is not None
+        p = job.payload
+        feature = await self.store.by_spec_pr(p["repo"], p["number"])
+        if feature is None:
+            return {"ignored": "not a spec PR"}
+        if feature.state in TERMINAL or feature.state == S.DECOMPOSING:
+            return {"ignored": f"already {feature.state}"}
+        issues = self.issues(feature.repo)
+        if not p.get("merged"):
+            feature = await self.store.transition(
+                feature,
+                S.CANCELLED,
+                reason=f"spec PR #{p['number']} closed without merging",
+            )
+            await self.sync(feature)
+            return {"state": feature.state.value}
+        if feature.state != S.SPEC_APPROVAL:
+            # Merged by hand mid-revision: the merged file is the spec; carry on from it.
+            log.warning("#%s merged while feature was %s", p["number"], feature.state)
+            feature = await self.store.transition(
+                feature, S.BLOCKED_HUMAN, reason=f"spec PR #{p['number']} merged mid-revision",
+                data={"blocked_from": S.SPEC_APPROVAL.value},
+            )  # fmt: skip
+            await self.sync(feature)
+            return {"state": feature.state.value}
+
+        repo = self.repos(feature.repo)
+        pr = await repo.pull(p["number"])
+        approvers = sorted(
+            u for u, r in latest_reviews(await repo.reviews(p["number"])).items()
+            if r["state"] == "APPROVED" and r.get("commit_id") == pr["head"]["sha"]
+        )  # fmt: skip
+        version = feature.data["spec_draft"]["version"]
+        feature = await self.store.set_spec_version(feature, version)
+        feature = await self.store.transition(
+            feature,
+            S.DECOMPOSING,
+            reason=f"spec v{version} approved by {', '.join('@' + a for a in approvers) or '?'}"
+            f" and merged (#{p['number']})",
+            data={
+                "spec_approved": {
+                    "pr": p["number"],
+                    "head_sha": pr["head"]["sha"],
+                    "merge_sha": pr.get("merge_commit_sha"),
+                    "approvers": approvers,
+                    "at": pr.get("merged_at"),
+                }
+            },
+        )
+        await self._comment_once(
+            issues,
+            feature.number,
+            f"<!-- sf:artifact spec-merged pr={p['number']} -->",
+            f"✅ Spec v{version} is approved and merged (#{p['number']}). Next: splitting it "
+            "into tasks (the decomposer isn't built yet, so planning pauses here).",
+        )
+        await self.advance(feature)
+        return {"state": feature.state.value, "approvers": approvers}
+
+    async def advance_job(self, job: Job) -> dict[str, Any]:
+        """`feature.advance` from the reconciler: redo whatever the state needs."""
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state in TERMINAL:
+            return {"ignored": "not active"}
+        feature = await self.advance(feature, tick=p.get("tick"))
+        return {"state": feature.state.value}
+
     # ---- the flow --------------------------------------------------------------------
 
-    async def advance(self, feature: Feature) -> Feature:
-        """Do what the current state needs, then mirror the result to GitHub."""
+    async def advance(self, feature: Feature, *, tick: str | None = None) -> Feature:
+        """Do what the current state needs, then mirror the result to GitHub.
+
+        Jobs are keyed by the time the state was entered, so repeating `advance` adds
+        nothing. A reconciler `tick` makes the recurring ones (approvals) run again.
+        """
         if feature.state == S.TRIAGE:
             # Triage (clarity check, `needs_info`) is roadmap 1.5; until then every
             # feature goes straight to drafting.
@@ -257,6 +421,17 @@ class PlanningFlow:
             )
             if job_id:
                 log.info("feature #%s: spec.pr job %s", feature.number, job_id)
+        if (
+            feature.state == S.SPEC_APPROVAL
+            and self.approvals
+            and (pr := feature.data.get("spec_pr"))
+        ):
+            when = tick or feature.updated_at.isoformat()
+            await self.queue.enqueue(
+                "pr.review",
+                {"repo": feature.repo, "number": pr["number"]},
+                key=f"pr.review:{feature.repo}#{pr['number']}:{when}",
+            )
         await self.sync(feature)
         return feature
 
@@ -306,6 +481,86 @@ class PlanningFlow:
             f"{head}\n\n<details><summary>Last draft</summary>\n\n~~~~markdown\n"
             f"{draft.markdown}~~~~\n</details>\n\n{marker}",
         )
+
+    async def _validate(self, repo: str, pr: int, sha: str) -> None:
+        await self.queue.enqueue(
+            "pr.validate",
+            {"repo": repo, "number": pr, "head_sha": sha},
+            key=f"pr.validate:{repo}#{pr}:{sha}",
+        )
+
+    async def _revision(self, feature: Feature) -> Revision | None:
+        """The review feedback a revision must address, from the reviews that asked."""
+        info = feature.data.get("revision")
+        if not info or self.repos is None:
+            return None
+        repo = self.repos(feature.repo)
+        reviews = {r["id"]: r for r in await repo.reviews(info["pr"])}
+        notes = []
+        for review_id in info["reviews"]:
+            review = reviews.get(review_id)
+            if review is None:
+                continue
+            author = review["user"]["login"]
+            if (review.get("body") or "").strip():
+                notes.append(ReviewNote(author=author, body=review["body"].strip()))
+            for c in await repo.review_comments(info["pr"], review_id):
+                notes.append(
+                    ReviewNote(
+                        author=author,
+                        body=c["body"],
+                        comment_id=c["id"],
+                        path=c.get("path"),
+                        line=c.get("line") or c.get("original_line"),
+                    )
+                )
+        return Revision(pr=info["pr"], branch=info["branch"], notes=notes)
+
+    async def _push_revision(
+        self, feature: Feature, draft: SpecDraft, repo: Repo
+    ) -> dict[str, Any]:
+        """Commit a revised draft onto the open spec PR, answer each comment, re-request review."""
+        assert draft.pr is not None and draft.branch is not None
+        rounds = feature.data.get("review_rounds", 1)
+        await repo.put_file(
+            draft.path,
+            branch=draft.branch,
+            text=draft.markdown,
+            message=f"Revise spec for #{feature.number} after review (round {rounds})\n\n"
+            f"{draft.summary}",
+        )
+        existing = await repo.pull_comments(draft.pr)
+        for reply in draft.replies:
+            marker = f"<!-- sf:artifact reply draft={draft.id} comment={reply.comment_id} -->"
+            if not any(marker in (c.get("body") or "") for c in existing):
+                await repo.reply_to_review_comment(
+                    draft.pr, reply.comment_id, f"{reply.reply}\n\n{marker}"
+                )
+        issues = self.issues(feature.repo)
+        await self._comment_once(
+            issues,
+            draft.pr,
+            f"<!-- sf:artifact revision draft={draft.id} -->",
+            f"✏️ Revised after review (round {rounds}): {draft.summary}",
+        )
+        pr = await repo.pull(draft.pr)
+        reviewers = sorted(
+            {r["user"]["login"] for r in await repo.reviews(draft.pr)
+             if r["id"] in feature.data.get("revision", {}).get("reviews", [])}
+        )  # fmt: skip
+        try:
+            await repo.request_reviewers(draft.pr, reviewers)
+        except GitHubError as exc:
+            log.warning("#%s: couldn't re-request review: %s", draft.pr, exc)
+        await self._validate(feature.repo, draft.pr, pr["head"]["sha"])
+        feature = await self.store.transition(
+            feature,
+            S.SPEC_APPROVAL,
+            reason=f"spec revised in #{draft.pr} (round {rounds}), review re-requested",
+            data={"revision": None},
+        )
+        await self.advance(feature)
+        return {"state": feature.state.value, "pr": draft.pr, "revised": True}
 
     async def _comment_once(self, issues: Issues, number: int, marker: str, body: str) -> None:
         comments = await issues.gh.get_all(f"/repos/{issues.repo}/issues/{number}/comments")

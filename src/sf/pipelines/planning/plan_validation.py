@@ -40,7 +40,7 @@ def validate_plan(
     # Spec pin
     if plan.feature != spec.front.feature:
         add("plan.feature", f"plan is for feature {plan.feature}, spec is for {spec.front.feature}")
-    if plan.spec_sha != spec_sha:
+    if not same_commit(plan.spec_sha, spec_sha):
         add("plan.spec_pin", f"plan is pinned to {plan.spec_sha}, merged spec is {spec_sha}")
     if plan.spec_version != spec.front.version:
         add(
@@ -139,6 +139,12 @@ def validate_plan(
                     )
 
     return issues
+
+
+def same_commit(a: str, b: str) -> bool:
+    """Whether two SHAs, either of them abbreviated (7+ characters), name one commit."""
+    a, b = a.lower(), b.lower()
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
 
 
 def _ac_number(ac_id: str) -> int:

@@ -102,11 +102,16 @@ def make_handlers(
         }
         if planning.writer is not None:
             handlers["spec.draft"] = planning.draft_spec
+        if planning.decomposer is not None:
+            handlers["plan.draft"] = planning.draft_plan
         if planning.repos is not None:
             handlers["spec.pr"] = planning.open_spec_pr
-            handlers["pr.closed"] = planning.spec_pr_closed
+            handlers["plan.pr"] = planning.open_plan_pr
+            handlers["pr.closed"] = planning.pr_closed
+        if planning.tasks is not None:
+            handlers["plan.apply"] = planning.apply_plan
         if planning.approvals is not None:
-            handlers["pr.review"] = planning.spec_pr_review
+            handlers["pr.review"] = planning.pr_review
         handlers["feature.advance"] = planning.advance_job
     if validator is not None:
         handlers["pr.validate"] = validator.handle

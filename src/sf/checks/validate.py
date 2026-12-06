@@ -19,7 +19,10 @@ from sf.github.repo import Repo
 from sf.jobs.queue import Job
 from sf.models.common import ValidationIssue
 from sf.models.spec import Spec, SpecParseError, parse_spec
+from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
+from sf.pipelines.planning.plan_validation import validate_plan
 from sf.pipelines.planning.spec_validation import validate_spec
+from sf.policy import POLICY_PATH, load_policy
 from sf.repo import load_repo_graph
 from sf.workspace import GitError, RepoMirror, git
 
@@ -27,6 +30,7 @@ log = logging.getLogger(__name__)
 
 CHECK_NAME = "sf/validate"
 SPEC_PATH = re.compile(r"^specs/(?P<number>[1-9]\d*)-[a-z0-9]+(?:-[a-z0-9]+)*/spec\.md$")
+PLAN_PATH = re.compile(r"^specs/(?P<number>[1-9]\d*)-[a-z0-9]+(?:-[a-z0-9]+)*/plan\.md$")
 
 
 class FileReport(BaseModel):
@@ -52,13 +56,20 @@ class Report(BaseModel):
             return "No factory documents changed"
         if self.ok:
             n = len(self.files)
-            return f"{n} spec{'s' if n > 1 else ''} valid"
+            kinds = {f.path.rsplit("/", 1)[-1] for f in self.files}
+            what = (
+                "spec" if kinds == {"spec.md"} else "plan" if kinds == {"plan.md"} else "document"
+            )
+            return f"{n} {what}{'s' if n > 1 else ''} valid"
         n = self.problems
         return f"{n} problem{'s' if n > 1 else ''} found"
 
     def summary(self) -> str:
         if not self.files:
-            return "This PR changes no `specs/*/spec.md`, so there is nothing to validate."
+            return (
+                "This PR changes no `specs/*/spec.md` or `specs/*/plan.md`, so there is nothing "
+                "to validate."
+            )
         lines = []
         for f in self.files:
             if not f.issues:
@@ -92,6 +103,10 @@ def _line_of(text: str, issue: ValidationIssue) -> int:
     """Where an issue points: the line naming its ref (an AC, a package), else 1."""
     if issue.code == "spec.open_questions":
         needle = "## Open questions"
+    elif issue.code == "plan.spec_pin":
+        needle = "spec_sha:" if "pinned to" in issue.message else "spec_version:"
+    elif issue.ref and issue.code.startswith("plan.") and issue.ref.startswith("T"):
+        needle = f"### {issue.ref}:"  # the task's own section, not the summary table
     elif issue.ref:
         needle = issue.ref
     else:
@@ -145,11 +160,79 @@ def check_spec(
     )
 
 
+def check_plan_file(
+    path: str,
+    text: str,
+    *,
+    spec_text: str | None,
+    spec_sha: str | None,
+    known_packages: set[str],
+    previous_text: str | None,
+    max_tasks: int,
+) -> FileReport:
+    """A plan is checked against the merged spec next to it on the base branch."""
+    issues: list[ValidationIssue] = []
+    match = PLAN_PATH.match(path)
+    if not match:
+        issues.append(
+            ValidationIssue(
+                code="plan.path",
+                message="plans live at specs/<feature number>-<lowercase-slug>/plan.md",
+            )
+        )
+    try:
+        plan = parse_plan(text)
+    except PlanParseError as exc:
+        issues += [ValidationIssue(code="plan.parse", message=p) for p in exc.problems]
+        return FileReport(path=path, issues=issues)
+    spec: Spec | None = None
+    try:
+        spec = parse_spec(spec_text) if spec_text is not None else None
+    except SpecParseError:
+        spec = None
+    if spec is None or spec_sha is None:
+        issues.append(
+            ValidationIssue(
+                code="plan.no_spec",
+                message="the spec next to this plan must be merged (and valid) before the plan",
+            )
+        )
+        return FileReport(path=path, issues=issues)
+    previous = None
+    if previous_text is not None:
+        try:
+            previous = parse_plan(previous_text)
+        except PlanParseError:
+            previous = None
+    issues += validate_plan(
+        plan,
+        spec,
+        spec_sha=spec_sha,
+        max_tasks=max_tasks,
+        known_packages=known_packages,
+        previous=previous,
+    )
+    return FileReport(
+        path=path,
+        issues=issues,
+        lines={i: _line_of(text, issue) for i, issue in enumerate(issues)},
+    )
+
+
 async def _show(mirror: Path, ref: str, path: str) -> str | None:
     try:
         return await git("show", f"{ref}:{path}", cwd=mirror)
     except GitError:
         return None
+
+
+async def _last_commit(mirror: Path, ref: str, path: str) -> str | None:
+    """The commit on `ref` that last changed `path`: for a spec, the one that merged it."""
+    try:
+        sha = (await git("log", "-1", "--format=%H", ref, "--", path, cwd=mirror)).strip()
+    except GitError:
+        return None
+    return sha or None
 
 
 class Validator:
@@ -161,13 +244,29 @@ class Validator:
         sha, base = pr["head"]["sha"], pr["base"]["ref"]
         mirror = self.mirrors[repo_name]
         specs = [f for f in files if f.startswith("specs/") and f.endswith("/spec.md")]
+        plans = [f for f in files if f.startswith("specs/") and f.endswith("/plan.md")]
+        base_ref = f"refs/heads/{base}"
         reports = []
         async with mirror.checkout(sha) as ws:
             known = {p.path for p in load_repo_graph(ws.path).packages()}
             for path in specs:
                 text = (ws.path / path).read_text()
-                previous = await _show(mirror.path, f"refs/heads/{base}", path)
+                previous = await _show(mirror.path, base_ref, path)
                 reports.append(check_spec(path, text, known_packages=known, previous_text=previous))
+            policy = load_policy(await _show(mirror.path, base_ref, POLICY_PATH)) if plans else None
+            for path in plans:
+                spec_path = path.rsplit("/", 1)[0] + "/spec.md"
+                reports.append(
+                    check_plan_file(
+                        path,
+                        (ws.path / path).read_text(),
+                        spec_text=await _show(mirror.path, base_ref, spec_path),
+                        spec_sha=await _last_commit(mirror.path, base_ref, spec_path),
+                        known_packages=known,
+                        previous_text=await _show(mirror.path, base_ref, path),
+                        max_tasks=policy.limits.max_tasks_per_feature if policy else 15,
+                    )
+                )
         return Report(sha=sha, files=reports)
 
     async def handle(self, job: Job) -> dict[str, Any]:

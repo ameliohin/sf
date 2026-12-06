@@ -26,6 +26,8 @@ from sf.orchestrator.handlers import make_handlers
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
+from sf.orchestrator.tasks import TaskStore
+from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
@@ -122,6 +124,7 @@ async def serve(
             )
 
     writer = SpecWriter(agent, mirrors, SpecDraftStore(pool))
+    decomposer = Decomposer(agent, mirrors, PlanDraftStore(pool))
     features = FeatureStore(pool)
     planning = PlanningFlow(
         features,
@@ -131,6 +134,9 @@ async def serve(
         drafts=writer.drafts,
         repos=lambda r: Repo(gh, r),
         approvals=ApprovalsCheck(lambda r: Repo(gh, r), mirrors),
+        decomposer=decomposer,
+        plan_drafts=decomposer.drafts,
+        tasks=TaskStore(pool),
     )
     validator = Validator(lambda r: Repo(gh, r), mirrors)
     handlers = make_handlers(

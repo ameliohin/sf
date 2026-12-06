@@ -339,7 +339,7 @@ def _parse_or_none(text: str | None) -> Spec | None:
         return None
 
 
-def _known_replies(replies: list[Reply], revision: Revision | None) -> list[Reply]:
+def known_replies(replies: list[Reply], revision: Revision | None) -> list[Reply]:
     """Replies to comments that exist, one per comment (the model may invent ids)."""
     if revision is None:
         return []
@@ -468,7 +468,7 @@ class SpecWriter:
                 transcripts=transcripts,
                 pr=revision.pr if revision else None,
                 branch=revision.branch if revision else None,
-                replies=_known_replies(output.replies, revision),
+                replies=known_replies(output.replies, revision),
             )
 
     @staticmethod

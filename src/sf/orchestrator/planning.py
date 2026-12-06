@@ -12,13 +12,14 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import UTC
-from typing import Any
+from typing import Any, NamedTuple
 
 from sf.checks.approvals import ApprovalsCheck
 from sf.github.errors import GitHubError
 from sf.github.issues import Issues
 from sf.github.repo import Repo
 from sf.jobs.queue import Job, JobQueue
+from sf.models.spec import parse_spec
 from sf.orchestrator.feature import (
     TERMINAL,
     Feature,
@@ -26,6 +27,9 @@ from sf.orchestrator.feature import (
     FeatureStore,
     InvalidTransition,
 )
+from sf.orchestrator.tasks import PlanApplier, PlanLinks, TaskStore, summarize
+from sf.pipelines.planning.decomposer import Decomposer, PlanDraft, PlanDraftStore
+from sf.pipelines.planning.plan_md import GENERATED_END, GENERATED_START, parse_plan
 from sf.pipelines.planning.spec_writer import (
     ReviewNote,
     Revision,
@@ -33,6 +37,7 @@ from sf.pipelines.planning.spec_writer import (
     SpecDraftStore,
     SpecWriter,
 )
+from sf.policy import POLICY_PATH, load_policy
 from sf.policy.approvals import latest_reviews
 
 log = logging.getLogger(__name__)
@@ -43,15 +48,52 @@ _DENIED_MARKER = "<!-- sf:artifact start-denied -->"
 SPEC_DRAFT_ATTEMPTS = 3  # job attempts; each runs up to SpecWriter.max_attempts agent runs
 
 
-def render_status(feature: Feature, last_step: str) -> str:
-    spec = f"v{feature.spec_version}" if feature.spec_version else "—"
+class Doc(NamedTuple):
+    """A planning document and the states its PR goes through."""
+
+    kind: str  # "spec" | "plan"
+    drafting: FeatureState
+    review: FeatureState
+    approval: FeatureState
+
+    @property
+    def pr_key(self) -> str:
+        return f"{self.kind}_pr"
+
+    @property
+    def draft_key(self) -> str:
+        return f"{self.kind}_draft"
+
+
+SPEC = Doc("spec", S.SPEC_DRAFTING, S.SPEC_REVIEW, S.SPEC_APPROVAL)
+PLAN = Doc("plan", S.DECOMPOSING, S.PLAN_REVIEW, S.PLAN_APPROVAL)
+DOCS = {d.kind: d for d in (SPEC, PLAN)}
+
+
+def render_status(feature: Feature, last_step: str, tasks: str = "—") -> str:
+    revising = bool(feature.data.get("revision"))
+    spec = "—"
     if draft := feature.data.get("spec_draft"):
         spec = f"draft v{draft['version']}, `{draft['path']}` (not in a PR yet)"
         if pr := feature.data.get("spec_pr"):
             spec = f"draft v{draft['version']} in #{pr['number']}, waiting for review"
-            if feature.data.get("revision"):
+            if revising and "plan_draft" not in feature.data:
                 spec = f"draft v{draft['version']} in #{pr['number']}, being revised after review"
-    plan = f"rev {feature.plan_revision}" if feature.plan_revision else "—"
+    if approved := feature.data.get("spec_approved"):
+        spec = f"v{feature.spec_version} approved @ {(approved.get('merge_sha') or '?')[:7]}"
+        spec += f" · #{approved['pr']}"
+    plan = "—"
+    if draft := feature.data.get("plan_draft"):
+        plan = f"draft rev {draft['revision']}, `{draft['path']}` (not in a PR yet)"
+        if pr := feature.data.get("plan_pr"):
+            plan = f"draft rev {draft['revision']} in #{pr['number']}, waiting for review"
+            if revising:
+                plan = (
+                    f"draft rev {draft['revision']} in #{pr['number']}, being revised after review"
+                )
+    if approved := feature.data.get("plan_approved"):
+        plan = f"rev {feature.plan_revision} approved @ {(approved.get('merge_sha') or '?')[:7]}"
+        plan += f" · #{approved['pr']}"
     started = f" · started by @{feature.started_by}" if feature.started_by else ""
     updated = feature.updated_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     return (
@@ -59,7 +101,7 @@ def render_status(feature: Feature, last_step: str) -> str:
         f"**State:** {feature.state.display}\n"
         f"**Spec:** {spec}\n"
         f"**Plan:** {plan}\n"
-        "**Tasks:** —\n"
+        f"**Tasks:** {tasks}\n"
         f"**Cost so far:** ${feature.cost_usd:.2f}\n\n"
         f"<sub>Software Factory status, updated {updated}{started} · last step: {last_step}. "
         "Edits inside this block are overwritten.</sub>\n"
@@ -78,6 +120,9 @@ class PlanningFlow:
         drafts: SpecDraftStore | None = None,
         repos: Callable[[str], Repo] | None = None,
         approvals: ApprovalsCheck | None = None,
+        decomposer: Decomposer | None = None,
+        plan_drafts: PlanDraftStore | None = None,
+        tasks: TaskStore | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
@@ -86,6 +131,9 @@ class PlanningFlow:
         self.drafts = drafts
         self.repos = repos
         self.approvals = approvals
+        self.decomposer = decomposer
+        self.plan_drafts = plan_drafts
+        self.tasks = tasks
 
     # ---- job handlers ----------------------------------------------------------------
 
@@ -206,7 +254,7 @@ class PlanningFlow:
         draft = await self.drafts.get(feature.data["spec_draft"]["id"])
         repo = self.repos(feature.repo)
         if draft.branch and draft.pr:
-            return await self._push_revision(feature, draft, repo)
+            return await self._push_revision(feature, SPEC, draft, repo)
 
         # One branch per draft: a redraft never rewrites a branch a human may have touched.
         branch = f"sf/spec/{feature.number}-draft-{draft.id}"
@@ -251,33 +299,137 @@ class PlanningFlow:
         await self.advance(feature)
         return {"state": feature.state.value, "pr": pr["number"], "branch": branch}
 
-    async def spec_pr_review(self, job: Job) -> dict[str, Any]:
+    async def draft_plan(self, job: Job) -> dict[str, Any]:
+        """`plan.draft`: have the decomposer split the merged spec into tasks."""
+        assert self.decomposer is not None and self.plan_drafts is not None
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != S.DECOMPOSING:
+            return {"ignored": f"not decomposing ({feature.state if feature else 'untracked'})"}
+        issues = self.issues(feature.repo)
+
+        draft = await self.plan_drafts.for_job(job.id)
+        if draft is None:
+            policy = await self._policy(feature.repo)
+            draft = await self.decomposer.write(
+                job.id,
+                feature.repo,
+                number=feature.number,
+                spec_path=feature.data["spec_draft"]["path"],
+                spec_sha=feature.data["spec_approved"]["merge_sha"],
+                max_tasks=policy.limits.max_tasks_per_feature,
+                revision=await self._revision(feature),
+            )
+            feature = await self.store.add_cost(feature, draft.cost_usd)
+
+        info = {"id": draft.id, "revision": draft.revision, "path": draft.path}
+        if draft.valid:
+            tries = f"{draft.attempts} attempt{'s' if draft.attempts > 1 else ''}"
+            what = "revised" if draft.branch else "drafted"
+            feature = await self.store.transition(
+                feature,
+                S.PLAN_REVIEW,
+                reason=f"plan rev {draft.revision} {what} ({tries}, ${draft.cost_usd:.2f})",
+                data={"plan_draft": info},
+            )
+        else:
+            await self._report_invalid_plan(issues, draft)
+            feature = await self.store.transition(
+                feature,
+                S.BLOCKED_HUMAN,
+                reason=f"plan still invalid after {draft.attempts} attempts",
+                data={"blocked_from": S.DECOMPOSING.value, "plan_draft": info},
+            )
+        await self.advance(feature)
+        return {
+            "state": feature.state.value,
+            "draft": draft.id,
+            "valid": draft.valid,
+            "cost_usd": float(draft.cost_usd),
+        }
+
+    async def open_plan_pr(self, job: Job) -> dict[str, Any]:
+        """`plan.pr`: commit the valid plan to its own branch and open the plan PR."""
+        assert self.repos is not None and self.plan_drafts is not None
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != S.PLAN_REVIEW:
+            return {"ignored": f"not in plan review ({feature.state if feature else 'untracked'})"}
+        draft = await self.plan_drafts.get(feature.data["plan_draft"]["id"])
+        repo = self.repos(feature.repo)
+        if draft.branch and draft.pr:
+            return await self._push_revision(feature, PLAN, draft, repo)
+
+        branch = f"sf/plan/{feature.number}-draft-{draft.id}"
+        await repo.create_branch(branch, draft.base_sha)
+        title = draft.markdown.split("\n# Plan:", 1)[-1].split("\n", 1)[0].strip()
+        subject = f"Plan for #{feature.number}: {title} (rev {draft.revision})"
+        await repo.put_file(
+            draft.path, branch=branch, text=draft.markdown, message=f"{subject}\n\n{draft.summary}"
+        )
+        pr = await repo.open_pull(
+            head=branch,
+            base="main",
+            title=f"Plan: {title} (#{feature.number})",
+            body=render_plan_pr_body(feature, draft),
+        )
+        await self._validate(feature.repo, pr["number"], pr["head"]["sha"])
+        merge_error = await repo.enable_auto_merge(pr["node_id"])
+        if merge_error:
+            log.warning("#%s: auto-merge not enabled: %s", pr["number"], merge_error)
+        feature = await self.store.transition(
+            feature,
+            S.PLAN_APPROVAL,
+            reason=f"plan PR #{pr['number']} opened (plan critic not built yet)",
+            data={
+                "plan_pr": {
+                    "number": pr["number"],
+                    "branch": branch,
+                    "url": pr["html_url"],
+                    "auto_merge": merge_error or "enabled",
+                }
+            },
+        )
+        await self._comment_once(
+            self.issues(feature.repo),
+            feature.number,
+            f"<!-- sf:artifact plan-pr pr={pr['number']} -->",
+            f"🗂️ The plan (rev {draft.revision}) is ready for review in #{pr['number']}.\n\n"
+            f"> {draft.summary}\n\nApprove the PR to accept it: SF then opens one issue per "
+            "task. Or request changes with comments to have it revised.",
+        )
+        await self.advance(feature)
+        return {"state": feature.state.value, "pr": pr["number"], "branch": branch}
+
+    async def pr_review(self, job: Job) -> dict[str, Any]:
         """`pr.review`: recompute `sf/approvals`; changes requested start a revision."""
         assert self.repos is not None and self.approvals is not None
         p = job.payload
-        feature = await self.store.by_spec_pr(p["repo"], p["number"])
-        if feature is None:
-            return {"ignored": "not a spec PR"}
+        found = await self.store.by_doc_pr(p["repo"], p["number"])
+        if found is None:
+            return {"ignored": "not a spec or plan PR"}
+        feature, kind = found
+        doc = DOCS[kind]
         repo = self.repos(feature.repo)
         pr = await repo.pull(p["number"])
         if pr["state"] != "open":
             return {"ignored": "PR is not open"}
-        spec_pr = feature.data["spec_pr"]
-        if "auto_merge" not in spec_pr and pr.get("auto_merge") is None:
+        info = feature.data[doc.pr_key]
+        if "auto_merge" not in info and pr.get("auto_merge") is None:
             # Opened before auto-merge existed: try once, and remember the outcome.
             error = await repo.enable_auto_merge(pr["node_id"])
             feature = await self.store.merge_data(
-                feature, {"spec_pr": spec_pr | {"auto_merge": error or "enabled"}}
+                feature, {doc.pr_key: info | {"auto_merge": error or "enabled"}}
             )
         issues = self.issues(feature.repo)
         issue = await issues.get(feature.number)
-        gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue)
+        gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue, kind)
         await self.approvals.report(feature.repo, pr["head"]["sha"], gate.verdict)
         result: dict[str, Any] = {
             "approved": gate.verdict.approved,
             "waiting": [r.label for r in gate.verdict.requirements if not r.approved_by],
         }
-        if feature.state != S.SPEC_APPROVAL:
+        if feature.state != doc.approval:
             return result | {"state": feature.state.value}
 
         handled = set(feature.data.get("handled_reviews", []))
@@ -298,20 +450,20 @@ class PlanningFlow:
                 feature,
                 S.BLOCKED_HUMAN,
                 reason=f"changes requested by {who}, past {rounds - 1} review rounds",
-                data=data | {"blocked_from": S.SPEC_APPROVAL.value},
+                data=data | {"blocked_from": doc.approval.value},
             )
             await self._comment_once(
                 issues,
                 feature.number,
                 f"<!-- sf:artifact review-limit pr={pr['number']} round={rounds} -->",
-                f"The spec in #{pr['number']} has been through {rounds - 1} review rounds, the "
-                "policy's limit. Edit the spec in the PR yourself and approve it, or close the "
+                f"The {kind} in #{pr['number']} has been through {rounds - 1} review rounds, the "
+                f"policy's limit. Edit the {kind} in the PR yourself and approve it, or close the "
                 "PR to cancel the feature. `/sf retry` allows one more automatic revision.",
             )
         else:
             feature = await self.store.transition(
                 feature,
-                S.SPEC_DRAFTING,
+                doc.drafting,
                 reason=f"changes requested by {who} in #{pr['number']} (round {rounds})",
                 data=data
                 | {"revision": {"pr": pr["number"], "branch": pr["head"]["ref"], "reviews": ids}},
@@ -319,41 +471,53 @@ class PlanningFlow:
         feature = await self.advance(feature)
         return result | {"state": feature.state.value, "revision_round": rounds}
 
-    async def _finish_approvals_check(self, feature: Feature, pr: dict[str, Any]) -> None:
+    spec_pr_review = pr_review
+
+    async def _finish_approvals_check(
+        self, feature: Feature, pr: dict[str, Any], kind: str = "spec"
+    ) -> None:
         """Leave `sf/approvals` finished on the merged commit, not pending forever."""
         assert self.approvals is not None
         try:
             issue = await self.issues(feature.repo).get(feature.number)
-            gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue)
+            gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue, kind)
             await self.approvals.report(feature.repo, pr["head"]["sha"], gate.verdict, merged=True)
         except Exception:  # cosmetic: never block recording the merge
             log.warning("couldn't finish %s on #%s", "sf/approvals", pr["number"], exc_info=True)
 
-    async def spec_pr_closed(self, job: Job) -> dict[str, Any]:
-        """`pr.closed`: a merged spec PR approves the spec; closed unmerged cancels."""
+    async def pr_closed(self, job: Job) -> dict[str, Any]:
+        """`pr.closed`: a merged spec or plan PR approves it; closed unmerged cancels."""
         assert self.repos is not None
         p = job.payload
-        feature = await self.store.by_spec_pr(p["repo"], p["number"])
-        if feature is None:
-            return {"ignored": "not a spec PR"}
-        if feature.state in TERMINAL or feature.state == S.DECOMPOSING:
+        found = await self.store.by_doc_pr(p["repo"], p["number"])
+        if found is None:
+            return {"ignored": "not a spec or plan PR"}
+        feature, kind = found
+        doc = DOCS[kind]
+        in_flight = {doc.drafting, doc.review, doc.approval}
+        blocked_here = feature.state == S.BLOCKED_HUMAN and feature.data.get("blocked_from") in {
+            s.value for s in in_flight
+        }
+        if feature.state not in in_flight and not blocked_here:
             return {"ignored": f"already {feature.state}"}
-        issues = self.issues(feature.repo)
         if not p.get("merged"):
             feature = await self.store.transition(
                 feature,
                 S.CANCELLED,
-                reason=f"spec PR #{p['number']} closed without merging",
+                reason=f"{kind} PR #{p['number']} closed without merging",
             )
             await self.sync(feature)
             return {"state": feature.state.value}
-        if feature.state != S.SPEC_APPROVAL:
-            # Merged by hand mid-revision: the merged file is the spec; carry on from it.
+        if feature.state != doc.approval:
+            # Merged by hand mid-revision: a human decides how to go on.
             log.warning("#%s merged while feature was %s", p["number"], feature.state)
-            feature = await self.store.transition(
-                feature, S.BLOCKED_HUMAN, reason=f"spec PR #{p['number']} merged mid-revision",
-                data={"blocked_from": S.SPEC_APPROVAL.value},
-            )  # fmt: skip
+            if feature.state != S.BLOCKED_HUMAN:
+                feature = await self.store.transition(
+                    feature,
+                    S.BLOCKED_HUMAN,
+                    reason=f"{kind} PR #{p['number']} merged mid-revision",
+                    data={"blocked_from": doc.approval.value},
+                )
             await self.sync(feature)
             return {"state": feature.state.value}
 
@@ -363,33 +527,91 @@ class PlanningFlow:
             u for u, r in latest_reviews(await repo.reviews(p["number"])).items()
             if r["state"] == "APPROVED" and r.get("commit_id") == pr["head"]["sha"]
         )  # fmt: skip
-        await self._finish_approvals_check(feature, pr)
-        version = feature.data["spec_draft"]["version"]
-        feature = await self.store.set_spec_version(feature, version)
-        feature = await self.store.transition(
-            feature,
-            S.DECOMPOSING,
-            reason=f"spec v{version} approved by {', '.join('@' + a for a in approvers) or '?'}"
-            f" and merged (#{p['number']})",
-            data={
-                "spec_approved": {
-                    "pr": p["number"],
-                    "head_sha": pr["head"]["sha"],
-                    "merge_sha": pr.get("merge_commit_sha"),
-                    "approvers": approvers,
-                    "at": pr.get("merged_at"),
-                }
-            },
+        await self._finish_approvals_check(feature, pr, kind)
+        approved = {
+            "pr": p["number"],
+            "head_sha": pr["head"]["sha"],
+            "merge_sha": pr.get("merge_commit_sha"),
+            "approvers": approvers,
+            "at": pr.get("merged_at"),
+        }
+        by = ", ".join("@" + a for a in approvers) or "?"
+        issues = self.issues(feature.repo)
+        if kind == "spec":
+            version = feature.data["spec_draft"]["version"]
+            feature = await self.store.set_spec_version(feature, version)
+            feature = await self.store.transition(
+                feature,
+                S.DECOMPOSING,
+                reason=f"spec v{version} approved by {by} and merged (#{p['number']})",
+                data={"spec_approved": approved, "review_rounds": 0},
+            )
+            await self._comment_once(
+                issues,
+                feature.number,
+                f"<!-- sf:artifact spec-merged pr={p['number']} -->",
+                f"✅ Spec v{version} is approved and merged (#{p['number']}). Next: the "
+                "decomposer splits it into tasks, for review in a plan PR.",
+            )
+        else:
+            revision = feature.data["plan_draft"]["revision"]
+            feature = await self.store.set_plan_revision(feature, revision)
+            feature = await self.store.transition(
+                feature,
+                S.IN_DELIVERY,
+                reason=f"plan rev {revision} approved by {by} and merged (#{p['number']})",
+                data={"plan_approved": approved | {"revision": revision}, "review_rounds": 0},
+            )
+        await self.advance(feature)
+        return {"state": feature.state.value, "approvers": approvers}
+
+    spec_pr_closed = pr_closed
+
+    async def apply_plan(self, job: Job) -> dict[str, Any]:
+        """`plan.apply`: open (or update) one issue per task of the merged plan."""
+        assert self.repos is not None and self.tasks is not None
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != S.IN_DELIVERY:
+            return {"ignored": f"not in delivery ({feature.state if feature else 'untracked'})"}
+        approved = feature.data["plan_approved"]
+        if feature.data.get("tasks_applied") == approved["revision"]:
+            return {"ignored": f"plan rev {approved['revision']} already applied"}
+        repo = self.repos(feature.repo)
+        spec_path = feature.data["spec_draft"]["path"]
+        spec_sha = feature.data["spec_approved"]["merge_sha"]
+        path = feature.data["plan_draft"]["path"]
+        spec_file = await repo.file(spec_path, spec_sha)
+        plan_file = await repo.file(path, approved["merge_sha"])
+        if spec_file is None or plan_file is None:
+            raise LookupError(f"#{feature.number}: merged spec or plan not found")
+        spec, plan = parse_spec(spec_file[0]), parse_plan(plan_file[0])
+        links = PlanLinks(
+            repo=feature.repo, spec_path=spec_path, spec_sha=spec_sha, plan_path=path,
+            plan_sha=approved["merge_sha"], plan_pr=approved["pr"],
+        )  # fmt: skip
+        issues = self.issues(feature.repo)
+        issue = await issues.get(feature.number)
+        tasks = await PlanApplier(self.tasks).apply(issues, issue, plan, spec, links)
+        feature = await self.store.merge_data(feature, {"tasks_applied": plan.revision})
+        by_key = {t.key: t for t in tasks}
+        rows = "\n".join(
+            f"| {t.key} | #{by_key[t.key].issue_number} | {t.title} | "
+            f"{', '.join(t.depends_on) or '—'} | {by_key[t.key].state.display} |"
+            for t in plan.active_tasks
+            if t.key in by_key
         )
         await self._comment_once(
             issues,
             feature.number,
-            f"<!-- sf:artifact spec-merged pr={p['number']} -->",
-            f"✅ Spec v{version} is approved and merged (#{p['number']}). Next: splitting it "
-            "into tasks (the decomposer isn't built yet, so planning pauses here).",
+            f"<!-- sf:artifact tasks rev={plan.revision} -->",
+            f"✅ Plan rev {plan.revision} is approved and merged (#{approved['pr']}). "
+            f"Its tasks are open as sub-issues of this feature:\n\n"
+            "| Key | Issue | Task | Depends on | State |\n|---|---|---|---|---|\n"
+            f"{rows}\n\nDelivery (coding agents) isn't built yet, so the tasks wait here.",
         )
-        await self.advance(feature)
-        return {"state": feature.state.value, "approvers": approvers}
+        await self.sync(feature)
+        return {"state": feature.state.value, "tasks": {t.key: t.issue_number for t in tasks}}
 
     async def advance_job(self, job: Job) -> dict[str, Any]:
         """`feature.advance` from the reconciler: redo whatever the state needs."""
@@ -432,19 +654,46 @@ class PlanningFlow:
             )
             if job_id:
                 log.info("feature #%s: spec.pr job %s", feature.number, job_id)
+        if feature.state == S.DECOMPOSING and self.decomposer is not None:
+            await self._enqueue("plan.draft", feature, max_attempts=SPEC_DRAFT_ATTEMPTS)
+        if feature.state == S.PLAN_REVIEW and self.repos is not None:
+            # The plan critic (roadmap 1.8) will run here; for now the plan goes straight to a PR.
+            await self._enqueue("plan.pr", feature)
+        for doc in (SPEC, PLAN):
+            if (
+                feature.state == doc.approval
+                and self.approvals
+                and (pr := feature.data.get(doc.pr_key))
+            ):
+                when = tick or feature.updated_at.isoformat()
+                await self.queue.enqueue(
+                    "pr.review",
+                    {"repo": feature.repo, "number": pr["number"]},
+                    key=f"pr.review:{feature.repo}#{pr['number']}:{when}",
+                )
         if (
-            feature.state == S.SPEC_APPROVAL
-            and self.approvals
-            and (pr := feature.data.get("spec_pr"))
+            feature.state == S.IN_DELIVERY
+            and self.tasks is not None
+            and (approved := feature.data.get("plan_approved"))
+            and feature.data.get("tasks_applied") != approved["revision"]
         ):
-            when = tick or feature.updated_at.isoformat()
-            await self.queue.enqueue(
-                "pr.review",
-                {"repo": feature.repo, "number": pr["number"]},
-                key=f"pr.review:{feature.repo}#{pr['number']}:{when}",
-            )
+            await self._enqueue("plan.apply", feature, suffix=f"rev{approved['revision']}")
         await self.sync(feature)
         return feature
+
+    async def _enqueue(
+        self, kind: str, feature: Feature, *, suffix: str | None = None, max_attempts: int = 5
+    ) -> None:
+        """A job for the state the feature is in, once per entry into that state."""
+        when = suffix or feature.updated_at.isoformat()
+        job_id = await self.queue.enqueue(
+            kind,
+            {"repo": feature.repo, "number": feature.number},
+            key=f"{kind}:{feature.repo}#{feature.number}:{when}",
+            max_attempts=max_attempts,
+        )
+        if job_id:
+            log.info("feature #%s: %s job %s", feature.number, kind, job_id)
 
     async def sync(self, feature: Feature) -> None:
         """Make the issue's labels and status block match the database."""
@@ -457,7 +706,10 @@ class PlanningFlow:
             await issues.add_labels(issue, ["sf:human"])
         else:
             await issues.remove_label(issue, "sf:human")
-        await issues.set_status_block(issue, render_status(feature, last_step))
+        tasks = summarize(await self.tasks.for_feature(feature.repo, feature.number)) if (
+            self.tasks is not None and feature.data.get("tasks_applied")
+        ) else "—"  # fmt: skip
+        await issues.set_status_block(issue, render_status(feature, last_step, tasks))
 
     # ---- helpers ---------------------------------------------------------------------
 
@@ -528,21 +780,22 @@ class PlanningFlow:
         return Revision(pr=info["pr"], branch=info["branch"], notes=notes)
 
     async def _push_revision(
-        self, feature: Feature, draft: SpecDraft, repo: Repo
+        self, feature: Feature, doc: Doc, draft: SpecDraft | PlanDraft, repo: Repo
     ) -> dict[str, Any]:
-        """Commit a revised draft onto the open spec PR, answer each comment, re-request review."""
+        """Commit a revised draft onto its open PR, answer each comment, re-request review."""
         assert draft.pr is not None and draft.branch is not None
         rounds = feature.data.get("review_rounds", 1)
+        tag = f"draft={draft.id}" if doc is SPEC else f"plan-draft={draft.id}"
         await repo.put_file(
             draft.path,
             branch=draft.branch,
             text=draft.markdown,
-            message=f"Revise spec for #{feature.number} after review (round {rounds})\n\n"
+            message=f"Revise {doc.kind} for #{feature.number} after review (round {rounds})\n\n"
             f"{draft.summary}",
         )
         existing = await repo.pull_comments(draft.pr)
         for reply in draft.replies:
-            marker = f"<!-- sf:artifact reply draft={draft.id} comment={reply.comment_id} -->"
+            marker = f"<!-- sf:artifact reply {tag} comment={reply.comment_id} -->"
             if not any(marker in (c.get("body") or "") for c in existing):
                 await repo.reply_to_review_comment(
                     draft.pr, reply.comment_id, f"{reply.reply}\n\n{marker}"
@@ -551,7 +804,7 @@ class PlanningFlow:
         await self._comment_once(
             issues,
             draft.pr,
-            f"<!-- sf:artifact revision draft={draft.id} -->",
+            f"<!-- sf:artifact revision {tag} -->",
             f"✏️ Revised after review (round {rounds}): {draft.summary}",
         )
         pr = await repo.pull(draft.pr)
@@ -566,12 +819,31 @@ class PlanningFlow:
         await self._validate(feature.repo, draft.pr, pr["head"]["sha"])
         feature = await self.store.transition(
             feature,
-            S.SPEC_APPROVAL,
-            reason=f"spec revised in #{draft.pr} (round {rounds}), review re-requested",
+            doc.approval,
+            reason=f"{doc.kind} revised in #{draft.pr} (round {rounds}), review re-requested",
             data={"revision": None},
         )
         await self.advance(feature)
         return {"state": feature.state.value, "pr": draft.pr, "revised": True}
+
+    async def _policy(self, repo_name: str) -> Any:
+        assert self.repos is not None
+        found = await self.repos(repo_name).file(POLICY_PATH, "main")
+        return load_policy(found[0] if found else None)
+
+    async def _report_invalid_plan(self, issues: Issues, draft: PlanDraft) -> None:
+        found = "\n".join(
+            f"- `{i.code}`{f' ({i.ref})' if i.ref else ''}: {i.message}" for i in draft.issues
+        )
+        await self._comment_once(
+            issues,
+            draft.number,
+            f"<!-- sf:artifact plan-draft-invalid draft={draft.id} -->",
+            f"The decomposer couldn't produce a valid plan in {draft.attempts} attempts. "
+            f"Problems in the last plan:\n\n{found}\n\nIf the spec is the problem, change it "
+            "with a new spec PR; otherwise comment `/sf retry`.\n\n<details><summary>Last plan"
+            f"</summary>\n\n~~~~markdown\n{draft.markdown}~~~~\n</details>",
+        )
 
     async def _comment_once(self, issues: Issues, number: int, marker: str, body: str) -> None:
         comments = await issues.gh.get_all(f"/repos/{issues.repo}/issues/{number}/comments")
@@ -609,4 +881,22 @@ def render_spec_pr_body(feature: Feature, draft: SpecDraft) -> str:
         f"<sub>draft {draft.id} · {tries} · ${draft.cost_usd:.2f} · "
         f"based on `{draft.base_sha[:7]}`</sub>\n\n"
         f"<!-- sf:artifact spec-pr feature={feature.number} draft={draft.id} -->"
+    )
+
+
+def render_plan_pr_body(feature: Feature, draft: PlanDraft) -> str:
+    tries = f"{draft.attempts} attempt{'s' if draft.attempts > 1 else ''}"
+    summary = draft.markdown.split(GENERATED_START, 1)[-1].split(GENERATED_END, 1)[0].strip()
+    return (
+        f"Plan for #{feature.number}, revision {draft.revision}, drafted by Software Factory "
+        f"from the spec merged at `{draft.spec_sha[:7]}`.\n\n"
+        f"> {draft.summary}\n\n{summary}\n\n"
+        "**This PR is how the plan gets decided:**\n"
+        "- **Approve** to accept it. SF then opens one issue per task, as sub-issues of "
+        f"#{feature.number}.\n"
+        "- **Request changes** with comments to have the decomposer revise it.\n"
+        f"- Or edit the task sections of `{draft.path}` yourself: `sf/validate` re-checks every "
+        "push.\n\n"
+        f"<sub>plan draft {draft.id} · {tries} · ${draft.cost_usd:.2f}</sub>\n\n"
+        f"<!-- sf:artifact plan-pr feature={feature.number} draft={draft.id} -->"
     )

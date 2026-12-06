@@ -173,6 +173,32 @@ class FeatureStore:
             row = await cur.fetchone()
         return Feature.model_validate(row) if row else None
 
+    async def by_doc_pr(self, repo: str, pr: int) -> tuple[Feature, str] | None:
+        """The feature whose spec or plan PR this is, and which of the two."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features WHERE repo = %s AND ("
+                " (data->'spec_pr'->>'number')::int = %s"
+                " OR (data->'plan_pr'->>'number')::int = %s)",
+                (repo, pr, pr),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        feature = Feature.model_validate(row)
+        plan_pr = (feature.data.get("plan_pr") or {}).get("number")
+        return feature, "plan" if plan_pr == pr else "spec"
+
+    async def set_plan_revision(self, feature: Feature, revision: int) -> Feature:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET plan_revision = %s WHERE repo = %s AND number = %s"
+                " RETURNING *",
+                (revision, feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
+
     async def merge_data(self, feature: Feature, data: dict[str, Any]) -> Feature:
         """Merge top-level keys into `data` without a transition (or touching updated_at)."""
         async with self.pool.connection() as conn:

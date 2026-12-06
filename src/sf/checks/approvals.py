@@ -60,13 +60,24 @@ class ApprovalsCheck:
         return policy, CodeOwners([], None)
 
     async def spec_gate(
-        self, repo_name: str, pr: dict[str, Any], feature: Feature, issue: dict[str, Any]
+        self,
+        repo_name: str,
+        pr: dict[str, Any],
+        feature: Feature,
+        issue: dict[str, Any],
+        kind: str = "spec",
     ) -> SpecGate:
+        """The gate of a spec PR (`kind="spec"`) or a plan PR (`kind="plan"`).
+
+        Risk and packages come from the spec: the PR's own version for a spec PR, the
+        merged one on the base branch for a plan PR.
+        """
         repo = self.repos(repo_name)
         sha = pr["head"]["sha"]
         policy, codeowners = await self.base_policy(repo_name, pr["base"]["ref"])
         path = feature.data["spec_draft"]["path"]
-        text = await self.mirrors[repo_name].show(sha, path)
+        ref = sha if kind == "spec" else f"refs/heads/{pr['base']['ref']}"
+        text = await self.mirrors[repo_name].show(ref, path)
         try:
             spec = parse_spec(text or "")
             risk, packages = spec.front.risk, spec.front.packages
@@ -74,7 +85,7 @@ class ApprovalsCheck:
             risk, packages = Risk.HIGH, []  # unreadable: ask for the stricter gate
         reqs = requirements(
             policy,
-            gate_roles(policy.gates.spec, risk),
+            gate_roles(policy.gates.plan if kind == "plan" else policy.gates.spec, risk),
             feature_owners=feature_owners(issue, feature),
             packages=packages,
             codeowners=codeowners,

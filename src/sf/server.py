@@ -22,6 +22,7 @@ from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.router import route
+from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
 from sf.workspace import RepoMirror
@@ -116,7 +117,14 @@ async def serve(
                 await queue.counts() or "{}",
             )
 
-    planning = PlanningFlow(FeatureStore(pool), queue, lambda r: Issues(gh, r))
+    writer = SpecWriter(agent, mirrors, SpecDraftStore(pool))
+    planning = PlanningFlow(
+        FeatureStore(pool),
+        queue,
+        lambda r: Issues(gh, r),
+        writer=writer,
+        drafts=writer.drafts,
+    )
     handlers = make_handlers(gh, mirrors=mirrors, agent=agent, planning=planning)
     tasks = [
         asyncio.create_task(

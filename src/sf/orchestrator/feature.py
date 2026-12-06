@@ -132,6 +132,13 @@ class FeatureStore:
             raise InvalidTransition(f"#{feature.number} is active ({feature.state})")
         return await self._move(feature, S.TRIAGE, actor=actor, reason=reason)
 
+    async def resume(self, feature: Feature, *, actor: str | None, reason: str) -> Feature:
+        """Leave `blocked_human` for the state the feature was blocked in."""
+        if feature.state != S.BLOCKED_HUMAN:
+            raise InvalidTransition(f"#{feature.number} is not blocked ({feature.state})")
+        back = FeatureState(feature.data.get("blocked_from", S.TRIAGE.value))
+        return await self._move(feature, back, actor=actor, reason=reason)
+
     async def transition(
         self,
         feature: Feature,
@@ -144,6 +151,17 @@ class FeatureStore:
         if not allowed(feature.state, to):
             raise InvalidTransition(f"#{feature.number}: {feature.state} → {to} is not allowed")
         return await self._move(feature, to, actor=actor, reason=reason, data=data)
+
+    async def add_cost(self, feature: Feature, usd: Decimal) -> Feature:
+        """Add agent spend. Leaves `updated_at` alone: it marks when the state was entered."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET cost_usd = cost_usd + %s WHERE repo = %s AND number = %s"
+                " RETURNING *",
+                (usd, feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
 
     async def history(self, repo: str, number: int) -> list[Transition]:
         async with self.pool.connection() as conn:

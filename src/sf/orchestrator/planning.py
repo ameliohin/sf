@@ -9,6 +9,7 @@ state's entry time, so repeating `advance` never enqueues twice.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC
 from typing import Any
@@ -22,16 +23,24 @@ from sf.orchestrator.feature import (
     FeatureStore,
     InvalidTransition,
 )
+from sf.pipelines.planning.spec_writer import (
+    SpecDraft,
+    SpecDraftStore,
+    SpecWriter,
+)
 
 log = logging.getLogger(__name__)
 
 S = FeatureState
 WAITING_ON_HUMAN = frozenset({S.NEEDS_INFO, S.SPEC_APPROVAL, S.PLAN_APPROVAL, S.BLOCKED_HUMAN})
 _DENIED_MARKER = "<!-- sf:artifact start-denied -->"
+SPEC_DRAFT_ATTEMPTS = 3  # job attempts; each runs up to SpecWriter.max_attempts agent runs
 
 
 def render_status(feature: Feature, last_step: str) -> str:
     spec = f"v{feature.spec_version}" if feature.spec_version else "—"
+    if draft := feature.data.get("spec_draft"):
+        spec = f"draft v{draft['version']}, `{draft['path']}` (not in a PR yet)"
     plan = f"rev {feature.plan_revision}" if feature.plan_revision else "—"
     started = f" · started by @{feature.started_by}" if feature.started_by else ""
     updated = feature.updated_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -50,11 +59,19 @@ def render_status(feature: Feature, last_step: str) -> str:
 
 class PlanningFlow:
     def __init__(
-        self, store: FeatureStore, queue: JobQueue, issues: Callable[[str], Issues]
+        self,
+        store: FeatureStore,
+        queue: JobQueue,
+        issues: Callable[[str], Issues],
+        *,
+        writer: SpecWriter | None = None,
+        drafts: SpecDraftStore | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
         self.issues = issues
+        self.writer = writer
+        self.drafts = drafts
 
     # ---- job handlers ----------------------------------------------------------------
 
@@ -103,6 +120,64 @@ class PlanningFlow:
         await self.sync(feature)
         return {"state": feature.state.value}
 
+    async def retry(self, job: Job) -> dict[str, Any]:
+        """`/sf retry`: resume a feature blocked on a human where it stopped."""
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != S.BLOCKED_HUMAN:
+            return {"ignored": "not blocked"}
+        feature = await self.store.resume(
+            feature, actor=p["actor"], reason=f"retried by @{p['actor']}"
+        )
+        feature = await self.advance(feature)
+        return {"state": feature.state.value}
+
+    async def draft_spec(self, job: Job) -> dict[str, Any]:
+        """`spec.draft`: have the writer draft the spec, then move on or ask a human."""
+        assert self.writer is not None and self.drafts is not None, "no spec writer configured"
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != S.SPEC_DRAFTING:
+            return {"ignored": f"not drafting ({feature.state if feature else 'untracked'})"}
+        issues = self.issues(feature.repo)
+
+        # A retried job finds the draft its earlier attempt stored (and paid for).
+        draft = await self.drafts.for_job(job.id)
+        if draft is None:
+            issue = await issues.get(feature.number)
+            comments = await issues.gh.get_all(
+                f"/repos/{feature.repo}/issues/{feature.number}/comments"
+            )
+            draft = await self.writer.write(job.id, feature.repo, issue, comments)
+            feature = await self.store.add_cost(feature, draft.cost_usd)
+
+        info = {"id": draft.id, "version": draft.version, "path": draft.path}
+        if draft.valid:
+            tries = f"{draft.attempts} attempt{'s' if draft.attempts > 1 else ''}"
+            feature = await self.store.transition(
+                feature,
+                S.SPEC_REVIEW,
+                reason=f"spec v{draft.version} drafted ({tries}, ${draft.cost_usd:.2f})",
+                data={"spec_draft": info},
+            )
+        else:
+            await self._report_invalid_draft(issues, draft)
+            feature = await self.store.transition(
+                feature,
+                S.BLOCKED_HUMAN,
+                reason="spec draft needs a human"
+                if draft.open_questions_only
+                else f"spec draft still invalid after {draft.attempts} attempts",
+                data={"blocked_from": S.SPEC_DRAFTING.value, "spec_draft": info},
+            )
+        await self.advance(feature)
+        return {
+            "state": feature.state.value,
+            "draft": draft.id,
+            "valid": draft.valid,
+            "cost_usd": float(draft.cost_usd),
+        }
+
     # ---- the flow --------------------------------------------------------------------
 
     async def advance(self, feature: Feature) -> Feature:
@@ -116,7 +191,10 @@ class PlanningFlow:
         if feature.state == S.SPEC_DRAFTING:
             key = f"spec.draft:{feature.repo}#{feature.number}:{feature.updated_at.isoformat()}"
             job_id = await self.queue.enqueue(
-                "spec.draft", {"repo": feature.repo, "number": feature.number}, key=key
+                "spec.draft",
+                {"repo": feature.repo, "number": feature.number},
+                key=key,
+                max_attempts=SPEC_DRAFT_ATTEMPTS,
             )
             if job_id:
                 log.info("feature #%s: spec.draft job %s", feature.number, job_id)
@@ -144,6 +222,32 @@ class PlanningFlow:
             raise InvalidTransition(f"{repo}#{number} vanished")
         return feature
 
+    async def _report_invalid_draft(self, issues: Issues, draft: SpecDraft) -> None:
+        marker = f"<!-- sf:artifact spec-draft-invalid draft={draft.id} -->"
+        comments = await issues.gh.get_all(f"/repos/{issues.repo}/issues/{draft.number}/comments")
+        if any(marker in (c.get("body") or "") for c in comments):
+            return
+        if draft.open_questions_only:
+            spec = parse_open_questions(draft.markdown)
+            head = (
+                "The spec writer needs answers before it can finish the spec:\n\n"
+                f"{spec}\n\nAnswer in a comment (or edit the issue), then comment `/sf retry`."
+            )
+        else:
+            found = "\n".join(
+                f"- `{i.code}`{f' ({i.ref})' if i.ref else ''}: {i.message}" for i in draft.issues
+            )
+            head = (
+                f"The spec writer couldn't produce a valid spec in {draft.attempts} attempts. "
+                f"Problems in the last draft:\n\n{found}\n\n"
+                "Clarify the issue if it's ambiguous, then comment `/sf retry`."
+            )
+        await issues.comment(
+            draft.number,
+            f"{head}\n\n<details><summary>Last draft</summary>\n\n~~~~markdown\n"
+            f"{draft.markdown}~~~~\n</details>\n\n{marker}",
+        )
+
     async def _deny_once(self, issues: Issues, number: int, actor: str | None) -> None:
         comments = await issues.gh.get_all(f"/repos/{issues.repo}/issues/{number}/comments")
         if any(_DENIED_MARKER in (c.get("body") or "") for c in comments):
@@ -155,3 +259,9 @@ class PlanningFlow:
             f"can. A maintainer can add the `sf:feature` label or comment `/sf start`.\n\n"
             f"{_DENIED_MARKER}",
         )
+
+
+def parse_open_questions(markdown: str) -> str:
+    """The body of a draft's `## Open questions` section, for asking a human."""
+    match = re.search(r"^## Open questions[^\n]*\n(.*?)(?=^## |\Z)", markdown, re.M | re.S)
+    return match.group(1).strip() if match else "(see the draft below)"

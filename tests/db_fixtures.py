@@ -44,7 +44,8 @@ async def pool(database_url: str) -> AsyncIterator[Pool]:
     await migrate(pool)
     async with pool.connection() as conn:
         await conn.execute(
-            "TRUNCATE events, poll_state, jobs, features, feature_transitions RESTART IDENTITY"
+            "TRUNCATE events, poll_state, jobs, features, feature_transitions, spec_drafts"
+            " RESTART IDENTITY"
         )
     yield pool
     await pool.close()

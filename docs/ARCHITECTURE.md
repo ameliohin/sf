@@ -830,7 +830,7 @@ fallback: [claude, codex, agy]
 | Role | Tools | Output |
 |---|---|---|
 | triage | read only | `TriageResult{clear, questions[]}` |
-| spec_writer | edit (`specs/<n>-*/spec.md` only) | `spec.md` file, plus `SpecSummary` |
+| spec_writer | read only | `SpecDraft{markdown, summary}`. SF validates it and writes `specs/<n>-*/spec.md` |
 | spec_critic | read only | `Findings[]` |
 | decomposer | read only | `TaskPlan`. SF renders `plan.md` from it |
 | plan_critic | read only | `Findings[]` |

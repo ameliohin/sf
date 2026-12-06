@@ -55,6 +55,8 @@ def route(event: Event) -> list[JobSpec]:
         return [_feature_job("feature.start", event, via="command")]
     if name == "cancel":
         return [_feature_job("feature.cancel", event, via="command")]
+    if name == "retry":
+        return [_feature_job("feature.retry", event, via="command")]
     if name == "ping":
         return [
             JobSpec(

@@ -93,5 +93,11 @@ def make_handlers(
 
     handlers: dict[str, Handler] = {"ping": ping}
     if planning is not None:
-        handlers |= {"feature.start": planning.start, "feature.cancel": planning.cancel}
+        handlers |= {
+            "feature.start": planning.start,
+            "feature.cancel": planning.cancel,
+            "feature.retry": planning.retry,
+        }
+        if planning.writer is not None:
+            handlers["spec.draft"] = planning.draft_spec
     return handlers

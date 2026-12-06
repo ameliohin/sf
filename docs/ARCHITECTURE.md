@@ -419,6 +419,8 @@ The result is posted as an AC table on the feature issue. If any AC isn't covere
 
 SF never presses merge itself. It turns on auto-merge, and **GitHub** decides when the rules are met. A bug in SF can't skip a gate.
 
+One exception keeps PRs from getting stuck: GitHub only lets auto-merge be turned on *before* a PR is mergeable. If it was turned off (closing and reopening a PR does that) and the PR is already approved, SF merges it through the merge API instead, pinned to the head commit, and only when `sf/approvals` passes. The API enforces the same ruleset, so this still can't skip a gate. SF never turns auto-merge back on if a person turned it off.
+
 ### 6.2 Roles and decision ownership
 
 **Principle:**

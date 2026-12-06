@@ -187,6 +187,8 @@ class FakeRepo:
         self.gh = None
         self.auto_merge_enabled = 0
         self.disabled_by: str | None = None
+        self.enable_error: str | None = None
+        self.merged_via_api: list[str] = []
 
     def pr(self) -> dict[str, Any]:
         return {
@@ -211,6 +213,10 @@ class FakeRepo:
 
     async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
         self.auto_merge_enabled += 1
+        return self.enable_error
+
+    async def merge(self, number: int, sha: str, method: str = "squash") -> str | None:
+        self.merged_via_api.append(sha)
         return None
 
     async def auto_merge_disabled_by(self, number: int) -> str | None:
@@ -431,3 +437,18 @@ async def test_auto_merge_turned_off_by_github_is_turned_back_on(
     fake.disabled_by = "orgmeliohin-software-factory[bot]"  # GitHub did, on close/reopen
     await flow.pr_review(job("pr.review", 20))
     assert fake.auto_merge_enabled == enabled + 1
+    assert fake.merged_via_api == []
+
+
+async def test_a_pr_already_mergeable_is_merged_through_the_api_once_approved(
+    at_approval: tuple[PlanningFlow, FakeRepo, ScriptedAgent], pool: Pool
+) -> None:
+    flow, fake, _ = at_approval
+    fake.disabled_by = "orgmeliohin-software-factory[bot]"
+    fake.enable_error = "Pull request Pull request is in clean status"
+    await flow.pr_review(job("pr.review", 20))
+    assert fake.merged_via_api == []  # sf/approvals hasn't passed: wait
+
+    fake.submit(1, "APPROVED")
+    await flow.pr_review(job("pr.review", 20))
+    assert fake.merged_via_api == [fake.head]  # pinned to the approved head

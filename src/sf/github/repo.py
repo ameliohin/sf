@@ -203,6 +203,19 @@ class Repo:
                 return (event.get("actor") or {}).get("login")
         return None
 
+    async def merge(self, number: int, sha: str, method: str = "squash") -> str | None:
+        """Merge through the API, which enforces the same rules as the button. Only for
+        when auto-merge can't be enabled because the PR is already mergeable. `sha`
+        pins the head: a newer push makes the merge fail. Returns an error, or None."""
+        try:
+            await self.gh.request(
+                "PUT", f"{self.base}/pulls/{number}/merge",
+                json={"sha": sha, "merge_method": method},
+            )  # fmt: skip
+        except GitHubError as exc:
+            return str(exc)
+        return None
+
     async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
         """Turn on auto-merge: GitHub merges once every rule passes. SF never merges
         itself (§6.1). Returns an error message, or None on success."""

@@ -48,6 +48,9 @@ _DENIED_MARKER = "<!-- sf:artifact start-denied -->"
 SPEC_DRAFT_ATTEMPTS = 3  # job attempts; each runs up to SpecWriter.max_attempts agent runs
 
 
+ALREADY_MERGEABLE = "is in clean status"  # GitHub's error enabling auto-merge too late
+
+
 class Doc(NamedTuple):
     """A planning document and the states its PR goes through."""
 
@@ -414,17 +417,31 @@ class PlanningFlow:
         pr = await repo.pull(p["number"])
         if pr["state"] != "open":
             return {"ignored": "PR is not open"}
-        info = feature.data[doc.pr_key]
-        if pr.get("auto_merge") is None and await self._auto_merge_lost(repo, pr, info):
-            error = await repo.enable_auto_merge(pr["node_id"])
-            log.info("#%s: auto-merge re-enabled%s", pr["number"], f": {error}" if error else "")
-            feature = await self.store.merge_data(
-                feature, {doc.pr_key: info | {"auto_merge": error or "enabled"}}
-            )
         issues = self.issues(feature.repo)
         issue = await issues.get(feature.number)
         gate = await self.approvals.spec_gate(feature.repo, pr, feature, issue, kind)
         await self.approvals.report(feature.repo, pr["head"]["sha"], gate.verdict)
+        info = feature.data[doc.pr_key]
+        if pr.get("auto_merge") is None and await self._auto_merge_lost(repo, pr, info):
+            error = await repo.enable_auto_merge(pr["node_id"])
+            if error and ALREADY_MERGEABLE in error:
+                # Auto-merge can only be armed before the PR is mergeable. It already is
+                # (e.g. approved while auto-merge was off), so do what auto-merge would:
+                # merge through the API, which enforces the same rules, at this head.
+                if gate.verdict.approved:
+                    error = await repo.merge(pr["number"], pr["head"]["sha"])
+                    log.info(
+                        "#%s: merged via the API%s", pr["number"], f": {error}" if error else ""
+                    )
+                else:
+                    error = None  # try again once the factory's gate passes
+            else:
+                log.info(
+                    "#%s: auto-merge re-enabled%s", pr["number"], f": {error}" if error else ""
+                )
+            feature = await self.store.merge_data(
+                feature, {doc.pr_key: info | {"auto_merge": error or "enabled"}}
+            )
         result: dict[str, Any] = {
             "approved": gate.verdict.approved,
             "waiting": [r.label for r in gate.verdict.requirements if not r.approved_by],
@@ -484,7 +501,7 @@ class PlanningFlow:
         if "auto_merge" not in info:
             return True
         if info["auto_merge"] != "enabled":
-            return False  # enabling failed before (e.g. not allowed in the repo)
+            return ALREADY_MERGEABLE in info["auto_merge"]  # other failures: not allowed here
         by = await repo.auto_merge_disabled_by(pr["number"])
         return by is not None and by.endswith("[bot]")
 

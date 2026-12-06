@@ -21,12 +21,14 @@ from sf.github.issues import Issues
 from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
+from sf.orchestrator.delivery import DeliveryFlow, TaskRunStore
 from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
 from sf.orchestrator.tasks import TaskStore
+from sf.pipelines.delivery.coder import Coder
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
@@ -139,9 +141,20 @@ async def serve(
         tasks=TaskStore(pool),
     )
     validator = Validator(lambda r: Repo(gh, r), mirrors)
+    delivery: DeliveryFlow | None = None
+    if agent.sandbox.isolated:  # the coder needs a shell, so only in the docker sandbox
+        delivery = DeliveryFlow(
+            features, TaskStore(pool), TaskRunStore(pool), queue,
+            lambda r: Issues(gh, r), lambda r: Repo(gh, r), planning=planning,
+            coder=Coder(agent, mirrors, agent.sandbox, budget_usd=settings.coder_budget_usd),
+            max_parallel=settings.max_parallel_tasks,
+        )  # fmt: skip
+    else:
+        log.warning("delivery is off: the coder needs the docker sandbox (SF_SANDBOX=docker)")
     handlers = make_handlers(
-        gh, mirrors=mirrors, agent=agent, planning=planning, validator=validator
-    )
+        gh, mirrors=mirrors, agent=agent, planning=planning, validator=validator,
+        delivery=delivery,
+    )  # fmt: skip
     tasks = [
         asyncio.create_task(
             run_poller(

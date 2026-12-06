@@ -313,7 +313,7 @@ class PlanningFlow:
 
         draft = await self.plan_drafts.for_job(job.id)
         if draft is None:
-            policy = await self._policy(feature.repo)
+            policy = await self.policy(feature.repo)
             draft = await self.decomposer.write(
                 job.id,
                 feature.repo,
@@ -640,9 +640,9 @@ class PlanningFlow:
             f"✅ Plan rev {plan.revision} is approved and merged (#{approved['pr']}). "
             f"Its tasks are open as sub-issues of this feature:\n\n"
             "| Key | Issue | Task | Depends on | State |\n|---|---|---|---|---|\n"
-            f"{rows}\n\nDelivery (coding agents) isn't built yet, so the tasks wait here.",
+            f"{rows}\n\nReady tasks start automatically; each one arrives as a PR to review.",
         )
-        await self.sync(feature)
+        await self.advance(feature)  # schedules the ready tasks
         return {"state": feature.state.value, "tasks": {t.key: t.issue_number for t in tasks}}
 
     async def advance_job(self, job: Job) -> dict[str, Any]:
@@ -707,9 +707,15 @@ class PlanningFlow:
             feature.state == S.IN_DELIVERY
             and self.tasks is not None
             and (approved := feature.data.get("plan_approved"))
-            and feature.data.get("tasks_applied") != approved["revision"]
         ):
-            await self._enqueue("plan.apply", feature, suffix=f"rev{approved['revision']}")
+            if feature.data.get("tasks_applied") != approved["revision"]:
+                await self._enqueue("plan.apply", feature, suffix=f"rev{approved['revision']}")
+            else:  # start whatever tasks can run (the scheduler works repo-wide)
+                when = tick or feature.updated_at.isoformat()
+                await self.queue.enqueue(
+                    "task.schedule", {"repo": feature.repo},
+                    key=f"task.schedule:{feature.repo}:{when}", priority=1,
+                )  # fmt: skip
         await self.sync(feature)
         return feature
 
@@ -858,7 +864,7 @@ class PlanningFlow:
         await self.advance(feature)
         return {"state": feature.state.value, "pr": draft.pr, "revised": True}
 
-    async def _policy(self, repo_name: str) -> Any:
+    async def policy(self, repo_name: str) -> Any:
         assert self.repos is not None
         found = await self.repos(repo_name).file(POLICY_PATH, "main")
         return load_policy(found[0] if found else None)

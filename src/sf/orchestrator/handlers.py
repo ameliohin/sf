@@ -13,6 +13,7 @@ from sf.github.client import GitHubClient
 from sf.jobs.queue import Job
 from sf.jobs.worker import Handler
 from sf.models.config import AgentRole
+from sf.orchestrator.delivery import DeliveryFlow
 from sf.orchestrator.planning import PlanningFlow
 from sf.workspace import RepoMirror
 
@@ -50,6 +51,7 @@ def make_handlers(
     agent: AgentBackend,
     planning: PlanningFlow | None = None,
     validator: Validator | None = None,
+    delivery: DeliveryFlow | None = None,
     budget_usd: float = 0.5,
 ) -> dict[str, Handler]:
     async def ping(job: Job) -> dict[str, Any]:
@@ -115,4 +117,21 @@ def make_handlers(
         handlers["feature.advance"] = planning.advance_job
     if validator is not None:
         handlers["pr.validate"] = validator.handle
+    if delivery is not None and planning is not None:
+        handlers["task.schedule"] = delivery.schedule
+        if delivery.coder is not None:
+            handlers["task.code"] = delivery.code
+        planning_closed, planning_retry = handlers["pr.closed"], handlers["feature.retry"]
+
+        async def pr_closed(job: Job) -> dict[str, Any] | None:
+            if await delivery.owns_pr(job.payload["repo"], job.payload["number"]):
+                return await delivery.pr_closed(job)
+            return await planning_closed(job)
+
+        async def retry(job: Job) -> dict[str, Any] | None:
+            if await delivery.tasks.by_issue(job.payload["repo"], job.payload["number"]):
+                return await delivery.retry(job)
+            return await planning_retry(job)
+
+        handlers["pr.closed"], handlers["feature.retry"] = pr_closed, retry
     return handlers

@@ -43,9 +43,9 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 
 | # | Deliverable | Status |
 |---|---|---|
-| 2.1 | Task state machine, scheduler, path locks, budgets | ⬜ |
-| 2.2 | Coder role (edit + shell in the sandbox), affected tests | ⬜ |
-| 2.3 | SF owns git: commit, push, PR, allowed-path checks | ⬜ |
+| 2.1 | Task state machine, scheduler, path locks, budgets | 🟡 Task states with optimistic transitions, repo-wide scheduler (parallelism limit, path locks from `touches` globs, feature budget), merged task → dependents `ready`, all merged → feature `verifying`, `/sf retry` on a task. To do: per-task budget caps, `sf:paused` |
+| 2.2 | Coder role (edit + shell in the sandbox), affected tests | ✅ Coder runs only in the Docker sandbox; SF reads the change from git, drops build leftovers, rejects files outside `touches`, runs the affected tests in the sandbox, feeds problems back (≤3 runs); `spec_problem`/`blocked` stop and ask a human |
+| 2.3 | SF owns git: commit, push, PR, allowed-path checks | ✅ Multi-file commits through the Git Data API (verified, no token in git, `Sf-Job` trailer makes retries reuse the commit), branch `sf/task-<n>`, PR `Closes #task · Part of #feature` |
 | 2.4 | Reviewer role (Codex), review loop, CI-failure loop | ⬜ |
 | 2.5 | Auto-merge and deployment tracking | ⬜ |
 | 2.6 | Agy adapter | ⬜ |

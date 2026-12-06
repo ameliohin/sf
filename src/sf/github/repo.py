@@ -7,11 +7,18 @@ no token ever reaches a git process or a workspace.
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
 from sf.github.client import GitHubClient
 from sf.github.errors import GitHubError
+
+
+@dataclass
+class FileChange:
+    content: bytes
+    mode: str = "100644"  # "100755" executable, "120000" symlink (content = target)
 
 
 class Repo:
@@ -76,6 +83,41 @@ class Repo:
         return page.data["commit"]["sha"]
 
     # ---- pull requests ---------------------------------------------------------------
+
+    async def commit_files(
+        self, branch: str, *, parent: str, files: dict[str, FileChange | None], message: str
+    ) -> str:
+        """Commit `files` (path → new content, None = delete) on top of `parent` and point
+        `branch` at it, creating the branch if needed. Made through the Git Data API, so
+        the commit is the App's and verified; no token ever reaches git."""
+        base_tree = (await self.gh.get(f"{self.base}/git/commits/{parent}")).data["tree"]["sha"]
+        tree: list[dict[str, Any]] = []
+        for path, change in sorted(files.items()):
+            if change is None:
+                tree.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
+                continue
+            blob = await self.gh.post(
+                f"{self.base}/git/blobs",
+                {"content": base64.b64encode(change.content).decode(), "encoding": "base64"},
+            )
+            tree.append({"path": path, "mode": change.mode, "type": "blob", "sha": blob["sha"]})
+        new_tree = await self.gh.post(
+            f"{self.base}/git/trees", {"base_tree": base_tree, "tree": tree}
+        )
+        commit = await self.gh.post(
+            f"{self.base}/git/commits",
+            {"message": message, "tree": new_tree["sha"], "parents": [parent]},
+        )
+        if await self.branch_sha(branch) is None:
+            await self.gh.post(
+                f"{self.base}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]}
+            )
+        else:
+            await self.gh.request(
+                "PATCH", f"{self.base}/git/refs/heads/{quote(branch)}",
+                json={"sha": commit["sha"], "force": False},
+            )  # fmt: skip
+        return commit["sha"]
 
     async def pull(self, number: int) -> dict[str, Any]:
         return (await self.gh.get(f"{self.base}/pulls/{number}")).data

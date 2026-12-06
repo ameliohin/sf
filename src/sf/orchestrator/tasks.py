@@ -12,9 +12,11 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
 from sf.db import Pool
@@ -36,6 +38,7 @@ class TaskState(StrEnum):
     MERGED = "merged"
     DEPLOYED = "deployed"
     SPEC_CHANGE_REQUESTED = "spec_change_requested"
+    BLOCKED_HUMAN = "blocked_human"
     CANCELLED = "cancelled"
 
     @property
@@ -48,6 +51,28 @@ class TaskState(StrEnum):
 
 
 DONE = frozenset({TaskState.MERGED, TaskState.DEPLOYED})
+BUSY = frozenset({TaskState.IN_PROGRESS, TaskState.IN_REVIEW})
+"""States that hold path locks."""
+
+T = TaskState
+_TASK_DIAGRAM: dict[TaskState, set[TaskState]] = {
+    T.BLOCKED: {T.READY},
+    T.READY: {T.IN_PROGRESS, T.BLOCKED},
+    T.IN_PROGRESS: {T.IN_REVIEW, T.READY, T.SPEC_CHANGE_REQUESTED},
+    T.IN_REVIEW: {T.IN_PROGRESS, T.MERGED},
+    T.MERGED: {T.DEPLOYED},
+    T.DEPLOYED: set(),
+    T.SPEC_CHANGE_REQUESTED: {T.READY},
+    T.BLOCKED_HUMAN: set(),  # resumed by /sf retry into the state it was blocked in
+    T.CANCELLED: set(),
+}
+
+
+def task_allowed(src: TaskState, dst: TaskState) -> bool:
+    if dst in _TASK_DIAGRAM[src]:
+        return True
+    final = src in (T.DEPLOYED, T.CANCELLED)
+    return not final and dst in (T.BLOCKED_HUMAN, T.CANCELLED) and src != dst
 
 
 class Task(BaseModel):
@@ -60,6 +85,15 @@ class Task(BaseModel):
     plan_revision: int
     created_at: datetime
     updated_at: datetime
+    attempts: int = 0
+    branch: str | None = None
+    pr: int | None = None
+    cost_usd: Decimal = Decimal(0)
+    data: dict[str, Any] = {}
+
+
+class TaskConflict(RuntimeError):
+    """The task was not in the expected state any more."""
 
 
 class TaskStore:
@@ -92,6 +126,80 @@ class TaskStore:
         assert row is not None
         return Task.model_validate(row)
 
+    async def get(self, repo: str, feature: int, key: str) -> Task | None:
+        return await self._one(
+            "SELECT * FROM tasks WHERE repo = %s AND feature = %s AND key = %s",
+            (repo, feature, key),
+        )
+
+    async def by_issue(self, repo: str, number: int) -> Task | None:
+        return await self._one(
+            "SELECT * FROM tasks WHERE repo = %s AND issue_number = %s", (repo, number)
+        )
+
+    async def by_pr(self, repo: str, pr: int) -> Task | None:
+        return await self._one("SELECT * FROM tasks WHERE repo = %s AND pr = %s", (repo, pr))
+
+    async def in_states(self, repo: str, states: set[TaskState]) -> list[Task]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM tasks WHERE repo = %s AND state = ANY(%s)"
+                " ORDER BY created_at, feature, substring(key from 2)::int",
+                (repo, [s.value for s in states]),
+            )
+            rows = await cur.fetchall()
+        return [Task.model_validate(r) for r in rows]
+
+    async def move(
+        self, task: Task, to: TaskState, *, data: dict[str, Any] | None = None,
+        attempts: int | None = None, pr: int | None = None, branch: str | None = None,
+    ) -> Task:  # fmt: skip
+        """Optimistic transition: fails with TaskConflict if another worker moved it."""
+        if not task_allowed(task.state, to):
+            raise ValueError(f"{task.key}: {task.state} → {to} is not allowed")
+        row = await self._one(
+            "UPDATE tasks SET state = %s, data = data || %s, updated_at = now(),"
+            " attempts = COALESCE(%s, attempts), pr = COALESCE(%s, pr),"
+            " branch = COALESCE(%s, branch)"
+            " WHERE repo = %s AND feature = %s AND key = %s AND state = %s RETURNING *",
+            (to.value, Jsonb(data or {}), attempts, pr, branch,
+             task.repo, task.feature, task.key, task.state.value),
+        )  # fmt: skip
+        if row is None:
+            raise TaskConflict(f"{task.key} is no longer {task.state}")
+        return row
+
+    async def force(self, task: Task, to: TaskState) -> Task:
+        """Leave `blocked_human` for the state it was blocked in (outside the diagram)."""
+        row = await self._one(
+            "UPDATE tasks SET state = %s, updated_at = now()"
+            " WHERE repo = %s AND feature = %s AND key = %s AND state = %s RETURNING *",
+            (to.value, task.repo, task.feature, task.key, task.state.value),
+        )
+        if row is None:
+            raise TaskConflict(f"{task.key} is no longer {task.state}")
+        return row
+
+    async def update(
+        self, task: Task, *, data: dict[str, Any] | None = None, cost_usd: Decimal | None = None,
+        pr: int | None = None, branch: str | None = None,
+    ) -> Task:  # fmt: skip
+        """Change fields without a transition (or touching updated_at)."""
+        row = await self._one(
+            "UPDATE tasks SET data = data || %s, cost_usd = cost_usd + %s,"
+            " pr = COALESCE(%s, pr), branch = COALESCE(%s, branch)"
+            " WHERE repo = %s AND feature = %s AND key = %s RETURNING *",
+            (Jsonb(data or {}), cost_usd or Decimal(0), pr, branch,
+             task.repo, task.feature, task.key),
+        )  # fmt: skip
+        return row or task
+
+    async def _one(self, sql: Any, params: tuple[Any, ...]) -> Task | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(sql, params)
+            row = await cur.fetchone()
+        return Task.model_validate(row) if row else None
+
 
 def summarize(tasks: list[Task]) -> str:
     """The feature status block's **Tasks** line."""
@@ -100,7 +208,10 @@ def summarize(tasks: list[Task]) -> str:
         return "—"
     done = sum(t.state in DONE for t in live)
     parts = [f"{done}/{len(live)} done"]
-    for state in (TaskState.IN_PROGRESS, TaskState.IN_REVIEW, TaskState.READY, TaskState.BLOCKED):
+    for state in (
+        TaskState.IN_PROGRESS, TaskState.IN_REVIEW, TaskState.BLOCKED_HUMAN,
+        TaskState.READY, TaskState.BLOCKED,
+    ):  # fmt: skip
         nums = [f"#{t.issue_number}" for t in live if t.state is state]
         if nums:
             parts.append(f"{state.display}: {', '.join(nums)}")

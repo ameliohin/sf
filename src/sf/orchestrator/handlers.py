@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from sf.agents.base import AgentBackend, AgentRequest, ToolPolicy
+from sf.checks.validate import Validator
 from sf.github.client import GitHubClient
 from sf.jobs.queue import Job
 from sf.jobs.worker import Handler
@@ -48,6 +49,7 @@ def make_handlers(
     mirrors: dict[str, RepoMirror],
     agent: AgentBackend,
     planning: PlanningFlow | None = None,
+    validator: Validator | None = None,
     budget_usd: float = 0.5,
 ) -> dict[str, Handler]:
     async def ping(job: Job) -> dict[str, Any]:
@@ -100,4 +102,8 @@ def make_handlers(
         }
         if planning.writer is not None:
             handlers["spec.draft"] = planning.draft_spec
+        if planning.repos is not None:
+            handlers["spec.pr"] = planning.open_spec_pr
+    if validator is not None:
+        handlers["pr.validate"] = validator.handle
     return handlers

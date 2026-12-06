@@ -26,6 +26,7 @@ class EventKind(StrEnum):
     PR_CLOSED = "pr_closed"
     PR_MERGED = "pr_merged"
     PR_REOPENED = "pr_reopened"
+    PR_SYNCHRONIZED = "pr_synchronized"  # new head commit: a push, or a newly opened PR
     COMMENT_CREATED = "comment_created"
     COMMENT_EDITED = "comment_edited"
     REVIEW_COMMENT_CREATED = "review_comment_created"

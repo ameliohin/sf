@@ -10,12 +10,14 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from sf.agents.claude import ClaudeBackend, claude_auth_env
+from sf.checks.validate import Validator
 from sf.db import Pool, migrate
 from sf.db.stores import PgEventLog, PgPollStateStore
 from sf.events.models import Event
 from sf.events.poller import RepoPoller, run_poller
 from sf.github.client import GitHubClient
 from sf.github.issues import Issues
+from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
 from sf.orchestrator.feature import FeatureStore
@@ -124,8 +126,12 @@ async def serve(
         lambda r: Issues(gh, r),
         writer=writer,
         drafts=writer.drafts,
+        repos=lambda r: Repo(gh, r),
     )
-    handlers = make_handlers(gh, mirrors=mirrors, agent=agent, planning=planning)
+    validator = Validator(lambda r: Repo(gh, r), mirrors)
+    handlers = make_handlers(
+        gh, mirrors=mirrors, agent=agent, planning=planning, validator=validator
+    )
     tasks = [
         asyncio.create_task(
             run_poller(

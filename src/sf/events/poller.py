@@ -68,6 +68,7 @@ class PollState(BaseModel):
     issues: dict[int, IssueSnapshot] = Field(default_factory=dict)
     branch_sha: str | None = None
     reviews: dict[int, list[int]] = Field(default_factory=dict)  # open PR → seen review ids
+    pr_heads: dict[int, str] = Field(default_factory=dict)  # open PR → head commit
     last_event_at: datetime | None = None
 
     @classmethod
@@ -137,6 +138,7 @@ class RepoPoller:
         events += await self._poll_comments("issue_comments")
         events += await self._poll_comments("review_comments")
         events += await self._poll_branch()
+        events += await self._poll_pulls()
         events += await self._poll_reviews()
         if events:
             self.state.last_event_at = self._clock()
@@ -157,6 +159,7 @@ class RepoPoller:
                 if probe == "issues":
                     self.state.issues[item["number"]] = _snapshot(item)
         await self._poll_branch()
+        await self._poll_pulls()
         for number in self.state.open_prs():
             reviews = await self._reviews(number)
             self.state.reviews[number] = [r["id"] for r in reviews or []]
@@ -309,6 +312,48 @@ class RepoPoller:
         return events
 
     # ---- main branch -----------------------------------------------------------
+
+    async def _poll_pulls(self) -> list[Event]:
+        """Open PRs' head commits: a new head (a push, or a new PR) is `pr_synchronized`.
+
+        The issues probe can't see pushes: they only bump a PR's `updated_at`.
+        """
+        page = await self.gh.get(
+            f"/repos/{self.repo}/pulls",
+            params={"state": "open", "per_page": 100, **_SORTED},
+            etag=self.state.etags.get("pulls"),
+        )
+        if page.not_modified:
+            return []
+        if page.etag:
+            self.state.etags["pulls"] = page.etag
+        first = self.state.baseline_at is None
+        heads, events = {}, []
+        for pr in page.data:
+            number, head = pr["number"], pr["head"]
+            heads[number] = head["sha"]
+            if first or self.state.pr_heads.get(number) == head["sha"]:
+                continue
+            events.append(
+                Event(
+                    id=f"{self.repo}#{number}:pr_synchronized:{head['sha']}",
+                    kind=EventKind.PR_SYNCHRONIZED,
+                    source="poll",
+                    repo=self.repo,
+                    number=number,
+                    actor=_login(pr.get("user")),
+                    occurred_at=_ts(pr.get("updated_at")) or self._clock(),
+                    payload={
+                        "is_pr": True,
+                        "head_sha": head["sha"],
+                        "head_ref": head["ref"],
+                        "base_ref": pr["base"]["ref"],
+                        "before": self.state.pr_heads.get(number),
+                    },
+                )
+            )
+        self.state.pr_heads = heads
+        return events
 
     async def _poll_branch(self) -> list[Event]:
         branch = self.state.branch

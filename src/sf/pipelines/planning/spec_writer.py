@@ -222,6 +222,14 @@ class SpecDraftStore:
             row = await cur.fetchone()
         return SpecDraft.model_validate(row) if row else None
 
+    async def get(self, draft_id: int) -> SpecDraft:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM spec_drafts WHERE id = %s", (draft_id,))
+            row = await cur.fetchone()
+        if row is None:
+            raise LookupError(f"spec draft {draft_id} not found")
+        return SpecDraft.model_validate(row)
+
     async def latest(self, repo: str, number: int) -> SpecDraft | None:
         async with self.pool.connection() as conn:
             cur = await conn.execute(

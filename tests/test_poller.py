@@ -107,6 +107,18 @@ class FakeGitHub:
                     },
                 }
             }
+        if url == f"{base}/pulls":
+            return [
+                {
+                    "number": i["number"],
+                    "head": {"sha": i.get("head_sha", "h0"), "ref": f"branch-{i['number']}"},
+                    "base": {"ref": "main"},
+                    "user": i["user"],
+                    "updated_at": i["updated_at"],
+                }
+                for i in newest(list(self.issues.values()))
+                if "pull_request" in i and i["state"] == "open"
+            ]
         if url.startswith(f"{base}/pulls/") and url.endswith("/reviews"):
             return self.reviews.get(int(url.split("/")[-2]), [])
         raise AssertionError(f"unexpected GET {url}")
@@ -138,7 +150,7 @@ async def test_baseline_emits_nothing_and_quiet_cycle_costs_nothing() -> None:
     counted = fake.counted
     assert await poller.poll_once() == []
     assert fake.counted == counted  # every probe answered 304
-    assert fake.not_modified == 5  # issues, 2 comment probes, branch, reviews of PR 2
+    assert fake.not_modified == 6  # issues, 2 comment probes, branch, pulls, reviews of PR 2
 
 
 async def test_labels_comments_and_new_issue() -> None:
@@ -325,3 +337,23 @@ async def test_a_cycle_that_fails_halfway_loses_nothing(monkeypatch: Any) -> Non
 
     await run_poller(poller, log, active_interval_s=1, idle_interval_s=1, once=True)
     assert {e.kind for e in log.events} == {EventKind.ISSUE_EDITED, EventKind.COMMENT_CREATED}
+
+
+async def test_pushes_to_open_prs_are_seen_by_their_head_commit() -> None:
+    fake = FakeGitHub()
+    fake.issue(5, 0, pr=True, head_sha="a1")
+    poller = await baseline(fake)  # an existing PR's head is recorded, not reported
+    assert await poller.poll_once() == []
+
+    fake.issues[5]["head_sha"] = "b2"  # a push: only updated_at changes on the issue
+    fake.issue(5, 30)
+    events = [e for e in await poller.poll_once() if e.kind == EventKind.PR_SYNCHRONIZED]
+    assert [(e.number, e.payload["head_sha"], e.payload["before"]) for e in events] == [
+        (5, "b2", "a1")
+    ]
+
+    fake.issue(6, 40, pr=True, head_sha="c3")  # a new PR gets one too
+    new = await poller.poll_once()
+    assert (EventKind.PR_OPENED, 6) in [(e.kind, e.number) for e in new]
+    assert [e.payload["head_sha"] for e in new if e.kind == EventKind.PR_SYNCHRONIZED] == ["c3"]
+    assert await poller.poll_once() == []  # quiet again

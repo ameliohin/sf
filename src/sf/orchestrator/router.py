@@ -41,6 +41,16 @@ def route(event: Event) -> list[JobSpec]:
     ):
         # Who added the label isn't in polled data: the handler checks it.
         return [_feature_job("feature.start", event, via="label")]
+    if event.kind == EventKind.PR_SYNCHRONIZED:
+        # Every head commit of every PR gets `sf/validate`, whoever pushed it (us included).
+        sha = event.payload["head_sha"]
+        return [
+            JobSpec(
+                kind="pr.validate",
+                key=f"pr.validate:{event.repo}#{event.number}:{sha}",
+                payload={"repo": event.repo, "number": event.number, "head_sha": sha},
+            )
+        ]
     if event.kind != EventKind.COMMENT_CREATED:
         return []
     if not event.actor or event.actor.endswith("[bot]"):

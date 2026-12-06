@@ -452,3 +452,72 @@ async def test_a_pr_already_mergeable_is_merged_through_the_api_once_approved(
     fake.submit(1, "APPROVED")
     await flow.pr_review(job("pr.review", 20))
     assert fake.merged_via_api == [fake.head]  # pinned to the approved head
+
+
+# ---- the code gate ---------------------------------------------------------------------
+
+
+def test_human_review_reasons_for_a_task_pr() -> None:
+    from sf.models.policy import CodeGate
+    from sf.policy.approvals import code_review_reasons
+
+    gate = CodeGate(human_required_if=[{"touches_paths": ["**/migrations/**"]},
+                                       {"diff_lines_gt": 400}])  # fmt: skip
+
+    def f(name: str, lines: int = 10, **kw: Any) -> dict[str, Any]:
+        return {"filename": name, "additions": lines, "deletions": 0, **kw}
+
+    assert code_review_reasons(gate, [f("apps/cli/main.py")]) == []
+    assert code_review_reasons(gate, [f("db/migrations/1.sql"), f("a.py", 395)]) == [
+        "touches `db/migrations/1.sql`", "changes 405 lines (more than 400)",
+    ]  # fmt: skip
+    # Workflows and .factory always need a human, even renamed away; config can't drop it.
+    [fixed] = code_review_reasons(
+        CodeGate(), [f("ci.yml", previous_filename=".github/workflows/ci.yml")]
+    )
+    assert "`.github/workflows/ci.yml`, which always needs a human" in fixed
+
+
+def test_review_check_events_route_to_pr_review() -> None:
+    [r] = route(event(EventKind.CHECKS_COMPLETED, is_pr=True, head_sha="h", state="failure"))
+    assert r.kind == "pr.review" and r.payload == {"repo": REPO, "number": 7}
+
+
+async def test_code_gate_needs_the_agent_and_humans_only_when_the_policy_says(
+    repo: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from sf.orchestrator.feature import Feature
+
+    fake = FakeRepo(repo)
+    mirrors = cast(dict[str, RepoMirror], {REPO: Mirror(repo)})
+    check = ApprovalsCheck(lambda r: cast(Repo, fake), mirrors)
+    now = datetime.now(UTC)
+    feature = Feature(repo=REPO, number=3, title="t", state=S.IN_DELIVERY,
+                      started_by="ameliohin", created_at=now, updated_at=now)  # fmt: skip
+    issue = {"user": {"login": "ameliohin"}, "assignees": []}
+    pr = fake.pr()
+    small = [{"filename": "packages/notes-core/src/core.py", "additions": 3, "deletions": 1}]
+
+    async def gate(agent: Any, files: list[dict[str, Any]] = small) -> Any:
+        found = await check.code_gate(REPO, pr, feature, issue, packages=["packages/notes-core"],
+                                      files=files, agent=agent)  # fmt: skip
+        return found.verdict
+
+    assert (await gate("approved")).approved  # a small change: the agent's pass is enough
+    waiting = await gate("pending")
+    assert not waiting.approved and waiting.summary().startswith("Waiting for: code_reviewer ⏳")
+
+    workflow = [{"filename": ".github/workflows/ci.yml", "additions": 1, "deletions": 0}]
+    risky = await gate("approved", workflow)
+    assert not risky.approved and [r.role for r in risky.requirements] == [
+        "code_reviewer", "tech_owners",
+    ]  # fmt: skip
+    assert "A human must review: the change changes `.github/workflows/ci.yml`" in risky.summary()
+
+    # The agent's rounds ran out: a human approval of the head stands in for it.
+    stalled = await gate("exhausted")
+    assert [r.role for r in stalled.requirements] == ["tech_owners"] and not stalled.approved
+    fake.submit(5, "APPROVED")
+    assert (await gate("exhausted")).approved

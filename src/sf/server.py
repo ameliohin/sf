@@ -21,6 +21,7 @@ from sf.github.issues import Issues
 from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
+from sf.models.config import AgentRole
 from sf.orchestrator.delivery import DeliveryFlow, TaskRunStore
 from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
@@ -29,6 +30,7 @@ from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
 from sf.orchestrator.tasks import TaskStore
 from sf.pipelines.delivery.coder import Coder
+from sf.pipelines.delivery.reviewer import Reviewer
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
@@ -53,6 +55,9 @@ def build_agent(settings: Settings) -> ClaudeBackend:
         sandbox,
         runs_dir=settings.state_dir / "runs",
         model=settings.claude_model,
+        models={AgentRole.CODE_REVIEWER: settings.reviewer_model}
+        if settings.reviewer_model
+        else None,
         auth_env=lambda: claude_auth_env(settings.claude_token_path),
     )
 
@@ -147,6 +152,7 @@ async def serve(
             features, TaskStore(pool), TaskRunStore(pool), queue,
             lambda r: Issues(gh, r), lambda r: Repo(gh, r), planning=planning,
             coder=Coder(agent, mirrors, agent.sandbox, budget_usd=settings.coder_budget_usd),
+            reviewer=Reviewer(agent, mirrors, budget_usd=settings.reviewer_budget_usd),
             max_parallel=settings.max_parallel_tasks,
         )  # fmt: skip
     else:

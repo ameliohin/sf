@@ -214,9 +214,15 @@ A task cancelled by re-planning is closed as "not planned".
   3. SF runs the affected tests (§7).
   4. SF commits, pushes and opens a PR that says `Closes #<task>` and `Refs #<feature>`.
 - **in_review:**
-  - The reviewer agent, on a different backend, reviews the PR. CI runs.
+  - The reviewer agent, on a different backend, reviews each head commit. CI runs.
+    - SF posts its findings as a `COMMENT` review: the App authored the PR, so it can't approve or request changes. Findings go on the lines the diff shows; the rest go in the review body.
+    - The `sf/review` check carries the verdict. Changes are requested exactly when a finding is `blocking`.
   - Humans review if the policy requires it (§6.4).
-  - Review comments and failed CI send the task back to `in_progress`.
+  - Failed CI, blocking findings and human "changes requested" reviews send the task back to `in_progress`, all in one round.
+    - CI feedback is the failed checks' annotations and the end of their job logs.
+    - Once the fix is pushed, SF answers each addressed review comment.
+  - After `limits.max_review_rounds` rounds SF stops sending the task back and labels it `sf:human`.
+    - A human can fix the branch, approve the PR (which stands in for the reviewer agent), or comment `/sf retry` for more rounds.
 - **merged:**
   - SF watches the GitHub Deployments API and workflow runs.
   - A task is `deployed` when every environment in its `deploy_targets` reports success.

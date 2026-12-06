@@ -154,6 +154,21 @@ class Repo:
         )
         return page.data.get("check_runs", [])
 
+    async def all_check_runs(self, sha: str) -> list[dict[str, Any]]:
+        """The latest run of every check on a commit."""
+        page = await self.gh.get(
+            f"{self.base}/commits/{sha}/check-runs", params={"per_page": 100, "filter": "latest"}
+        )
+        return page.data.get("check_runs", [])
+
+    async def check_annotations(self, run_id: int) -> list[dict[str, Any]]:
+        return await self.gh.get_all(f"{self.base}/check-runs/{run_id}/annotations")
+
+    async def job_log(self, job_id: int) -> str:
+        """A GitHub Actions job's log (a check run's id is its job's id)."""
+        data = await self.gh.download(f"{self.base}/actions/jobs/{job_id}/logs")
+        return data.decode(errors="replace")
+
     async def report_check_run(
         self,
         *,
@@ -216,6 +231,16 @@ class Repo:
 
     async def reviews(self, number: int) -> list[dict[str, Any]]:
         return await self.gh.get_all(f"{self.base}/pulls/{number}/reviews")
+
+    async def post_review(
+        self, number: int, *, sha: str, body: str, comments: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """A `COMMENT` review pinned to `sha`: as the PR's author the App can't approve
+        or request changes; `sf/review` and `sf/approvals` carry the verdict."""
+        return await self.gh.post(
+            f"{self.base}/pulls/{number}/reviews",
+            {"commit_id": sha, "event": "COMMENT", "body": body, "comments": comments},
+        )
 
     async def review_comments(self, number: int, review_id: int) -> list[dict[str, Any]]:
         return await self.gh.get_all(f"{self.base}/pulls/{number}/reviews/{review_id}/comments")

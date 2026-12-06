@@ -112,6 +112,17 @@ class GitHubClient:
             items.extend(page.data)
         return items
 
+    async def download(self, url: str, *, max_bytes: int = 5_000_000) -> bytes:
+        """A file the API serves through a redirect (e.g. a job's log). The token goes
+        only to the API: the redirect target is a signed URL fetched without it."""
+        token = await self._auth.installation_token(self.installation_id)
+        response = await self._auth.http.get(url, headers={"Authorization": f"Bearer {token}"})
+        self._record(response)
+        if response.status_code in (301, 302, 303, 307, 308):
+            response = await self._auth.http.get(response.headers["location"])
+        raise_for_status(response)
+        return response.content[-max_bytes:]
+
     async def post(self, url: str, json: Any) -> Any:
         return (await self.request("POST", url, json=json)).data
 

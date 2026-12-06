@@ -12,8 +12,9 @@ from typing import Any
 from pydantic import BaseModel
 
 from sf.models.common import Risk
-from sf.models.policy import ApprovalGate, Policy, RoleRef
+from sf.models.policy import ApprovalGate, CodeGate, Policy, RoleRef
 from sf.repo.codeowners import CodeOwners
+from sf.repo.paths import allowed
 
 IsMember = Callable[[str, str], Awaitable[bool]]
 """(login, "@user" or "@org/team") → whether the login is that member."""
@@ -34,6 +35,7 @@ class Verdict(BaseModel):
     requirements: list[Requirement]
     approvers: list[str]  # valid approvals on the head commit
     changes_requested: list[str]  # people whose latest review requests changes
+    notes: list[str] = []  # why the gate needs what it needs (e.g. why a human must review)
 
     @property
     def approved(self) -> bool:
@@ -55,14 +57,47 @@ class Verdict(BaseModel):
         parts = []
         for r in self.requirements:
             if r.approved_by:
-                parts.append(f"{r.label} ✅ @{r.approved_by}")
+                who = r.approved_by if "/" in r.approved_by else f"@{r.approved_by}"
+                parts.append(f"{r.label} ✅ {who}")
             else:
                 parts.append(f"{r.label} ⏳ {' '.join(r.members) or '(nobody: fix the policy)'}")
         text = "Waiting for: " + " · ".join(parts) if not self.approved else " · ".join(parts)
+        if self.notes:
+            text += "\n\n" + "\n".join(f"- {n}" for n in self.notes)
         if self.changes_requested:
             text += "\n\nChanges requested by " + ", ".join(f"@{u}" for u in self.changes_requested)
         text += "\n\nOnly approvals of the latest commit count."
         return text
+
+
+# Fixed rule (§6.4): config can't take these out of human review.
+ALWAYS_HUMAN = (".github/workflows/**", ".factory/**")
+
+
+def code_review_reasons(gate: CodeGate, files: list[dict[str, Any]]) -> list[str]:
+    """Why a task PR needs human review besides the reviewer agent ([] if it doesn't).
+
+    `files` are the PR's files from the API. Conditions about the feature (risk,
+    labels) belong to the spec gate and don't apply here.
+    """
+    paths = [f["filename"] for f in files] + [
+        f["previous_filename"] for f in files if f.get("previous_filename")
+    ]
+    reasons = []
+    fixed = sorted(p for p in paths if allowed(p, ALWAYS_HUMAN))
+    if fixed:
+        reasons.append(f"changes {', '.join(f'`{p}`' for p in fixed)}, which always needs a human")
+    for cond in gate.human_required_if:
+        ((key, value),) = cond.items()
+        if key == "touches_paths":
+            hit = sorted(p for p in paths if allowed(p, value) and p not in fixed)
+            if hit:
+                reasons.append(f"touches {', '.join(f'`{p}`' for p in hit)}")
+        elif key == "diff_lines_gt":
+            size = sum(f.get("additions", 0) + f.get("deletions", 0) for f in files)
+            if size > value:
+                reasons.append(f"changes {size} lines (more than {value})")
+    return reasons
 
 
 def gate_roles(gate: ApprovalGate, risk: Risk) -> list[RoleRef]:

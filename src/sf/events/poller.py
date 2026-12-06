@@ -6,7 +6,7 @@ Each cycle:
    and review comments, and for the main branch, sending the last ETag. A `304`
    costs nothing. When a probe changed, pages are read until the watermark (the
    newest `updated_at` already processed).
-2. **Details.** Reviews of open PRs, also with ETags.
+2. **Details.** Reviews and check runs of open PRs, also with ETags.
 3. **Diff.** Responses are compared with the snapshot in `PollState`; differences
    become `Event`s.
 
@@ -47,6 +47,8 @@ PROBES: dict[str, tuple[str, dict[str, str]]] = {
     "review_comments": ("/repos/{repo}/pulls/comments", _SORTED),
 }
 ACTIVE_WINDOW = timedelta(minutes=5)
+OWN_CHECKS = "sf/"  # the factory's own check runs (sf/validate, sf/approvals, sf/review)
+FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 
 
 class IssueSnapshot(BaseModel):
@@ -69,6 +71,7 @@ class PollState(BaseModel):
     branch_sha: str | None = None
     reviews: dict[int, list[int]] = Field(default_factory=dict)  # open PR → seen review ids
     pr_heads: dict[int, str] = Field(default_factory=dict)  # open PR → head commit
+    checks: dict[int, str] = Field(default_factory=dict)  # open PR → "sha:conclusion" emitted
     last_event_at: datetime | None = None
 
     @classmethod
@@ -140,6 +143,7 @@ class RepoPoller:
         events += await self._poll_branch()
         events += await self._poll_pulls()
         events += await self._poll_reviews()
+        events += await self._poll_checks()
         if events:
             self.state.last_event_at = self._clock()
         return events
@@ -163,6 +167,7 @@ class RepoPoller:
         for number in self.state.open_prs():
             reviews = await self._reviews(number)
             self.state.reviews[number] = [r["id"] for r in reviews or []]
+        await self._poll_checks()  # records what has finished; emits nothing yet
         self.state.baseline_at = self._clock()
 
     # ---- change detection ------------------------------------------------------
@@ -220,7 +225,9 @@ class RepoPoller:
             self.state.issues[number] = new
             if not (new.is_pr and new.state == "open"):
                 self.state.reviews.pop(number, None)
+                self.state.checks.pop(number, None)
                 self.state.etags.pop(f"reviews:{number}", None)
+                self.state.etags.pop(f"checks:{number}", None)
         return events
 
     def _diff_issue(
@@ -445,6 +452,66 @@ class RepoPoller:
                     )
                 )
             self.state.reviews[number] = sorted(seen)
+        return events
+
+    # ---- CI checks -------------------------------------------------------------
+
+    async def _poll_checks(self) -> list[Event]:
+        """`checks_completed` once all CI check runs on an open PR's head finished.
+
+        The factory's own checks don't count. A cancelled run (usually superseded)
+        is neither a pass nor a failure. Each head commit's outcome is emitted once.
+        """
+        events: list[Event] = []
+        for number in self.state.open_prs():
+            sha = self.state.pr_heads.get(number)
+            if not sha:
+                continue
+            key = f"checks:{number}"
+            page = await self.gh.get(
+                f"/repos/{self.repo}/commits/{sha}/check-runs",
+                params={"per_page": 100, "filter": "latest"},
+                etag=self.state.etags.get(key),  # another head's tag just doesn't match
+            )
+            if page.not_modified:
+                continue
+            if page.etag:
+                self.state.etags[key] = page.etag
+            runs = [r for r in page.data.get("check_runs", [])
+                    if not r["name"].startswith(OWN_CHECKS)]  # fmt: skip
+            if not runs or any(r["status"] != "completed" for r in runs):
+                continue
+            failed = [r for r in runs if r.get("conclusion") in FAILED]
+            conclusion = "failure" if failed else "success"
+            mark = f"{sha}:{conclusion}"
+            first = self.state.baseline_at is None
+            if self.state.checks.get(number) == mark:
+                continue
+            self.state.checks[number] = mark
+            if first:
+                continue
+            events.append(
+                Event(
+                    id=f"{self.repo}#{number}:checks:{mark}",
+                    kind=EventKind.CHECKS_COMPLETED,
+                    source="poll",
+                    repo=self.repo,
+                    number=number,
+                    occurred_at=max(
+                        (t for t in (_ts(r.get("completed_at")) for r in runs) if t),
+                        default=self._clock(),
+                    ),
+                    payload={
+                        "is_pr": True,
+                        "head_sha": sha,
+                        "state": conclusion,
+                        "failed": [
+                            {"id": r["id"], "name": r["name"], "conclusion": r["conclusion"]}
+                            for r in failed
+                        ],
+                    },
+                )
+            )
         return events
 
 

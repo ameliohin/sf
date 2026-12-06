@@ -32,6 +32,10 @@ class Settings(BaseModel):
     state_dir: Path = DEFAULT_STATE_DIR  # poll snapshots and the local event log
     max_parallel_tasks: int = Field(default=1, gt=0)  # coder runs at the same time
     coder_budget_usd: float = Field(default=3.0, gt=0)  # per agent run
+    # The reviewer should differ from the coder (§6.2 solo mode); until the Codex adapter
+    # exists, a different Claude model is the closest. None: the same model as the others.
+    reviewer_model: str | None = None
+    reviewer_budget_usd: float = Field(default=2.0, gt=0)  # per review
 
 
 def read_env_file(path: Path) -> dict[str, str]:

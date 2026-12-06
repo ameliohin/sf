@@ -28,6 +28,7 @@ class FakeGitHub:
         self.review_comments: list[dict[str, Any]] = []
         self.reviews: dict[int, list[dict[str, Any]]] = {}
         self.sha = "sha0"
+        self.check_runs: dict[str, list[dict[str, Any]]] = {}  # head sha → runs
         self.counted = 0
         self.not_modified = 0
         self.rate_limit = None
@@ -121,6 +122,8 @@ class FakeGitHub:
             ]
         if url.startswith(f"{base}/pulls/") and url.endswith("/reviews"):
             return self.reviews.get(int(url.split("/")[-2]), [])
+        if url.startswith(f"{base}/commits/") and url.endswith("/check-runs"):
+            return {"check_runs": self.check_runs.get(url.split("/")[-2], [])}
         raise AssertionError(f"unexpected GET {url}")
 
 
@@ -150,7 +153,8 @@ async def test_baseline_emits_nothing_and_quiet_cycle_costs_nothing() -> None:
     counted = fake.counted
     assert await poller.poll_once() == []
     assert fake.counted == counted  # every probe answered 304
-    assert fake.not_modified == 6  # issues, 2 comment probes, branch, pulls, reviews of PR 2
+    # issues, 2 comment probes, branch, pulls, and PR 2's reviews and check runs
+    assert fake.not_modified == 7
 
 
 async def test_labels_comments_and_new_issue() -> None:
@@ -376,3 +380,30 @@ async def test_pushes_to_open_prs_are_seen_by_their_head_commit() -> None:
     assert (EventKind.PR_OPENED, 6) in [(e.kind, e.number) for e in new]
     assert [e.payload["head_sha"] for e in new if e.kind == EventKind.PR_SYNCHRONIZED] == ["c3"]
     assert await poller.poll_once() == []  # quiet again
+
+
+def run(name: str, status: str = "completed", conclusion: str | None = "success") -> dict[str, Any]:
+    return {"id": hash(name) % 1000, "name": name, "status": status, "conclusion": conclusion,
+            "completed_at": iso(50)}  # fmt: skip
+
+
+async def test_ci_outcome_on_a_pr_head_is_reported_once() -> None:
+    fake = FakeGitHub()
+    fake.issue(5, 0, pr=True, head_sha="a1")
+    fake.check_runs["a1"] = [run("ci", "in_progress", None), run("sf/validate")]
+    poller = await baseline(fake)
+    assert await poller.poll_once() == []  # still running; our own checks don't count
+
+    fake.check_runs["a1"] = [run("ci", conclusion="failure"), run("lint"), run("sf/validate")]
+    events = await poller.poll_once()
+    assert [(e.kind, e.number, e.payload["state"], e.payload["head_sha"]) for e in events] == [
+        (EventKind.CHECKS_COMPLETED, 5, "failure", "a1")
+    ]
+    assert [f["name"] for f in events[0].payload["failed"]] == ["ci"]
+    assert await poller.poll_once() == []  # once per head commit
+
+    fake.issues[5]["head_sha"] = "b2"  # the fix is pushed; CI passes on it
+    fake.issue(5, 30)
+    fake.check_runs["b2"] = [run("ci"), run("lint", conclusion="cancelled")]
+    kinds = [(e.kind, e.payload.get("state")) for e in await poller.poll_once()]
+    assert (EventKind.CHECKS_COMPLETED, "success") in kinds

@@ -8,7 +8,7 @@ base branch, never from the PR: a PR can't loosen its own gate.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -19,11 +19,21 @@ from sf.models.policy import Policy
 from sf.models.spec import SpecParseError, parse_spec
 from sf.orchestrator.feature import Feature
 from sf.policy import POLICY_PATH, load_policy
-from sf.policy.approvals import Verdict, evaluate, gate_roles, requirements
+from sf.policy.approvals import (
+    Requirement,
+    Verdict,
+    code_review_reasons,
+    evaluate,
+    gate_roles,
+    requirements,
+)
 from sf.repo.codeowners import LOCATIONS, CodeOwners
 from sf.workspace import RepoMirror
 
 CHECK_NAME = "sf/approvals"
+REVIEW_CHECK = "sf/review"  # the reviewer agent's verdict on a task PR's head commit
+
+AgentReview = Literal["approved", "pending", "changes_requested", "exhausted"]
 
 
 class SpecGate(BaseModel):
@@ -102,6 +112,55 @@ class ApprovalsCheck:
             is_member=self._membership(repo),
             excluded=excluded,
         )
+        return SpecGate(policy=policy, verdict=verdict, reviews=reviews)
+
+    async def code_gate(
+        self,
+        repo_name: str,
+        pr: dict[str, Any],
+        feature: Feature,
+        issue: dict[str, Any],
+        *,
+        packages: list[str],
+        files: list[dict[str, Any]],
+        agent: AgentReview,
+    ) -> SpecGate:
+        """The gate of a task PR (§6.2 gate 3): the reviewer agent's pass on the head
+        commit, plus the code gate's roles when the policy asks for a human, or when
+        the agent's findings weren't resolved within the review rounds."""
+        repo = self.repos(repo_name)
+        sha = pr["head"]["sha"]
+        policy, codeowners = await self.base_policy(repo_name, pr["base"]["ref"])
+        notes = [f"A human must review: the change {r}." for r in code_review_reasons(
+            policy.gates.code, files)]  # fmt: skip
+        reqs: list[Requirement] = []
+        if agent == "exhausted":
+            notes.append(
+                "A human must review: the code reviewer still requests changes after "
+                f"{policy.limits.max_review_rounds} rounds (see the `{REVIEW_CHECK}` check)."
+            )
+        else:
+            reqs.append(Requirement(
+                role="code_reviewer", members=[REVIEW_CHECK],
+                approved_by=REVIEW_CHECK if agent == "approved" else None,
+            ))  # fmt: skip
+        humans = []
+        if len(notes) > 0:
+            humans = requirements(
+                policy, policy.gates.code.require, feature_owners=feature_owners(issue, feature),
+                packages=packages, codeowners=codeowners,
+            )  # fmt: skip
+        reviews = await repo.reviews(pr["number"])
+        verdict = await evaluate(
+            humans,
+            reviews,
+            head_sha=sha,
+            solo_mode=policy.solo_mode,
+            is_member=self._membership(repo),
+            excluded=[pr["user"]["login"]],
+        )
+        verdict.requirements = [*reqs, *verdict.requirements]
+        verdict.notes = notes
         return SpecGate(policy=policy, verdict=verdict, reviews=reviews)
 
     async def report(

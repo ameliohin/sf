@@ -56,6 +56,15 @@ def route(event: Event) -> list[JobSpec]:
                 kind="pr.review", key=f"pr.review:{event.repo}#{event.number}:{sha}", payload=pr
             ),
         ]
+    if event.kind == EventKind.CHECKS_COMPLETED:
+        # CI finished on a PR's head: a task PR whose CI failed goes back to the coder.
+        return [
+            JobSpec(
+                kind="pr.review",
+                key=f"pr.review:{event.id}",
+                payload={"repo": event.repo, "number": event.number},
+            )
+        ]
     if event.kind == EventKind.REVIEW_SUBMITTED:
         return [
             JobSpec(

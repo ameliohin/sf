@@ -70,19 +70,19 @@ def build_agent(settings: Settings) -> RoutingBackend:
         )
     }
     wanted = {b for bs in routes.values() for b in bs} | set(fallback)
-    if Backend.CODEX in wanted:
+    if Backend.CODEX in wanted and not sandbox.isolated:
+        log.warning("Codex is off: it needs the Docker sandbox; its roles fall back")
+    elif Backend.CODEX in wanted:
         try:
-            if not sandbox.isolated:
-                raise AgentUnavailable("Codex needs the Docker sandbox")
             codex_auth(settings.codex_home)
-            backends[Backend.CODEX] = CodexBackend(
-                sandbox,
-                runs_dir=settings.state_dir / "runs",
-                model=settings.codex_model,
-                auth=lambda: codex_auth(settings.codex_home),
-            )
-        except AgentUnavailable as exc:
-            log.warning("Codex is off, its roles fall back: %s", exc)
+        except AgentUnavailable as exc:  # checked again on every run: a later login works
+            log.warning("%s; until then Codex's roles fall back", exc)
+        backends[Backend.CODEX] = CodexBackend(
+            sandbox,
+            runs_dir=settings.state_dir / "runs",
+            model=settings.codex_model,
+            auth=lambda: codex_auth(settings.codex_home),
+        )
     agent = RoutingBackend(backends, sandbox=sandbox, routes=routes, fallback=fallback)
     for role in AgentRole:
         if (order := agent.order(role)) and order[0] != Backend.CLAUDE:

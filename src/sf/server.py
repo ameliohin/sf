@@ -9,7 +9,10 @@ import time
 import psycopg
 from psycopg_pool import PoolTimeout
 
+from sf.agents.base import AgentBackend, AgentUnavailable
 from sf.agents.claude import ClaudeBackend, claude_auth_env
+from sf.agents.codex import CodexBackend, codex_auth
+from sf.agents.router import RoutingBackend, parse_routes
 from sf.checks.approvals import ApprovalsCheck
 from sf.checks.validate import Validator
 from sf.db import Pool, migrate
@@ -21,7 +24,7 @@ from sf.github.issues import Issues
 from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
-from sf.models.config import AgentRole
+from sf.models.config import AgentRole, Backend
 from sf.orchestrator.delivery import DeliveryFlow, TaskRunStore
 from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
@@ -43,8 +46,9 @@ log = logging.getLogger(__name__)
 STATUS_EVERY_S = 300
 
 
-def build_agent(settings: Settings) -> ClaudeBackend:
-    """The Claude backend in the configured sandbox. Fails early without credentials."""
+def build_agent(settings: Settings) -> RoutingBackend:
+    """The agent backends in the configured sandbox, routed per role. Fails early without
+    Claude credentials; Codex without credentials is left out (its roles fall back)."""
     sandbox: Sandbox
     if settings.sandbox == "docker":
         sandbox = DockerSandbox(image=settings.agent_image)
@@ -52,15 +56,38 @@ def build_agent(settings: Settings) -> ClaudeBackend:
     else:
         log.warning("sandbox=local: agents run on this machine without isolation (dev only)")
         sandbox = LocalSandbox()
-    return ClaudeBackend(
-        sandbox,
-        runs_dir=settings.state_dir / "runs",
-        model=settings.claude_model,
-        models={AgentRole.CODE_REVIEWER: settings.reviewer_model}
-        if settings.reviewer_model
-        else None,
-        auth_env=lambda: claude_auth_env(settings.claude_token_path),
-    )
+    routes = parse_routes(settings.agents)
+    fallback = [Backend(b.strip()) for b in settings.agent_fallback.split(",") if b.strip()]
+    backends: dict[Backend, AgentBackend] = {
+        Backend.CLAUDE: ClaudeBackend(
+            sandbox,
+            runs_dir=settings.state_dir / "runs",
+            model=settings.claude_model,
+            models={AgentRole.CODE_REVIEWER: settings.reviewer_model}
+            if settings.reviewer_model
+            else None,
+            auth_env=lambda: claude_auth_env(settings.claude_token_path),
+        )
+    }
+    wanted = {b for bs in routes.values() for b in bs} | set(fallback)
+    if Backend.CODEX in wanted:
+        try:
+            if not sandbox.isolated:
+                raise AgentUnavailable("Codex needs the Docker sandbox")
+            codex_auth(settings.codex_home)
+            backends[Backend.CODEX] = CodexBackend(
+                sandbox,
+                runs_dir=settings.state_dir / "runs",
+                model=settings.codex_model,
+                auth=lambda: codex_auth(settings.codex_home),
+            )
+        except AgentUnavailable as exc:
+            log.warning("Codex is off, its roles fall back: %s", exc)
+    agent = RoutingBackend(backends, sandbox=sandbox, routes=routes, fallback=fallback)
+    for role in AgentRole:
+        if (order := agent.order(role)) and order[0] != Backend.CLAUDE:
+            log.info("%s runs on %s", role, " → ".join(order))
+    return agent
 
 
 async def dispatch(events: list[Event], queue: JobQueue) -> int:

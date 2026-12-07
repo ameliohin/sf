@@ -812,7 +812,7 @@ class AgentBackend(Protocol):
 | Backend | Integration |
 |---|---|
 | `claude` | `claude-agent-sdk` (Python), with permission mode and allowed tools mapped from `ToolPolicy` |
-| `codex` | `codex exec` (non-interactive) through a subprocess, with sandbox and approval flags mapped from `ToolPolicy` |
+| `codex` | `codex exec --json` in the Docker sandbox. Codex's own sandbox needs user namespaces the container doesn't grant, so it runs with approvals and sandbox off; read-only roles get the workspace mounted read-only. `--ignore-user-config --ignore-rules`, `--output-schema` (made strict), the factory's own login mounted as `CODEX_HOME` |
 | `agy` | `agy -p` (print mode) through a subprocess: `--output-format json`, structured output with `--json-schema`, permissions with `--mode`, plus `--sandbox` |
 
 **Rules:**

@@ -32,8 +32,13 @@ class Settings(BaseModel):
     state_dir: Path = DEFAULT_STATE_DIR  # poll snapshots and the local event log
     max_parallel_tasks: int = Field(default=1, gt=0)  # coder runs at the same time
     coder_budget_usd: float = Field(default=3.0, gt=0)  # per agent run
-    # The reviewer should differ from the coder (§6.2 solo mode); until the Codex adapter
-    # exists, a different Claude model is the closest. None: the same model as the others.
+    # Backends per role (§9.1), e.g. `code_reviewer=codex`: the reviewer should run on
+    # another backend than the coder. Roles not listed use the fallback order.
+    agents: str = ""
+    agent_fallback: str = "claude"
+    codex_model: str | None = None  # None: Codex's default
+    codex_home: Path = Path("~/.config/sf/codex")  # the factory's own `codex login`
+    # A different Claude model for the reviewer when it runs on Claude. None: claude_model.
     reviewer_model: str | None = None
     reviewer_budget_usd: float = Field(default=2.0, gt=0)  # per review
 
@@ -65,4 +70,5 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> Settings:
     settings.github_private_key_path = settings.github_private_key_path.expanduser()
     settings.state_dir = settings.state_dir.expanduser()
     settings.claude_token_path = settings.claude_token_path.expanduser()
+    settings.codex_home = settings.codex_home.expanduser()
     return settings

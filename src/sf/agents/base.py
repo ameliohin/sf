@@ -63,6 +63,11 @@ class AgentError(RuntimeError):
     """The run failed: timeout, crash, budget exceeded, or invalid structured output."""
 
 
+class AgentUnavailable(AgentError):
+    """The backend can't run at all (no credentials, rejected, over quota): the router
+    tries the next backend in the fallback order."""
+
+
 @runtime_checkable
 class AgentBackend(Protocol):
     name: Backend

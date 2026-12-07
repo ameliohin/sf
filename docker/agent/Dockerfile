@@ -14,6 +14,11 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force \
  && claude --version
 
+ARG CODEX_VERSION=latest
+RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
+ && npm cache clean --force \
+ && codex --version
+
 # git refuses repos owned by another uid; the workspace is mounted from the host.
 RUN git config --system safe.directory '*'
 

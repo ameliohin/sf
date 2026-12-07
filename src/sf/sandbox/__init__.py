@@ -54,7 +54,10 @@ class Sandbox(Protocol):
         env: dict[str, str] | None = None,
         mounts: list[Mount] | None = None,
         timeout_s: float = 1800,
+        read_only: bool = False,
     ) -> ExecResult: ...
+
+    """`read_only`: the workspace is mounted read-only (where the sandbox can enforce it)."""
 
 
 async def _communicate(
@@ -82,6 +85,7 @@ class LocalSandbox:
         env: dict[str, str] | None = None,
         mounts: list[Mount] | None = None,
         timeout_s: float = 1800,
+        read_only: bool = False,
     ) -> ExecResult:
         base = {k: v for k, v in os.environ.items() if k in _LOCAL_PASSTHROUGH}
         proc = await asyncio.create_subprocess_exec(
@@ -117,6 +121,7 @@ class DockerSandbox:
         env_names: list[str],
         mounts: list[Mount],
         name: str,
+        read_only: bool = False,
     ) -> list[str]:
         """The `docker run` command line. Secret values never appear in it: `-e NAME`
         without a value makes docker copy the variable from its own environment."""
@@ -128,7 +133,8 @@ class DockerSandbox:
             "--network", self.network,
             "--tmpfs", f"/home/agent:rw,exec,uid={os.getuid()},gid={os.getgid()}",
             "--tmpfs", "/tmp:rw,exec",
-            "-v", f"{workdir}:{self.WORKDIR}:rw", "-w", str(self.WORKDIR),
+            "-v", f"{workdir}:{self.WORKDIR}:{'ro' if read_only else 'rw'}",
+            "-w", str(self.WORKDIR),
         ]  # fmt: skip
         for m in mounts:
             cmd += ["-v", f"{m.host}:{m.target}:{'ro' if m.read_only else 'rw'}"]
@@ -145,12 +151,14 @@ class DockerSandbox:
         env: dict[str, str] | None = None,
         mounts: list[Mount] | None = None,
         timeout_s: float = 1800,
+        read_only: bool = False,
     ) -> ExecResult:
         env = env or {}
         name = f"sf-run-{uuid.uuid4().hex[:12]}"
         cmd = self.command(
-            argv, workdir=workdir, env_names=sorted(env), mounts=mounts or [], name=name
-        )
+            argv, workdir=workdir, env_names=sorted(env), mounts=mounts or [], name=name,
+            read_only=read_only,
+        )  # fmt: skip
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             env={**{k: v for k, v in os.environ.items() if k in _DOCKER_PASSTHROUGH}, **env},

@@ -39,4 +39,10 @@ Claude credentials: run `claude setup-token` and save the token to
 `~/.config/sf/claude-token` (`chmod 600`), or set `ANTHROPIC_API_KEY`.
 `SF_SANDBOX=local` runs agents on the host instead, without isolation (development only).
 
+Roles can run on Codex, e.g. `SF_AGENTS=code_reviewer=codex` so the reviewer isn't the
+coder's model. Codex needs a login of the factory's own (not your `~/.codex`: refresh
+tokens rotate, and two users of one login log each other out):
+`CODEX_HOME=~/.config/sf/codex codex login --device-auth`, or set `CODEX_API_KEY`.
+Without credentials the role falls back to Claude (`SF_AGENT_FALLBACK`).
+
 Progress: [docs/ROADMAP.md](docs/ROADMAP.md).

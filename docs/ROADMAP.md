@@ -8,7 +8,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 
 ## Phase 0: Foundation
 
-**Goal:** a GitHub event triggers an agent run in a sandbox, and the result comes back to GitHub.
+**Goal:** an event triggers an agent run in a sandbox, and the result comes back.
 
 | # | Deliverable | Status |
 |---|---|---|
@@ -22,7 +22,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 
 ## Phase 1: Planning flow
 
-**Goal:** a feature issue becomes an approved spec PR and an approved plan PR, and the plan turns into task issues.
+**Goal:** a feature becomes an approved spec and an approved plan, both committed to the repo, and the plan turns into tasks.
 
 | # | Deliverable | Status |
 |---|---|---|
@@ -37,11 +37,11 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 | 1.9 | Plan PR → task issues, key↔issue map | ♻️ ✅ On merge: one issue per task (dependencies first), sub-issue of the feature, native `blocked_by` dependencies plus `Depends on` in the body, `sf:state/ready`/`blocked`, links to spec and plan at their approved commits; `tasks` table and body markers make it idempotent; feature → `in_delivery` with a **Tasks** line in the status block. Changed keys update their issue, cancelled keys close as not planned |
 | 1.10 | Evals: 5–10 sample features | ⬜ |
 
-**Exit:** a real feature in the playground goes through both PRs with no manual editing. Dogfooding on the `sf` repo starts here.
+**Exit:** a real feature in the playground gets an approved spec and plan with no manual editing. Dogfooding on the `sf` repo starts here.
 
 ## Phase 2: Delivery flow
 
-**Goal:** an `S` task goes from issue to merged PR on its own.
+**Goal:** an `S` task goes from the factory to a merged change on its own.
 
 | # | Deliverable | Status |
 |---|---|---|

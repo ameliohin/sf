@@ -32,7 +32,7 @@ from sf.gate.keeper import AgentReview, Gatekeeper
 from sf.gate.store import Item, SnapshotStore, ThreadStore
 from sf.github.errors import GitHubError
 from sf.github.repo import FileChange, Repo
-from sf.jobs.queue import Job, JobQueue
+from sf.jobs.queue import Job, JobQueue, JobStatus
 from sf.models.plan import PlannedTask, TaskPlan
 from sf.orchestrator.feature import FeatureState, FeatureStore
 from sf.orchestrator.notes import NoteStore
@@ -110,6 +110,9 @@ class TaskRunStore:
 def deploys(task: Task) -> dict[str, EnvDeploy]:
     """The task's deploy targets and where each stands ({} when no CD applies)."""
     return {env: EnvDeploy.model_validate(d) for env, d in task.data.get("deploy", {}).items()}
+
+
+REVIEW_JOBS_PER_HEAD = 3  # review jobs for one head commit, retries of each aside
 
 
 def delivered(task: Task) -> bool:
@@ -455,10 +458,7 @@ class DeliveryFlow:
 
         review = task.data.get("review") or {}
         if self.reviewer is not None and review.get("sha") != head:
-            await self.queue.enqueue(
-                "task.review", {"repo": task.repo, "number": pr["number"], "sha": head},
-                key=f"task.review:{task.repo}#{pr['number']}:{head}", max_attempts=2,
-            )  # fmt: skip
+            await self._enqueue_review(task, pr["number"], head)
 
         verdict = await self.verdict(task, pr, files)
         if verdict is None:
@@ -653,6 +653,27 @@ class DeliveryFlow:
         )  # fmt: skip
         return {"state": task.state.value, "round": rounds, "because": handled}
 
+    async def _enqueue_review(self, task: Task, number: int, head: str) -> None:
+        """Have the reviewer agent review this head commit, unless a job for it is queued or
+        running. A job that finished without reviewing it (GitHub still showed the previous
+        head for a moment after SF pushed, or the agent failed) gets a successor, up to
+        `REVIEW_JOBS_PER_HEAD` in all: a review is never lost to a reused job key."""
+        base = f"task.review:{task.repo}#{number}:{head}"
+        for n in range(REVIEW_JOBS_PER_HEAD):
+            key = base if n == 0 else f"{base}:again-{n}"
+            earlier = await self.queue.by_key(key)
+            if earlier is None or earlier.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+                await self.queue.enqueue(
+                    "task.review", {"repo": task.repo, "number": number, "sha": head},
+                    key=key, max_attempts=2,
+                )  # fmt: skip
+                if n and earlier is None:
+                    log.info("%s: %s not reviewed yet, review job %d queued", task.ref,
+                             head[:12], n + 1)  # fmt: skip
+                return
+        log.warning("%s: %d review jobs for %s finished without a review; not queuing more",
+                    task.ref, REVIEW_JOBS_PER_HEAD, head[:12])  # fmt: skip
+
     async def review(self, job: Job) -> dict[str, Any]:
         """`task.review`: the reviewer agent reviews a task PR's head commit."""
         assert self.reviewer is not None, "no reviewer configured"
@@ -666,6 +687,8 @@ class DeliveryFlow:
         repo = self.repos(task.repo)
         pr = await repo.pull(p["number"])
         if pr["state"] != "open" or pr["head"]["sha"] != sha:
+            # Also when GitHub doesn't show SF's push yet: the next gate check queues
+            # another review job for the commit (`_enqueue_review`).
             return {"ignored": "not the head commit any more"}
         feature = await self.features.get(task.repo, task.feature)
         assert feature is not None

@@ -153,6 +153,12 @@ class JobQueue:
             rows = await cur.fetchall()
         return {row["status"]: row["n"] for row in rows}
 
+    async def by_key(self, key: str) -> Job | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM jobs WHERE key = %s", (key,))
+            row = await cur.fetchone()
+        return Job.model_validate(row) if row else None
+
     async def get(self, job_id: int) -> Job | None:
         async with self.pool.connection() as conn:
             cur = await conn.execute("SELECT * FROM jobs WHERE id = %s", (job_id,))

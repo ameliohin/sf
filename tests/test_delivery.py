@@ -755,3 +755,35 @@ async def test_merged_task_is_deployed_when_its_environments_have_it(
     deployed = (await notes_of(pool, "T1"))[-1]
     assert (deployed.kind, deployed.body) == ("success", f"T1 is deployed to [staging]({url}).")
     assert await delivery.deployments(as_job("task.deployments", 0, 4)) == {"tasks": {}}
+
+
+async def test_a_review_skipped_while_github_lagged_is_queued_again(
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
+) -> None:
+    """F-16/T2: the review job ran just after SF's push, GitHub still showed the previous
+    head, so the job skipped. The next gate check must queue the review again, not drop it
+    as a duplicate of the finished job."""
+    delivery, fake, coder = in_delivery
+    reviewer = StubReviewer()
+    delivery.reviewer = cast(Reviewer, reviewer)
+    await run_delivery(delivery, pool, "task.schedule")
+    coder.results.append(done())
+    [coded] = await run_delivery(delivery, pool, "task.code")
+    c1, pr = coded["commit"], fake.pulls["sf/task-3-t1"]
+
+    pr["head"]["sha"] = "0ld" * 8  # GitHub hasn't caught up with the push yet
+    [skipped] = await run_delivery(delivery, pool, "task.review")
+    assert skipped == {"ignored": "not the head commit any more"} and reviewer.calls == []
+
+    pr["head"]["sha"] = c1  # now it has; a gate check comes (CI finished, the reconciler)
+    await delivery.pr_review(as_job("pr.review", coded["pr"], 901))
+    reviewer.results.append(verdict())
+    [reviewed] = await run_delivery(delivery, pool, "task.review")
+    assert reviewed["verdict"] == "approve" and reviewer.calls[0]["head_sha"] == c1
+    keys = [j.key or "" for j in await JobQueue(pool).list() if j.kind == "task.review"]
+    assert sorted(keys) == [f"task.review:{REPO}#{coded['pr']}:{c1}",
+                            f"task.review:{REPO}#{coded['pr']}:{c1}:again-1"]  # fmt: skip
+
+    # Reviewed now: further gate checks queue nothing more.
+    await delivery.pr_review(as_job("pr.review", coded["pr"], 902))
+    assert len([j for j in await JobQueue(pool).list() if j.kind == "task.review"]) == 2

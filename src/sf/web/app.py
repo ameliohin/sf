@@ -37,7 +37,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup
 
 from sf.accounts import Session, SessionStore, User, UserStore
-from sf.agents.ledger import Ledger
+from sf.agents.ledger import Ledger, spending_report
 from sf.backup import BackupLog
 from sf.db import Pool
 from sf.gate.store import (
@@ -160,6 +160,9 @@ def board(features: list[Feature], *, done_limit: int = 10) -> list[tuple[str, l
     del done[done_limit:]
     return columns
 
+
+SPENDING_PERIODS = {"7": "7 days", "30": "30 days", "90": "90 days", "0": "Everything"}
+"""The spending report's periods, by the `days` query value (0: since the ledger began)."""
 
 IN_FLIGHT_ACTIONS = frozenset({"replan", "spec_change"})
 """Actions refused while a task is in flight: a plan can't change under a coder or review."""
@@ -1096,6 +1099,16 @@ def create_app(
         if pull is None:
             raise HTTPException(404, f"the factory hasn't seen {owner}/{name}#{number}")
         return pull
+
+    @app.get("/spending", response_class=HTMLResponse)
+    async def spending_page(request: Request) -> Response:
+        """Where the agents' money went (roadmap 4.6): by role, feature, backend and day."""
+        session = await require(request)
+        wanted = request.query_params.get("days", "30")
+        days = int(wanted) if wanted in SPENDING_PERIODS else 30
+        report = await spending_report(pool, repo=await repo_query(request), days=days or None)
+        context = {"report": report, "days": days, "periods": SPENDING_PERIODS}
+        return await page_for(request, session, "spending.html", context)
 
     @app.get("/pulls/{number}")
     async def old_pull_link(request: Request, number: int) -> Response:

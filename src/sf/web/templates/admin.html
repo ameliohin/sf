@@ -48,7 +48,7 @@
 
 <section aria-labelledby="spend-h">
   <h2 id="spend-h">Agent spending</h2>
-  <p class="muted">Every agent run, failed ones included, over the last 14 days (the server's local days). Claude reports an estimate at API prices, which a subscription doesn't bill per run; Codex reports tokens only, so its runs show $0. A repo's cap is <code>limits.budget_usd_per_day</code> in its <code>.factory/policy.yaml</code>.</p>
+  <p class="muted">Every agent run, failed ones included, over the last 14 days (the server's local days). Claude reports an estimate at API prices, which a subscription doesn't bill per run; Codex reports tokens only, so its runs show $0. A repo's cap is <code>limits.budget_usd_per_day</code> in its <code>.factory/policy.yaml</code>. <a href="/spending">Where the money went →</a></p>
   {% if not spending %}<p class="empty">No agent run yet.</p>{% else %}
   <table class="list">
     <thead><tr><th>Day</th>{% if multi %}<th>Repo</th>{% endif %}<th class="num">Runs</th><th class="num">Failed</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Cost</th></tr></thead>

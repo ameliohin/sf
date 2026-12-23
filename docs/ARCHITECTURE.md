@@ -910,7 +910,7 @@ SF checks after each run that the agent changed only the paths its role allows.
 
 ## 11. Observability and cost
 
-- **Cost ledger** (`agent_runs`): one row per agent run, failed runs included: repo, feature, task, role, backend, tokens, cost, duration, error and the transcript path. The router writes it, so no flow can skip it. The admin page shows it per day and repo for the last 14 days.
+- **Cost ledger** (`agent_runs`): one row per agent run, failed runs included: repo, feature, task, role, backend, tokens, cost, duration, error and the transcript path. The router writes it, so no flow can skip it. The admin page shows it per day and repo for the last 14 days. The **Spending** page (v0.6) reports over it for 7, 30 or 90 days or everything, per repo: totals; by role, split into first runs and **repeats** (a run of a role on the same feature and task after its first: validation retries, revisions after review, rework rounds, re-reviews, verification again); by feature, split by phase (planning, delivery, verification); by backend; by day. It also shows failed runs and the average cost of features finished in the period. Repeats are judged against every earlier run, so a revision is a repeat even when the first draft was before the period.
 - **What a cost is:** what the backend reports. Claude reports an estimate at API prices, which a subscription doesn't bill per run (there the real limit is the plan's quota, so tokens are recorded too). Codex reports tokens only, so its runs cost $0. A run that timed out reported nothing, so it costs $0 too.
 - **Feature and task totals** come from successful runs through the flows; the ledger adds a failed run's cost to its feature and task, since the flow never sees it.
 - **Budgets:**

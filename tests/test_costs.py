@@ -195,3 +195,85 @@ async def test_the_ui_shows_spending_and_a_used_up_budget(pool: Pool) -> None:
         assert "$1.50 of $1.00" in board
         admin = (await client.get("/admin")).text
         assert "Agent spending" in admin and "1,234" in admin and "$1.50" in admin
+
+
+# ---- reports (roadmap 4.6) --------------------------------------------------------------
+
+
+async def run(pool: Pool, repo: str, role: str, usd: str, *, feature: int | None = None,
+              task: str | None = None, ok: bool = True, backend: str = "claude",
+              at: datetime | None = None) -> None:  # fmt: skip
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO agent_runs (repo, feature, task, role, backend, ok, cost_usd,"
+            " input_tokens, output_tokens, at) VALUES (%s, %s, %s, %s, %s, %s, %s, 100, 10, %s)",
+            (repo, feature, task, role, backend, ok, Decimal(usd),
+             at or datetime.now().astimezone()),
+        )  # fmt: skip
+
+
+async def test_the_report_says_where_the_money_went(pool: Pool) -> None:
+    """By role, feature (and its phases), backend and day; a run of a role on the same
+    feature and task after its first is a repeat, also when the first was before the period."""
+    from sf.agents.ledger import spending_report
+
+    await new_feature(pool, 1, repo=A)
+    await put(pool, await new_feature(pool, 2, repo=A), FeatureState.DONE)
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO feature_transitions (repo, number, from_state, to_state, reason)"
+            " VALUES (%s, 2, 'verifying', 'done', 'verified')",
+            (A,),
+        )
+    long_ago = day_start() - timedelta(days=40)
+    await run(pool, A, "spec_writer", "0.30", feature=1, at=long_ago)
+    await run(pool, A, "spec_writer", "0.20", feature=1)  # a revision: a repeat
+    await run(pool, A, "decomposer", "0.10", feature=1)
+    await run(pool, A, "coder", "0.50", feature=1, task="T1")
+    await run(pool, A, "coder", "0.40", feature=1, task="T1", ok=False)  # rework, failed
+    await run(pool, A, "coder", "0.25", feature=1, task="T2")  # another task: a first run
+    await run(pool, A, "code_reviewer", "0", feature=1, task="T1", backend="codex")
+    await run(pool, A, "verifier", "0.05", feature=2)
+    await run(pool, B, "coder", "9", feature=7)
+
+    report = await spending_report(pool, repo=A, days=30)
+    t = report.total
+    assert (t.runs, t.repeats, t.failed) == (7, 2, 1)
+    assert (t.cost_usd, t.repeat_usd, t.failed_usd) == (Decimal("1.5"), Decimal("0.6"),
+                                                        Decimal("0.4"))  # fmt: skip
+    assert [(b.name, b.cost_usd, b.repeat_usd) for b in report.by_role] == [
+        ("coder", Decimal("1.15"), Decimal("0.4")),
+        ("spec_writer", Decimal("0.2"), Decimal("0.2")),
+        ("decomposer", Decimal("0.1"), Decimal(0)),
+        ("verifier", Decimal("0.05"), Decimal(0)),
+        ("code_reviewer", Decimal(0), Decimal(0)),
+    ]
+    assert [(b.name, b.runs) for b in report.by_backend] == [("claude", 6), ("codex", 1)]
+    f1, f2 = report.by_feature
+    assert (f1.number, f1.total.cost_usd, f1.phases["planning"], f1.phases["delivery"]) == (
+        1, Decimal("1.45"), Decimal("0.3"), Decimal("1.15"),
+    )  # fmt: skip
+    assert (f2.number, f2.state, f2.phases["verification"]) == (2, "done", Decimal("0.05"))
+    assert len(report.by_day) == 1 and report.first_run == long_ago
+    assert (report.finished.count, report.finished.average_usd) == (1, Decimal(0))
+
+    everything = await spending_report(pool, repo=A, days=None)
+    assert everything.total.cost_usd == Decimal("1.8") and everything.total.repeats == 2
+    assert (await spending_report(pool, days=None)).total.cost_usd == Decimal("10.8")
+
+
+async def test_the_spending_page(pool: Pool) -> None:
+    await new_feature(pool, 1, repo=A)
+    await run(pool, A, "coder", "0.50", feature=1, task="T1")
+    await run(pool, A, "coder", "0.25", feature=1, task="T1")
+    async with ui(pool, [A, B]) as client:
+        await as_user(pool, client, "viewer")
+        page = (await client.get("/spending")).text
+        assert 'href="/spending" aria-current="page"' in page
+        assert "$0.75" in page and "On repeats" in page and "33%" in page
+        assert '<a href="/features/1"><span class="id">F-1</span>' in page
+        assert 'href="/spending?days=7&amp;repo=' not in page
+        filtered = (await client.get(f"/spending?days=7&repo={B}")).text
+        assert "No agent run in this period." in filtered
+        assert f'href="/spending?days=90&amp;repo={B}"' in filtered
+        assert "30 days" in (await client.get("/spending?days=nonsense")).text

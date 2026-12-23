@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Spending · Software Factory{% endblock %}
+{% block content %}
+{% set t = report.total %}
+{% macro usd(x) %}${{ "%.2f"|format(x) }}{% endmacro %}
+{% macro pct(x, of) %}{% if of %}{{ "%.0f"|format(x / of * 100) }}%{% else %}—{% endif %}{% endmacro %}
+{% macro bar(x, of, cls="") %}{% if of and x %}<span class="share {{ cls }}" style="width: {{ "%.0f"|format(x / of * 120) }}px" aria-hidden="true"></span>{% endif %}{% endmacro %}
+<h1>Spending</h1>
+<p class="muted">Every agent run, failed ones included, from the cost ledger. Claude reports an estimate at API prices, which a subscription doesn't bill per run; Codex reports tokens only, so its runs show $0. A <strong>repeat</strong> is a run of a role on the same feature and task after its first: a validation retry, a revision after review, a rework round, a re-review of a new commit, a verification run again.{% if report.first_run %} The ledger starts on {{ report.first_run|when }}: features older than that cost more than shown here.{% endif %}</p>
+{% include "_repo_filter.html" %}
+<nav class="periods small" aria-label="Period">
+  {% for value, label in periods.items() %}{% if not loop.first %} · {% endif %}<a href="/spending?days={{ value }}{% if repo_filter %}&amp;repo={{ repo_filter|urlencode }}{% endif %}"{% if value == days|string %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+</nav>
+
+{% if not t.runs %}
+<p class="empty">No agent run in this period.</p>
+{% else %}
+<dl class="spend-totals">
+  <div><dt>Spent</dt><dd>{{ usd(t.cost_usd) }} <small>{{ t.runs }} runs</small></dd></div>
+  <div><dt>On repeats</dt><dd>{{ usd(t.repeat_usd) }} <small>{{ pct(t.repeat_usd, t.cost_usd) }}, {{ t.repeats }} runs</small></dd></div>
+  <div><dt>On failed runs</dt><dd>{{ usd(t.failed_usd) }} <small>{{ t.failed }} runs</small></dd></div>
+  <div><dt>Features finished</dt><dd>{{ report.finished.count }}{% if report.finished.count %} <small>{{ usd(report.finished.average_usd) }} each on average</small>{% endif %}</dd></div>
+  <div><dt>Tokens</dt><dd>{{ "{:,}".format(t.input_tokens + t.output_tokens) }} <small>{{ "{:,}".format(t.output_tokens) }} out</small></dd></div>
+</dl>
+
+<section aria-labelledby="roles-h">
+  <h2 id="roles-h">By agent role</h2>
+  <table class="list">
+    <thead><tr><th>Role</th><th class="num">Runs</th><th class="num">Repeats</th><th class="num">Failed</th><th class="num">First runs</th><th class="num">Repeats</th><th class="num">Total</th><th>Share</th></tr></thead>
+    <tbody>
+      {% for b in report.by_role %}
+      <tr>
+        <td>{{ b.name|replace("_", " ") }}</td>
+        <td class="num">{{ b.runs }}</td>
+        <td class="num">{{ b.repeats or "—" }}</td>
+        <td class="num">{{ b.failed or "—" }}</td>
+        <td class="num">{{ usd(b.first_usd) }}</td>
+        <td class="num">{{ usd(b.repeat_usd) if b.repeat_usd else "—" }}</td>
+        <td class="num"><strong>{{ usd(b.cost_usd) }}</strong></td>
+        <td>{{ bar(b.first_usd, t.cost_usd) }}{{ bar(b.repeat_usd, t.cost_usd, "repeat") }} <span class="muted small">{{ pct(b.cost_usd, t.cost_usd) }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small"><span class="share" style="width: 16px" aria-hidden="true"></span> first runs · <span class="share repeat" style="width: 16px" aria-hidden="true"></span> repeats</p>
+</section>
+
+<section aria-labelledby="features-h">
+  <h2 id="features-h">By feature</h2>
+  <table class="list">
+    <thead><tr><th>Feature</th>{% if multi %}<th>Repo</th>{% endif %}<th>State</th><th class="num">Runs</th><th class="num">Planning</th><th class="num">Delivery</th><th class="num">Verification</th><th class="num">On repeats</th><th class="num">Total</th></tr></thead>
+    <tbody>
+      {% for f in report.by_feature %}
+      <tr>
+        <td><a href="/features/{{ f.number }}"><span class="id">F-{{ f.number }}</span> {{ f.title }}</a></td>
+        {% if multi %}<td class="muted">{{ f.repo }}</td>{% endif %}
+        <td>{% if f.state %}<span class="state state-{{ f.state }}">{{ f.state|replace("_", " ") }}</span>{% endif %}</td>
+        <td class="num">{{ f.total.runs }}</td>
+        <td class="num">{{ usd(f.phases.planning) if f.phases.planning else "—" }}</td>
+        <td class="num">{{ usd(f.phases.delivery) if f.phases.delivery else "—" }}</td>
+        <td class="num">{{ usd(f.phases.verification) if f.phases.verification else "—" }}</td>
+        <td class="num">{% if f.total.repeat_usd %}{{ usd(f.total.repeat_usd) }} <span class="muted small">{{ pct(f.total.repeat_usd, f.total.cost_usd) }}</span>{% else %}—{% endif %}</td>
+        <td class="num"><strong>{{ usd(f.total.cost_usd) }}</strong></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="backends-h">
+  <h2 id="backends-h">By backend</h2>
+  <table class="list">
+    <thead><tr><th>Backend</th><th class="num">Runs</th><th class="num">Failed</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Cost</th></tr></thead>
+    <tbody>
+      {% for b in report.by_backend %}
+      <tr><td>{{ b.name }}</td><td class="num">{{ b.runs }}</td><td class="num">{{ b.failed or "—" }}</td><td class="num">{{ "{:,}".format(b.input_tokens) }}</td><td class="num">{{ "{:,}".format(b.output_tokens) }}</td><td class="num">{{ usd(b.cost_usd) }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="days-h">
+  <h2 id="days-h">By day</h2>
+  {% set top = report.by_day|map(attribute="cost_usd")|max %}
+  <table class="list">
+    <thead><tr><th>Day</th><th class="num">Runs</th><th class="num">Failed</th><th class="num">On repeats</th><th class="num">Cost</th><th></th></tr></thead>
+    <tbody>
+      {% for b in report.by_day %}
+      <tr><td>{{ b.name }}</td><td class="num">{{ b.runs }}</td><td class="num">{{ b.failed or "—" }}</td><td class="num">{{ usd(b.repeat_usd) if b.repeat_usd else "—" }}</td><td class="num">{{ usd(b.cost_usd) }}</td><td>{{ bar(b.first_usd, top) }}{{ bar(b.repeat_usd, top, "repeat") }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+{% endblock %}

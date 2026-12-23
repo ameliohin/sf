@@ -42,8 +42,10 @@ re-read every 10 minutes, so adding a repo to the installation is enough. To ser
 some, pass `--repo owner/name` (repeatable) or set `SF_REPOS=owner/a,owner/b`. Each repo
 has its own poller and `.factory/` policy; accounts, the inbox and the workers are shared,
 and `SF_MAX_PARALLEL_TASKS` limits coder runs across all repos, taking turns between them.
-Every agent run is recorded with its tokens and cost, failed runs included (Admin →
-Agent spending). A repo can cap a day's spending with `limits.budget_usd_per_day` in its
+Every agent run is recorded with its tokens and cost, failed runs included. The
+Spending page shows where it went: by agent role, feature (planning, delivery,
+verification), backend and day, and how much went on repeats (retries, revisions,
+rework, re-reviews) and failed runs. A repo can cap a day's spending with `limits.budget_usd_per_day` in its
 `.factory/policy.yaml`: once it's used up, no new drafting or coding starts there until
 the next day. Claude's cost is its estimate at API prices; Codex reports only tokens.
 The App can only be installed on repos of the account that owns it.

@@ -325,3 +325,13 @@ textarea.mono { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; 
 .notifications li { padding: .5rem 0; border-bottom: 1px solid var(--border); }
 .notifications li.unread > a { font-weight: 600; }
 .error-text { color: var(--error); }
+
+/* Spending report (4.6) */
+.spend-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 16px 0 24px; }
+.spend-totals div { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.spend-totals dt { color: var(--muted); font-size: 0.85em; }
+.spend-totals dd { margin: 4px 0 0; font-size: 1.4em; font-variant-numeric: tabular-nums; }
+.spend-totals dd small { font-size: 0.6em; color: var(--muted); }
+.share { display: inline-block; height: 8px; min-width: 2px; border-radius: 4px; background: var(--accent); vertical-align: middle; }
+.share.repeat { background: var(--muted); }
+.periods a[aria-current] { font-weight: 600; text-decoration: none; }

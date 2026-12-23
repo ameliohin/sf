@@ -21,6 +21,7 @@
       <a href="/board"{% if nav == "/board" %} aria-current="page"{% endif %}>Board</a>
       <a href="/features"{% if nav.startswith("/features") %} aria-current="page"{% endif %}>Features</a>
       <a href="/pulls"{% if nav.startswith("/pulls") %} aria-current="page"{% endif %}>Pull requests</a>
+      <a href="/spending"{% if nav.startswith("/spending") %} aria-current="page"{% endif %}>Spending</a>
       {% if session.user.is_admin %}<a href="/admin"{% if nav.startswith("/admin") %} aria-current="page"{% endif %}>Admin</a>{% endif %}
       <a href="/notifications"{% if nav.startswith("/notifications") %} aria-current="page"{% endif %}>Notifications{% if unread %} <span class="badge">{{ unread }}</span>{% endif %}</a>
     </nav>

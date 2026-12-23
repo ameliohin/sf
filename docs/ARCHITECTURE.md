@@ -870,13 +870,14 @@ class AgentBackend(Protocol):
 Models change often and don't change what may be merged, so they don't need a PR. Governance decides who may approve and merge, so it stays with the code and changes only through the gate.
 
 How the factory settings work:
-- **Versions:** every save is a row in `settings_versions` (scope `''` for the factory, `owner/name` for a repo's overrides) with its author and an optional note; the newest of each scope is in force. The page lists them with what each changed.
+- **Versions:** every save is a row in `settings_versions` (scope `''` for the factory, `owner/name` for a repo's overrides) with its author and an optional note; the newest of each scope is in force. The page lists them with what each changed, and **Restore** puts an old one back in force as a new version (history is never rewritten).
+- **Choosing a model:** one drop-down per route, grouped by backend: the backend's default; for Claude the aliases (`fable`, `opus`, `sonnet`, `haiku`: the newest of each family, so they change when a new version comes out) and the fixed versions (`claude-opus-5-5` and so on: the same until changed); for Codex the models in Codex's own list (`models_cache.json` in the factory's Codex login, else the user's `~/.codex`, so new ones appear without a release of SF); models runs have used; and **Other** to type any name the backend takes.
 - **Applied at once:** the table NOTIFYs like the others (§8.7). `sf serve` reloads and the next run uses the new routes; a run already going finishes as it started. A higher coder limit starts waiting tasks at once; the worker pool grows or shrinks (a worker no longer wanted finishes its job first).
 - **Resolution:** a role runs on the repo's routes if it has some, else the factory's, else only the fallback; every role tries the fallback after its own routes. An empty model is the backend's default (`SF_CLAUDE_MODEL`, Codex's own); an empty budget is the role's (coder $3, reviewer, verifier, spec writer and decomposer $2).
 - **Checks on save:** errors block it (an invalid model name or budget, a fallback with no backend this factory offers); warnings are shown (a backend without login, one this factory doesn't offer, a reviewer on its author's backend).
 - **Pins:** `SF_WORKERS`, `SF_MAX_PARALLEL_TASKS`, `SF_DIGEST_HOUR` (and `sf serve --workers`) pin their value: the page shows it read-only, useful for Phase 6 cells.
 - **First version:** seeded from the older variables (`SF_AGENTS`, `SF_AGENT_FALLBACK`, `SF_*_MODEL`, the per-run budgets) or the defaults; after that those variables are ignored, with a warning in the log.
-- **Spending by model:** the ledger records each run's model, and the Spending page compares models by role (cost per first run, repeats, failures).
+- **Spending by model:** the ledger records the model each run actually used: the version Claude reports (an alias resolved, e.g. `opus` → `claude-opus-5-5`), else the one asked for (Codex). The Spending page compares models by role (cost per first run, repeats, failures).
 - The repo's `.factory/config.yaml` keeps only `main_protection`; an old `agents:` key there is ignored.
 
 ### 9.2 Roles

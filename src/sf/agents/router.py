@@ -119,6 +119,8 @@ class RoutingBackend:
     ) -> None:
         if self.ledger is None:
             return
+        usage = outcome.usage
+        model = (usage.model if usage else None) or model  # what ran, if the backend says
         try:
             if isinstance(outcome, AgentError):
                 transcript = outcome.transcript

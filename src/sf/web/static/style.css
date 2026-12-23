@@ -393,9 +393,13 @@ textarea.mono { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; 
 /* Settings (5.6) */
 table.routes th[scope="row"] { font-weight: 400; min-width: 150px; }
 table.routes td { vertical-align: top; }
-.route-slot { display: grid; grid-template-columns: 1fr 64px; gap: 4px; min-width: 190px; }
-.route-slot select { grid-column: 1 / -1; }
+.route-slot { display: grid; grid-template-columns: 1fr 64px; gap: 4px; min-width: 210px; }
+.route-slot select { min-width: 0; }
 .route-slot input { padding: 4px 8px; min-width: 0; }
+/* The typed-in model shows only when the route is "Other … model". */
+.route-slot .other-model { display: none; grid-column: 1 / -1; }
+.route-slot:has(option[value$=":*"]:checked) .other-model { display: block; }
+button.small { padding: 4px 10px; font-size: 13px; }
 table.routes tr.fallback th, table.routes tr.fallback td { border-top: 2px solid var(--border); }
 .settings-numbers { align-items: flex-start; gap: 24px; }
 .settings-numbers input { width: 6em; }

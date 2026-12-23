@@ -53,6 +53,8 @@ class Usage(BaseModel):
     output_tokens: int = 0
     cost_usd: float = 0.0
     duration_s: float = 0.0
+    model: str | None = None
+    """The model that ran, as the backend reports it (e.g. `claude-opus-5-5` for `opus`)."""
 
 
 class AgentResult(BaseModel):

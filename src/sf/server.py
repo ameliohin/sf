@@ -8,6 +8,7 @@ import socket
 import time
 from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
 
 import psycopg
 from psycopg_pool import PoolTimeout
@@ -108,6 +109,17 @@ def build_agent(
     return RoutingBackend(backends, sandbox=sandbox, plan=live.routes, ledger=ledger)
 
 
+def live_settings(settings: Settings, pool: Pool, *, workers: int | None = None) -> LiveSettings:
+    """The factory settings for this process: pinned by the environment, with the models
+    the page offers (Codex's list from the factory's own login, else the user's)."""
+    return LiveSettings(
+        SettingsStore(pool),
+        pins=pins_from(settings, workers=workers),
+        claude_default=settings.claude_model,
+        codex_homes=[settings.codex_home, Path("~/.codex")],
+    )
+
+
 def backend_status(settings: Settings, agent: RoutingBackend) -> BackendStatus:
     """Each backend this factory offers: None when it can run, else why not (no login)."""
     status: BackendStatus = {}
@@ -174,7 +186,7 @@ async def serve(
             log.info("event %s", event.summary())
 
     ledger = Ledger(pool)
-    live = LiveSettings(SettingsStore(pool), pins=pins_from(settings, workers=workers))
+    live = live_settings(settings, pool, workers=workers)
     await live.start(settings)
     agent = build_agent(settings, ledger=ledger, live=live)
     live.status = lambda: backend_status(settings, agent)
@@ -367,8 +379,7 @@ async def web(
     app = create_app(pool, repos=repos, secure_cookies=settings.web_secure_cookies,
                      session_ttl=ttl, changes=changes,
                      public_url=settings.web_public_url,
-                     live=live or LiveSettings(SettingsStore(pool),
-                                               pins=pins_from(settings)))  # fmt: skip
+                     live=live or live_settings(settings, pool))  # fmt: skip
     try:
         await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl), changes=changes)
     finally:

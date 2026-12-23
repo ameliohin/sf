@@ -3,15 +3,22 @@
 {% block content %}
 {% macro routes_text(routes) %}{% for r in routes %}{% if not loop.first %} → {% endif %}{{ r.label() }}{% endfor %}{% endmacro %}
 {% macro slot(prefix, i) %}
-{% set b = values.get(prefix ~ "." ~ i ~ ".backend", "") %}
+{% set key = prefix ~ "." ~ i %}
+{% set chosen = values.get(key ~ ".route", "") %}
+{% set label = prefix_labels[prefix] ~ ", route " ~ (i + 1) %}
 <div class="route-slot">
-  <select name="{{ prefix }}.{{ i }}.backend" aria-label="{{ prefix_labels[prefix] }}, route {{ i + 1 }}: backend">
-    <option value=""{% if not b %} selected{% endif %}>—</option>
-    {% for backend in backends %}<option value="{{ backend }}"{% if b == backend %} selected{% endif %}>{{ backend }}</option>{% endfor %}
-    {% if b and b not in backends %}<option value="{{ b }}" selected>{{ b }}</option>{% endif %}
+  <select name="{{ key }}.route" aria-label="{{ label }}: model">
+    <option value=""{% if not chosen %} selected{% endif %}>—</option>
+    {% set ns = namespace(found=not chosen) %}
+    {% for group, choices in groups %}
+    <optgroup label="{{ group }}">
+      {% for c in choices %}<option value="{{ c.value }}"{% if c.value == chosen %}{% set ns.found = true %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+    </optgroup>
+    {% endfor %}
+    {% if not ns.found %}<option value="{{ chosen }}" selected>{{ chosen }}</option>{% endif %}
   </select>
-  <input name="{{ prefix }}.{{ i }}.model" value="{{ values.get(prefix ~ '.' ~ i ~ '.model', '') }}" placeholder="default model" list="models" maxlength="100" aria-label="{{ prefix_labels[prefix] }}, route {{ i + 1 }}: model">
-  <input name="{{ prefix }}.{{ i }}.budget" value="{{ values.get(prefix ~ '.' ~ i ~ '.budget', '') }}" placeholder="{% if budgets.get(prefix) %}${{ '%.2f'|format(budgets[prefix]) }}{% else %}$ role{% endif %}" inputmode="decimal" size="6" aria-label="{{ prefix_labels[prefix] }}, route {{ i + 1 }}: budget per run in dollars">
+  <input name="{{ key }}.budget" value="{{ values.get(key ~ '.budget', '') }}" placeholder="{% if budgets.get(prefix) %}${{ '%.2f'|format(budgets[prefix]) }}{% else %}$ role{% endif %}" inputmode="decimal" aria-label="{{ label }}: budget per run in dollars">
+  <input name="{{ key }}.model" value="{{ values.get(key ~ '.model', '') }}" placeholder="model name, e.g. claude-opus-5-5" maxlength="100" class="other-model" aria-label="{{ label }}: other model's name">
 </div>
 {% endmacro %}
 
@@ -62,7 +69,7 @@
         {% endif %}
       </tbody>
     </table>
-    <datalist id="models">{% for m in suggestions %}<option value="{{ m }}">{% endfor %}</datalist>
+    <p class="muted small"><em>(latest)</em> runs the newest version of that family: it changes when a new one comes out. A full name such as <code>claude-opus-5-5</code> stays the same until you change it here, so costs compare fairly. Spending shows the version that actually ran either way.</p>
   </section>
 
   {% if not scope %}
@@ -94,7 +101,7 @@
   <h2 id="hist-h">History</h2>
   {% if not history %}<p class="empty">No version saved yet: the factory runs on its defaults.</p>{% else %}
   <table class="list">
-    <thead><tr><th>Version</th><th>When</th><th>Who</th>{% if multi %}<th>Scope</th>{% endif %}<th>Changes</th></tr></thead>
+    <thead><tr><th>Version</th><th>When</th><th>Who</th>{% if multi %}<th>Scope</th>{% endif %}<th>Changes</th><th></th></tr></thead>
     <tbody>
       {% for v in history %}
       <tr>
@@ -103,6 +110,11 @@
         <td>{{ v.author }}</td>
         {% if multi %}<td class="muted">{{ v.scope or "factory" }}</td>{% endif %}
         <td>{% for c in v.changes %}<div>{{ c }}</div>{% endfor %}{% if v.note %}<div class="muted small">{{ v.note }}</div>{% endif %}</td>
+        <td>{% if v.current %}<span class="tag">in force</span>{% else %}
+          <form method="post" action="/settings/versions/{{ v.id }}/restore" class="inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="secondary small" title="Put version {{ v.id }} back in force, as a new version">Restore</button>
+          </form>{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>

@@ -26,6 +26,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -70,12 +71,11 @@ REVIEW_PAIRS = (
 # flag parser could read as more than one argument.
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]@-]{0,99}$")
 
-# What the page suggests; any other name the backend accepts works too.
-SUGGESTED_MODELS: dict[Backend, tuple[str, ...]] = {
-    Backend.CLAUDE: ("sonnet", "opus", "haiku"),
-    Backend.CODEX: (),
-    Backend.AGY: (),
-}
+# Claude's models: an alias runs the newest version of its family, a full name always the
+# same version (`claude --help`). Codex lists its own (`codex_models`).
+CLAUDE_LATEST = ("fable", "opus", "sonnet", "haiku")
+CLAUDE_FIXED = ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+OTHER = "*"  # the route's model is typed in, not picked
 
 # Settings the environment can pin, and the variable that does.
 PINNABLE = {
@@ -235,6 +235,62 @@ def from_environment(settings: Settings) -> FactorySettings:
 
 
 @dataclass(frozen=True)
+class ModelChoice:
+    value: str
+    """`backend:model`; an empty model is the backend's default, `*` one typed in."""
+    label: str
+
+
+def codex_models(homes: list[Path]) -> list[str]:
+    """The models Codex offers, from the list it caches in its home (`models_cache.json`,
+    refreshed by Codex itself): the first home that has one. Hidden models are left out."""
+    for home in homes:
+        try:
+            data = json.loads((home.expanduser() / "models_cache.json").read_text())
+        except (OSError, ValueError):
+            continue
+        models = data.get("models") if isinstance(data, dict) else None
+        slugs = [m["slug"] for m in models or []
+                 if isinstance(m, dict) and isinstance(m.get("slug"), str)
+                 and m.get("visibility", "list") == "list"]  # fmt: skip
+        if slugs:
+            return slugs
+    return []
+
+
+def model_choices(
+    offered: list[Backend],
+    *,
+    claude_default: str = "sonnet",
+    codex_homes: list[Path] | None = None,
+    used: dict[Backend, list[str]] | None = None,
+) -> list[tuple[str, list[ModelChoice]]]:
+    """The page's choices for a route, grouped by backend: its default, its models (and any
+    used before), and Other for a name typed in."""
+    groups = []
+    used = used or {}
+    for backend in offered:
+        if backend is Backend.CLAUDE:
+            choices = [ModelChoice("claude:", f"Claude default ({claude_default})")]
+            choices += [ModelChoice(f"claude:{m}", f"{m} (latest)") for m in CLAUDE_LATEST]
+            known = [*CLAUDE_FIXED]
+        elif backend is Backend.CODEX:
+            choices = [ModelChoice("codex:", "Codex default")]
+            known = codex_models(codex_homes or [])
+        else:
+            choices, known = [ModelChoice(f"{backend.value}:", f"{backend.value} default")], []
+        seen = {c.value for c in choices}
+        for m in [*known, *used.get(backend, [])]:
+            if f"{backend.value}:{m}" not in seen:
+                seen.add(f"{backend.value}:{m}")
+                choices.append(ModelChoice(f"{backend.value}:{m}", m))
+        name = backend.value.capitalize()
+        choices.append(ModelChoice(f"{backend.value}:{OTHER}", f"Other {name} model…"))
+        groups.append((name, choices))
+    return groups
+
+
+@dataclass(frozen=True)
 class Issue:
     level: Literal["error", "warning"]
     message: str
@@ -320,6 +376,8 @@ class Version:
     note: str
     at: datetime
     changes: list[str]
+    current: bool
+    """The newest of its scope: the one in force."""
 
 
 class SettingsStore:
@@ -376,7 +434,8 @@ class SettingsStore:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT id, scope, data, author, note, at,"
-                " lag(data) OVER (PARTITION BY scope ORDER BY id) AS before"
+                " lag(data) OVER (PARTITION BY scope ORDER BY id) AS before,"
+                " id = max(id) OVER (PARTITION BY scope) AS current"
                 f" FROM {TABLE} ORDER BY id DESC LIMIT %s",
                 (limit,),
             )
@@ -390,8 +449,15 @@ class SettingsStore:
             except ValidationError:
                 changes = ["(doesn't load)"]
             versions.append(Version(row["id"], row["scope"], row["author"], row["note"],
-                                    row["at"], changes))  # fmt: skip
+                                    row["at"], changes, row["current"]))  # fmt: skip
         return versions
+
+    async def get(self, version: int) -> tuple[str, FactorySettings | RepoSettings] | None:
+        """A version's scope and settings; None if there is no such version."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(f"SELECT scope, data FROM {TABLE} WHERE id = %s", (version,))
+            row = await cur.fetchone()
+        return (row["scope"], parse(row["scope"], row["data"])) if row else None
 
     async def models_used(self) -> dict[Backend, list[str]]:
         """Models runs have used, newest first, to suggest on the page."""
@@ -418,10 +484,16 @@ class LiveSettings:
         *,
         pins: dict[str, int] | None = None,
         status: Callable[[], BackendStatus] | None = None,
+        claude_default: str = "sonnet",
+        codex_homes: list[Path] | None = None,
     ) -> None:
+        """`claude_default`: what a Claude route with no model runs; `codex_homes`: where
+        to read the models Codex offers (the factory's own login first)."""
         self.store = store
         self.pins = pins or {}
         self.status = status
+        self.claude_default = claude_default
+        self.codex_homes = codex_homes or []
         self._snapshot = Snapshot().pinned(self.pins)
 
     @property

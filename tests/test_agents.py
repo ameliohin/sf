@@ -21,7 +21,9 @@ import json, sys, time, pathlib
 prompt = sys.stdin.read().strip()
 args = sys.argv[1:]
 def emit(obj): print(json.dumps(obj), flush=True)
-emit({"type": "system", "subtype": "init", "args": args})
+asked = args[args.index("--model") + 1] if "--model" in args else "sonnet"
+emit({"type": "system", "subtype": "init", "args": args,
+      "model": {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}.get(asked, asked)})
 if prompt == "hang":
     time.sleep(30)
 if prompt == "crash":
@@ -110,6 +112,7 @@ async def test_structured_output_usage_and_transcript(fake_claude: Path, tmp_pat
     assert result.output == Overview(summary="a notes app", packages=["notes-core"])
     assert result.usage.input_tokens == 1110 and result.usage.output_tokens == 50
     assert result.usage.cost_usd == pytest.approx(0.0123) and result.usage.duration_s == 1.5
+    assert result.usage.model == "claude-sonnet-5-5"  # the version the alias ran
     assert result.transcript_path and result.transcript_path.parent == tmp_path / "runs"
     lines = result.transcript_path.read_text().splitlines()
     assert json.loads(lines[0])["type"] == "system" and json.loads(lines[-1])["type"] == "result"
@@ -212,3 +215,12 @@ async def test_a_failed_run_carries_what_it_spent(
     spent = caught.value.usage
     assert (spent.cost_usd if spent else None) == (pytest.approx(cost) if cost else None)
     assert caught.value.transcript is not None  # the transcript is kept for every run
+
+
+def test_the_model_that_ran_without_an_init_message() -> None:
+    from sf.agents.claude import _model
+
+    final = {"modelUsage": {"claude-haiku-5-5": {"costUSD": 0.01},
+                            "claude-opus-5-5": {"costUSD": 0.4}}}  # fmt: skip
+    assert _model(b"not json\n", final) == "claude-opus-5-5"
+    assert _model(b"", {}) is None

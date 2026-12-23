@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.parse import quote
@@ -32,8 +33,10 @@ from sf.factory_settings import (
     SettingsStore,
     Snapshot,
     check,
+    codex_models,
     describe,
     from_environment,
+    model_choices,
     pins_from,
 )
 from sf.jobs.queue import JobQueue
@@ -155,8 +158,9 @@ class Stub:
         self.seen.append((request.model, request.budget_usd))
         if self.error:
             raise self.error
+        ran = "claude-haiku-5-5" if request.model == "haiku" else None  # an alias, resolved
         return AgentResult(backend=self.name, output="ok", changed_files=[],
-                           usage=Usage(cost_usd=0.1))  # fmt: skip
+                           usage=Usage(cost_usd=0.1, model=ran))  # fmt: skip
 
 
 async def test_runs_use_the_routes_in_force_with_their_model_and_budget(
@@ -182,7 +186,7 @@ async def test_runs_use_the_routes_in_force_with_their_model_and_budget(
     assert claude.seen[-1] == ("haiku", 3)
     report = await spending_report(pool, repo=A)
     models = dict(report.by_role_model)
-    assert sorted(b.name for b in models["coder"]) == ["claude · haiku", "claude · opus"]
+    assert sorted(b.name for b in models["coder"]) == ["claude · claude-haiku-5-5", "claude · opus"]
     assert [b.name for b in models["verifier"]] == ["claude · sonnet"]  # recorded by default
 
 
@@ -267,14 +271,50 @@ async def settings_ui(pool: Pool, live: LiveSettings) -> AsyncIterator[httpx.Asy
 
 
 def form(csrf: str, **fields: str) -> dict[str, str]:
-    return {"csrf_token": csrf, "fallback.0.backend": "claude", "fallback.0.model": "sonnet",
+    return {"csrf_token": csrf, "fallback.0.route": "claude:sonnet",
             "max_parallel_tasks": "1", "workers": "2", "digest_hour": "8", **fields}  # fmt: skip
 
 
-async def test_admins_choose_models_per_role_on_the_settings_page(pool: Pool) -> None:
+def codex_cache(home: Path, *slugs: str) -> Path:
+    home.mkdir(parents=True, exist_ok=True)
+    models = [{"slug": s, "visibility": "list"} for s in slugs] + [
+        {"slug": "codex-auto-review", "visibility": "hide"}]  # fmt: skip
+    (home / "models_cache.json").write_text(json.dumps({"models": models}))
+    return home
+
+
+def test_the_page_offers_each_backends_models() -> None:
+    groups = dict(model_choices([CLAUDE, CODEX], claude_default="sonnet", used={
+        CLAUDE: ["claude-opus-4-1"], CODEX: []}))  # fmt: skip
+    claude = [(c.value, c.label) for c in groups["Claude"]]
+    assert claude[0] == ("claude:", "Claude default (sonnet)")
+    assert ("claude:opus", "opus (latest)") in claude and (
+        "claude:fable",
+        "fable (latest)",
+    ) in claude
+    assert ("claude:claude-opus-5-5", "claude-opus-5-5") in claude
+    assert ("claude:claude-opus-4-1", "claude-opus-4-1") in claude  # used before
+    assert claude[-1] == ("claude:*", "Other Claude model…")
+    assert [c.value for c in groups["Codex"]] == ["codex:", "codex:*"]  # no list found
+
+
+def test_codex_models_come_from_its_own_list(tmp_path: Path) -> None:
+    mine = codex_cache(tmp_path / "factory", "gpt-a", "gpt-b")
+    theirs = codex_cache(tmp_path / "user", "gpt-c")
+    assert codex_models([tmp_path / "missing", mine, theirs]) == ["gpt-a", "gpt-b"]
+    assert codex_models([tmp_path / "missing", theirs]) == ["gpt-c"]
+    (tmp_path / "broken").mkdir()
+    (tmp_path / "broken" / "models_cache.json").write_text("{not json")
+    assert codex_models([tmp_path / "broken"]) == []
+
+
+async def test_admins_choose_models_per_role_on_the_settings_page(
+    pool: Pool, tmp_path: Path
+) -> None:
     store = SettingsStore(pool)
     live = LiveSettings(store, pins={"digest_hour": 9},
-                        status=lambda: {CLAUDE: None, CODEX: None})  # fmt: skip
+                        status=lambda: {CLAUDE: None, CODEX: None},
+                        codex_homes=[codex_cache(tmp_path, "gpt-a")])  # fmt: skip
     async with settings_ui(pool, live) as client:
         csrf = await as_user(pool, client, "viewer")
         assert (await client.get("/settings")).status_code == 403
@@ -283,39 +323,64 @@ async def test_admins_choose_models_per_role_on_the_settings_page(pool: Pool) ->
         csrf = await as_user(pool, client, "alexander", admin=True)
         page = (await client.get("/settings")).text
         assert 'href="/settings" aria-current="page"' in page
-        assert 'name="r.coder.0.backend"' in page and 'name="fallback.0.backend"' in page
+        assert 'name="r.coder.0.route"' in page and 'name="fallback.0.route"' in page
         assert "set by the server (SF_DIGEST_HOUR)" in page and 'name="digest_hour"' not in page
         assert "the fallback: claude · sonnet" in page  # what a role with no routes runs
-        assert '<option value="opus">' in page
+        assert '<optgroup label="Claude">' in page and '<optgroup label="Codex">' in page
+        assert '<option value="claude:opus">opus (latest)</option>' in page
+        assert '<option value="codex:gpt-a">gpt-a</option>' in page
+        assert '<option value="claude:sonnet" selected>' in page  # the fallback's model
 
         bad = await client.post("/settings", data=form(csrf, **{
-            "r.coder.0.backend": "claude", "r.coder.0.budget": "-1"}))  # fmt: skip
+            "r.coder.0.route": "claude:", "r.coder.0.budget": "-1"}))  # fmt: skip
         assert bad.status_code == 400 and "coder, route 1, budget" in bad.text
         assert 'value="-1"' in bad.text  # what was typed stays in the form
+        untyped = await client.post("/settings", data=form(csrf, **{"r.coder.0.route": "claude:*"}))
+        assert untyped.status_code == 400 and "coder, route 1: type the model" in untyped.text
 
         saved = await client.post("/settings", data=form(csrf, note="try opus", **{
-            "r.coder.0.backend": "claude", "r.coder.0.model": "opus", "r.coder.0.budget": "$4",
-            "r.code_reviewer.0.backend": "codex", "workers": "3"}))  # fmt: skip
+            "r.coder.0.route": "claude:opus", "r.coder.0.budget": "$4",
+            "r.coder.1.route": "claude:*", "r.coder.1.model": "claude-opus-4-1",
+            "r.code_reviewer.0.route": "codex:", "workers": "3"}))  # fmt: skip
         assert saved.status_code == 303 and "saved=" in saved.headers["location"]
         now = await store.snapshot()
-        assert now.factory.roles[AgentRole.CODER] == [r(CLAUDE, "opus", 4)]
+        assert now.factory.roles[AgentRole.CODER] == [r(CLAUDE, "opus", 4),
+                                                      r(CLAUDE, "claude-opus-4-1")]  # fmt: skip
         assert now.factory.workers == 3 and now.factory.digest_hour == 8  # the pin isn't saved
         page = (await client.get(saved.headers["location"])).text
         assert "It's in force now" in page and "coder: fallback ⇒ claude · opus · $4.00" in page
         assert "try opus" in page and "same backend" not in page
+        assert 'name="r.coder.1.model" value="claude-opus-4-1"' in page  # typed in: Other
+        assert '<option value="claude:*" selected>' in page
 
         again = await client.post("/settings", data=form(csrf, **{
-            "r.coder.0.backend": "claude", "r.coder.0.model": "opus", "r.coder.0.budget": "4",
-            "r.code_reviewer.0.backend": "codex", "workers": "3"}))  # fmt: skip
+            "r.coder.0.route": "claude:opus", "r.coder.0.budget": "4",
+            "r.coder.1.route": "claude:*", "r.coder.1.model": "claude-opus-4-1",
+            "r.code_reviewer.0.route": "codex:", "workers": "3"}))  # fmt: skip
         assert again.headers["location"] == "/settings?unchanged=1"
 
         repo = await client.post("/settings", data={
-            "csrf_token": csrf, "scope": A, "r.coder.0.backend": "codex"})  # fmt: skip
+            "csrf_token": csrf, "scope": A, "r.coder.0.route": "codex:gpt-a"})  # fmt: skip
         assert repo.headers["location"] == f"/settings?scope={quote(A, safe='')}&saved=2"
-        assert (await store.snapshot()).routes(AgentRole.CODER, A)[0] == r(CODEX)
+        assert (await store.snapshot()).routes(AgentRole.CODER, A)[0] == r(CODEX, "gpt-a")
         scoped = (await client.get(f"/settings?scope={A}")).text
-        assert f"Overrides for {A}" in scoped and "now: codex · default → claude" in scoped
+        assert f"Overrides for {A}" in scoped and "now: codex · gpt-a → claude" in scoped
         assert "as the factory: codex · default → claude · sonnet" in scoped  # the reviewer
         assert (await client.get("/settings?scope=x/y")).status_code == 404
-        no_csrf = await client.post("/settings", data={"r.coder.0.backend": "codex"})
+        no_csrf = await client.post("/settings", data={"r.coder.0.route": "codex:"})
         assert no_csrf.status_code == 403
+
+        # Restore: an old version back in force, as a new version.
+        history = (await client.get("/settings")).text
+        assert history.count("in force</span>") == 2  # the newest of each scope
+        assert 'action="/settings/versions/1/restore"' not in history  # in force already
+        await store.save("", FactorySettings(), author="alexander", note="back to defaults")
+        restored = await client.post("/settings/versions/1/restore", data={"csrf_token": csrf})
+        assert restored.headers["location"] == "/settings?saved=4"
+        assert (await store.snapshot()).factory.roles[AgentRole.CODER][0] == r(CLAUDE, "opus", 4)
+        page = (await client.get("/settings")).text
+        assert "restored version 1" in page and 'action="/settings/versions/3/restore"' in page
+        same = await client.post("/settings/versions/1/restore", data={"csrf_token": csrf})
+        assert same.headers["location"] == "/settings?unchanged=1"
+        assert (await client.post("/settings/versions/99/restore",
+                                  data={"csrf_token": csrf})).status_code == 404  # fmt: skip

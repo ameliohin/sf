@@ -118,7 +118,7 @@ class ClaudeBackend:
                 f"run {run_id} ended without a result (exit {result.returncode}): {stderr}",
                 transcript=transcript,
             )
-        usage = _usage(final)
+        usage = _usage(final).model_copy(update={"model": _model(result.stdout, final)})
         if final.get("is_error") or final.get("subtype") != "success":
             reason = final.get("api_error") or final.get("result") or final.get("subtype")
             raise AgentError(
@@ -161,6 +161,24 @@ def _final_result(stdout: bytes) -> dict[str, Any] | None:
             continue
         if isinstance(message, dict) and message.get("type") == "result":
             return message
+    return None
+
+
+def _model(stdout: bytes, final: dict[str, Any]) -> str | None:
+    """The model the run used: the one its init message names (an alias resolved to the
+    version), else the one that cost most."""
+    for line in stdout.decode(errors="replace").splitlines()[:20]:
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(message, dict) or message.get("subtype") != "init":
+            continue
+        if message.get("type") == "system" and isinstance(message.get("model"), str):
+            return message["model"]
+    usage = final.get("modelUsage")
+    if isinstance(usage, dict) and usage:
+        return max(usage, key=lambda m: float((usage[m] or {}).get("costUSD") or 0))
     return None
 
 

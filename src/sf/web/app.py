@@ -48,14 +48,15 @@ from sf.factory_settings import (
     DEFAULT_BUDGETS,
     FACTORY,
     MAX_ROUTES,
+    OTHER,
     PINNABLE,
-    SUGGESTED_MODELS,
     FactorySettings,
     LiveSettings,
     RepoSettings,
     SettingsStore,
     Snapshot,
     check,
+    model_choices,
     parse,
 )
 from sf.gate.store import (
@@ -1252,20 +1253,20 @@ def create_app(
         snapshot = (await live.store.snapshot()).pinned(live.pins)
         status = live.status() if live.status else None
         own = snapshot.factory if scope == FACTORY else snapshot.repos.get(scope, RepoSettings())
-        offered = [b.value for b in (status or [Backend.CLAUDE, Backend.CODEX])]
-        used = await live.store.models_used()
-        suggestions = dict.fromkeys(
-            m for b in Backend for m in [*SUGGESTED_MODELS[b], *used.get(b, [])]
-        )
+        offered = list(status or [Backend.CLAUDE, Backend.CODEX])
+        groups = model_choices(offered, claude_default=live.claude_default,
+                               codex_homes=live.codex_homes,
+                               used=await live.store.models_used())  # fmt: skip
+        known = {c.value for _, choices in groups for c in choices}
         issues = check(snapshot.factory, snapshot.repos, status)
         labels = {f"r.{r.value}": r.value.replace("_", " ") for r in AgentRole}
         return {
-            "scope": scope, "snapshot": snapshot, "status": status, "backends": offered,
-            "values": values if values is not None else settings_values(own),
+            "scope": scope, "snapshot": snapshot, "status": status, "groups": groups,
+            "values": values if values is not None else settings_values(own, known),
             "roles": ACTIVE_ROLES, "max_routes": MAX_ROUTES,
             "budgets": {f"r.{r.value}": b for r, b in DEFAULT_BUDGETS.items()},
             "prefix_labels": {**labels, "fallback": "fallback"},
-            "suggestions": list(suggestions), "pins": {n: PINNABLE[n] for n in live.pins},
+            "pins": {n: PINNABLE[n] for n in live.pins},
             "numbers": SETTINGS_NUMBERS, "repos": await known_repos(),
             "warnings": [i.message for i in issues if i.level == "warning"],
             "history": await live.store.history(),
@@ -1298,6 +1299,8 @@ def create_app(
         errors: list[str] = []
         try:
             settings = parse(scope, settings_data(form, scope, current, live.pins))
+        except SettingsFormError as exc:
+            errors = [str(exc)]
         except ValidationError as exc:
             errors = [settings_error(e) for e in exc.errors()]
         else:
@@ -1325,6 +1328,28 @@ def create_app(
         response.status_code = 400
         return response
 
+    @app.post("/settings/versions/{version}/restore")
+    async def restore_settings(
+        request: Request, version: int, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        """An old version back in force, saved as a new version (history stays as it was)."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        require_admin(session)
+        found = await live.store.get(version)
+        if found is None:
+            raise HTTPException(404, f"no settings version {version}")
+        scope, settings = found
+        current = await live.store.snapshot()
+        before = current.factory if scope == FACTORY else current.repos.get(scope, RepoSettings())
+        if before == settings:
+            return RedirectResponse(settings_url(scope, "unchanged=1"), status_code=303)
+        saved = await live.store.save(scope, settings, author=session.user.username,
+                                      note=f"restored version {version}")  # fmt: skip
+        log.info("settings version %s restored by %s as %s", version,
+                 session.user.username, saved)  # fmt: skip
+        return RedirectResponse(settings_url(scope, f"saved={saved}"), status_code=303)
+
     @app.post("/admin/foreign/{sha}/acknowledge")
     async def acknowledge(
         request: Request, sha: str, csrf_token: Annotated[str, Form()] = ""
@@ -1350,19 +1375,27 @@ SETTINGS_NUMBERS = (
 )
 
 
+class SettingsFormError(ValueError):
+    """The settings form can't be read as settings: say what to fix."""
+
+
 def settings_url(scope: str, query: str) -> str:
     return f"/settings?{f'scope={quote(scope, safe="")}&' if scope else ''}{query}"
 
 
-def settings_values(settings: FactorySettings | RepoSettings) -> dict[str, str]:
-    """The form's fields for these settings: `r.<role>.<i>.backend|model|budget`,
-    `fallback.<i>.…` and the numbers."""
+def settings_values(settings: FactorySettings | RepoSettings, known: set[str]) -> dict[str, str]:
+    """The form's fields for these settings: `r.<role>.<i>.route|model|budget`,
+    `fallback.<i>.…` and the numbers. A route is `backend:model` when the page offers that
+    model, else `backend:*` with the model typed in."""
     values: dict[str, str] = {}
 
     def put(prefix: str, routes: list[Any]) -> None:
         for i, r in enumerate(routes):
-            values[f"{prefix}.{i}.backend"] = r.backend.value
-            values[f"{prefix}.{i}.model"] = r.model or ""
+            route = f"{r.backend.value}:{r.model or ''}"
+            if route not in known:
+                route = f"{r.backend.value}:{OTHER}"
+                values[f"{prefix}.{i}.model"] = r.model or ""
+            values[f"{prefix}.{i}.route"] = route
             values[f"{prefix}.{i}.budget"] = "" if r.budget_usd is None else f"{r.budget_usd:g}"
 
     for role, routes in settings.roles.items():
@@ -1383,11 +1416,16 @@ def settings_data(
     def routes(prefix: str) -> list[dict[str, Any]]:
         found = []
         for i in range(MAX_ROUTES):
-            backend = form.get(f"{prefix}.{i}.backend", "").strip()
+            backend, _, model = form.get(f"{prefix}.{i}.route", "").strip().partition(":")
             if not backend:
                 continue
+            if model == OTHER:
+                model = form.get(f"{prefix}.{i}.model", "").strip()
+                if not model:
+                    role = prefix.removeprefix("r.").replace("_", " ")
+                    raise SettingsFormError(f"{role}, route {i + 1}: type the model's name")
             budget = form.get(f"{prefix}.{i}.budget", "").strip().lstrip("$")
-            found.append({"backend": backend, "model": form.get(f"{prefix}.{i}.model") or None,
+            found.append({"backend": backend, "model": model or None,
                           "budget_usd": budget or None})  # fmt: skip
         return found
 

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import hashlib
 import logging
 import socket
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -212,6 +214,18 @@ def task_lines(tasks: list[Any], plan: TaskPlan | None = None) -> list[TaskLine]
     return sorted(lines.values(), key=lambda t: int(t.key.removeprefix("T")))
 
 
+def static_url(path: str) -> str:
+    """A static file's URL with its content hash, so browsers fetch it again when it
+    changes instead of using a stale cached copy. Re-hashed when the file changes."""
+    file = HERE / "static" / path
+    return f"/static/{path}?v={_digest(file, file.stat().st_mtime_ns)}"
+
+
+@functools.cache
+def _digest(file: Path, mtime_ns: int) -> str:
+    return hashlib.sha256(file.read_bytes()).hexdigest()[:10]
+
+
 def task_retryable(task: object) -> bool:
     state = getattr(task, "state", None)
     data = getattr(task, "data", {}) or {}
@@ -287,6 +301,7 @@ def create_app(
     templates.env.filters["markdown"] = render_markdown
     templates.env.filters["anchor_id"] = slug
     templates.env.globals["task_retryable"] = task_retryable
+    templates.env.globals["static"] = static_url
     templates.env.globals["splittable"] = splittable
     templates.env.globals["planning_states"] = PLANNING
     templates.env.globals["action_labels"] = ACTION_LABELS

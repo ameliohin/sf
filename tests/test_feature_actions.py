@@ -452,3 +452,5 @@ async def test_the_board_shows_each_features_tasks_as_coloured_lines(
     assert 'class="task-line task-planned" title="T1 Export as CSV — planned"' in page
     assert 'title="T2 Export button — planned"' in page
     assert page.count('class="task-lines"') == 2  # F-5 has no tasks yet
+    # A changed stylesheet gets a new URL, so no browser keeps a stale copy.
+    assert '<link rel="stylesheet" href="/static/style.css?v=' in page

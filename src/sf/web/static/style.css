@@ -361,8 +361,8 @@ textarea.mono { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; 
 .task-line {
   --c: var(--task-blocked);
   display: block;
-  font-size: 12px;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 16px;
   padding: 0 6px;
   border-left: 4px solid var(--c);
   border-radius: 3px;

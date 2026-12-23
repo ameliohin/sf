@@ -327,3 +327,35 @@ def test_sf_validate_checks_plans_against_the_merged_spec() -> None:
     assert [i.code for i in check_plan_file(
         PLAN_PATH, broken, spec_text=spec(), spec_sha=MERGE_SHA, **kw
     ).issues] == ["plan.parse"]  # fmt: skip
+
+
+async def test_follow_up_tasks_start_after_delivered_work_and_shipped_tasks_stay(
+    pool: Pool,
+) -> None:
+    """The re-plan after a failed verification: a follow-up depending on delivered tasks
+    starts at once, and a plan that drops a delivered task can't cancel shipped work."""
+    from sf.models.plan import TaskPlan
+
+    await new_feature(pool, 3)
+    store = TaskStore(pool)
+    applier = PlanApplier(store)
+
+    def plan(revision: int, tasks: list[PlannedTask]) -> TaskPlan:
+        return TaskPlan(feature=3, title="X", spec_version=1, spec_sha="abcdef123456",
+                        revision=revision, tasks=tasks)  # fmt: skip
+
+    await applier.apply(REPO, 3, plan(1, GOOD))
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE tasks SET state = 'deployed' WHERE key = 'T1'")
+        await conn.execute("UPDATE tasks SET state = 'merged' WHERE key = 'T2'")
+
+    t3 = task("T3", "apps/notes-cli", title="Test the help text", depends_on=["T1", "T2"])
+    t4 = task("T4", "apps/notes-cli", title="Then document it", depends_on=["T3"])
+    dropped = GOOD[0].model_copy(update={"status": "cancelled"})  # the decomposer erred
+    applied = await applier.apply(REPO, 3, plan(2, [dropped, GOOD[1], t3, t4]))
+    assert sorted((t.key, t.state) for t in applied) == [
+        ("T1", TaskState.DEPLOYED),  # shipped: never cancelled
+        ("T2", TaskState.MERGED),
+        ("T3", TaskState.READY),  # its dependencies were delivered before this revision
+        ("T4", TaskState.BLOCKED),  # waits for T3 as usual
+    ]

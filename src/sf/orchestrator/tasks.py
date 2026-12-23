@@ -215,22 +215,32 @@ def topological(tasks: list[PlannedTask]) -> list[PlannedTask]:
 
 
 class PlanApplier:
-    """Make a feature's tasks match a merged plan."""
+    """Make a feature's tasks match a merged plan.
+
+    A later revision never resets a task's progress, and never cancels a task that is
+    merged or deployed: shipped work can't be taken back by a plan (§5.5). A task whose
+    dependencies are all merged starts ready, also when they were merged before this
+    revision (a follow-up task)."""
 
     def __init__(self, store: TaskStore) -> None:
         self.store = store
 
     async def apply(self, repo: str, feature: int, plan: TaskPlan) -> list[Task]:
         known = {t.key: t for t in await self.store.for_feature(repo, feature)}
+        states = {k: t.state for k, t in known.items()}
         out: list[Task] = []
         for task in topological(plan.active_tasks):
             existing = known.get(task.key)
             if existing is not None and existing.state is not TaskState.CANCELLED:
-                state = existing.state  # a later revision never resets a task's progress
+                state = existing.state
             else:
-                state = TaskState.BLOCKED if task.depends_on else TaskState.READY
+                state = TaskState.READY
+            if state is TaskState.READY or state is TaskState.BLOCKED:
+                waiting = any(states.get(d) not in DONE for d in task.depends_on)
+                state = TaskState.BLOCKED if waiting else TaskState.READY
             if existing is None:
                 log.info("F-%s: new task %s", feature, task.key)
+            states[task.key] = state
             out.append(
                 await self.store.record(
                     repo,
@@ -242,15 +252,23 @@ class PlanApplier:
                 )
             )
         for task in plan.tasks:
-            if not task.active and task.key in known:
-                out.append(
-                    await self.store.record(
-                        repo,
-                        feature,
-                        task.key,
-                        title=task.title,
-                        state=TaskState.CANCELLED,
-                        plan_revision=plan.revision,
-                    )
+            if task.active or task.key not in known:
+                continue
+            existing = known[task.key]
+            if existing.state in DONE:
+                log.warning("F-%s: plan rev %s cancels %s, which is %s: kept", feature,
+                            plan.revision, task.key, existing.state)  # fmt: skip
+                state = existing.state
+            else:
+                state = TaskState.CANCELLED
+            out.append(
+                await self.store.record(
+                    repo,
+                    feature,
+                    task.key,
+                    title=task.title,
+                    state=state,
+                    plan_revision=plan.revision,
                 )
+            )
         return out

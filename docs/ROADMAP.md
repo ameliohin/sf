@@ -86,7 +86,7 @@ $0.28 of planning and review. The feature stayed in `verifying` until the verifi
 | # | Deliverable | Status |
 |---|---|---|
 | 4.1 | Spec amendment → plan revision with task changes, affected tasks paused | ⬜ |
-| 4.2 | Re-plan, keep/modify/cancel/add applied to tasks | ⬜ |
+| 4.2 | Re-plan, keep/modify/cancel/add applied to tasks | 🟡 Re-plan in delivery (3.3) gives the decomposer the current plan and the reason; applying a revision keeps every task's progress, cancels dropped tasks but never a merged or deployed one, and starts a new task at once when its dependencies were delivered earlier (a follow-up). The plan screen shows keep/modify/cancel/add (3.5). To do: tell the decomposer each task's live state, reject plans that break the rules by state (§5.5), pause and restart a modified task in flight, follow-ups planned without a person after a failed verification |
 | 4.3 | Verifier, AC coverage markers, follow-up plan revisions | 🟡 The coder marks tests with `# covers: F-<n>/AC-<k>` and the reviewer insists on them. Once every task is delivered, SF runs each AC's marked tests on `main` in the sandbox, and the verifier agent judges ACs no test covers. All met: `done`. Otherwise `blocked_human` with the AC table on the feature page: Retry verifies again, Plan follow-ups starts a plan revision with the failing ACs as its reason. To do: follow-ups planned without a person once re-planning applies keep/modify/cancel/add (4.2); post-deploy smoke checks; runners other than pytest |
 | 4.4 | `pipeline` tasks, `.factory/cd.md`, opt-in `workflows` permission | ⬜ |
 | 4.5 | Combined mode, reminders | ⬜ |

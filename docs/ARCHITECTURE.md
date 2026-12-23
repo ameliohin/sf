@@ -178,15 +178,9 @@ Every state can also move to `blocked_human` (retries used up, budget exceeded, 
 - **in_delivery:** Tasks run the delivery flow.
 - **verifying:** See §5.6.
 
-### 4.2 Combined mode (`planning.mode: combined`)
+### 4.2 Combined mode: dropped
 
-For small, low-risk features, the spec and the plan are reviewed and approved **together** and committed in one change. The order becomes:
-
-```
-spec_drafting → spec_review → decomposing → plan_review → spec_approval (spec and plan) → in_delivery
-```
-
-The plan is regenerated automatically whenever the spec changes during review. The policy decides which mode applies (§6.4).
+Combined mode would have reviewed the spec and the plan of a small, low-risk feature together, with one approval and one commit. **It was dropped (v0.6):** the plan would be drafted before the spec is approved, so every feature that failed the conditions, and every spec sent back for changes, would pay for a plan that is thrown away and drafted again. That is real spend to save one click. Spec and plan are always approved separately. `planning.mode` and `planning.combined_if` are still accepted in `policy.yaml`, so existing files load, but nothing reads them.
 
 ### 4.3 Task (delivery flow)
 
@@ -507,7 +501,6 @@ To begin with, one person fills every role. `solo_mode: true` lets a single appr
 To make up for having one human, solo mode tightens a few rules:
 - **Cross-model critics are mandatory.** Spec and plan critics must run on a different backend from the writer.
 - **Fewer interruptions:**
-  - combined mode for small, low-risk features
   - human code review only on risky paths
   - one daily digest in the inbox listing everything waiting
 - **Escalation** goes to the digest, because there is no one else to escalate to.
@@ -543,10 +536,7 @@ The policy lives in the repo, so it is versioned with the code. Changing it is a
 
 ```yaml
 planning:
-  mode: separate                  # separate | combined
-  combined_if:                    # combined mode applies when all of these match
-    - risk: low
-    - task_count_lte: 3
+  mode: separate                  # accepted for old files; combined mode was dropped (§4.2)
 
 roles:                            # §6.2. Factory users and teams. Today everything resolves to one person
   feature_owner:     feature_owner_field
@@ -996,7 +986,7 @@ specs/
 | **1. Planning** | Triage, spec, plan, `sf/validate`, policy, plan → tasks. Humans implement the tasks | A real feature gets an approved spec and plan and becomes a valid task graph with no manual editing |
 | **2. Delivery** | Scheduler, path locks, coder, task PR, reviewer, CI loop, merge, deployment tracking. Codex and Agy adapters | An `S` task goes from the factory to a merged PR on its own |
 | **3. Factory UI** | Web UI and login, work items owned by the factory, review screens, gate evaluator and merge path, GitHub reduced to code | A feature goes through planning and delivery without opening GitHub's web UI |
-| **4. Closed loop** | Spec and plan amendments, re-planning diffs, feature verification, `pipeline` tasks, combined mode, metrics | A spec amended during delivery re-plans only the affected tasks |
+| **4. Closed loop** | Spec and plan amendments, re-planning diffs, feature verification, `pipeline` tasks, metrics (combined mode dropped) | A spec amended during delivery re-plans only the affected tasks |
 
 Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves what they built into the factory; see `docs/ROADMAP.md`.
 

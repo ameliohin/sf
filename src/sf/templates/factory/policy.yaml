@@ -2,10 +2,7 @@
 # Changes to this file need approval from factory_admins.
 
 planning:
-  mode: separate                  # separate | combined
-  combined_if:                    # combined mode applies when all of these match
-    - risk: low
-    - task_count_lte: 3
+  mode: separate                  # the only mode: combined mode was dropped (ARCHITECTURE §4.2)
 
 roles:                            # gates refer to roles, never to people
   feature_owner:     feature_owner_field

@@ -856,10 +856,22 @@ class AgentBackend(Protocol):
 - **SF owns git and GitHub.** Agents never get a GitHub token. They edit only the working copy; SF commits, pushes and opens PRs.
 - **Structured output:** the schema goes into the prompt (or the backend's native schema option), and the result is validated with Pydantic. On failure SF retries once with the validation errors, then fails the run.
 - **Prompts** are shared Jinja templates in `prompts/<role>.md.j2`. Repos can add to them with `.factory/prompts/<role>.md`.
-- **Routing** is set per role in config. Fallback order is used when a backend is down or over quota.
+- **Routing** is set per role. Fallback order is used when a backend is down or over quota.
+
+Routing is set today by `SF_AGENTS` and `SF_AGENT_FALLBACK`, and the models by `SF_*_MODEL`. The `agents:` key below was planned for `.factory/config.yaml` but never read; it is dropped with roadmap 5.6.
+
+**Where settings live (roadmap 5.6, 5.7).** Each kind of setting lives where its changes belong:
+
+| Kind | Examples | Where | How it changes |
+|---|---|---|---|
+| Operational | models and routing per role (`backend · model · budget per run`, first runs, the rest are fallbacks; global with per-repo overrides), parallel limit, workers, digest hour | Factory DB, versioned with author and time | Admins in the UI; applied at once through `NOTIFY`, no restart |
+| Governance | gates, roles, owners, limits, `main_protection` | `.factory/policy.yaml`, `.factory/config.yaml` in the repo | A PR through the gate; the UI's editor opens it |
+| Bootstrap and secrets | database URL, App ID and key path, ports, API keys | Environment | The server's operator, with a restart |
+
+Models change often and don't change what may be merged, so they don't need a PR. Governance decides who may approve and merge, so it stays with the code and changes only through the gate. A setting given in the environment pins its value: the UI shows it read-only (useful for Phase 6 cells). The ledger records each run's model, so the Spending page can compare models by role.
 
 ```yaml
-# .factory/config.yaml
+# planned routing shape (superseded by the settings in the DB, 5.6)
 agents:
   triage:        claude
   spec_writer:   claude
@@ -968,7 +980,7 @@ sf/
 
 ```
 .factory/
-├─ config.yaml        # agent routing, limits
+├─ config.yaml        # main_protection (agent routing: factory settings, §9.1)
 ├─ policy.yaml        # planning mode, roles, owners, gates, risk, limits
 ├─ cd.md              # CD conventions for pipeline tasks
 └─ prompts/           # optional prompt additions per role
@@ -987,7 +999,7 @@ specs/
 | **2. Delivery** | Scheduler, path locks, coder, task PR, reviewer, CI loop, merge, deployment tracking. Codex and Agy adapters | An `S` task goes from the factory to a merged PR on its own |
 | **3. Factory UI** | Web UI and login, work items owned by the factory, review screens, gate evaluator and merge path, GitHub reduced to code | A feature goes through planning and delivery without opening GitHub's web UI |
 | **4. Closed loop** | Spec and plan amendments, re-planning diffs, feature verification, `pipeline` tasks, metrics (combined mode dropped) | A spec change or re-plan during delivery keeps shipped work, changes only tasks not in flight, and a delivered feature is verified against its ACs |
-| **5. Interface and improvements** | Board task lines, fingerprinted static files, agent transcripts in the UI, notification channels, dependencies between features across repos | A day's work needs no logs, terminal or GitHub page |
+| **5. Interface and improvements** | Board task lines, fingerprinted static files, agent transcripts in the UI, notification channels, dependencies between features across repos, factory settings in the DB edited in the UI (models per role), a policy editor that opens PRs | A day's work needs no logs, terminal or GitHub page |
 | **6. One factory per client** | Webhook receiver, a deployable cell, `sf setup` (App from a manifest), `sf init`, sandbox hardening, API keys only, off-machine backups, `sf fleet`, operator access and offboarding (§15) | A second organization runs features in its own cell on its own keys, and both cells upgrade with one command |
 
 Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves what they built into the factory; see `docs/ROADMAP.md`.

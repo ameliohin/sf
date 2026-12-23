@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}#{{ pull.number }} {{ pull.title }} · Software Factory{% endblock %}
+{% block content %}
+{% set base = "/pulls/%d"|format(pull.number) %}
+<p class="crumbs"><a href="/pulls">Pull requests</a> / #{{ pull.number }}</p>
+<div class="heading">
+  <h1><span class="id">#{{ pull.number }}</span> {{ pull.title }}</h1>
+</div>
+{% include "_protection.html" %}
+{% if pending %}
+<p class="notice" role="status">Recorded. The gate re-checks within seconds while <code>sf serve</code> runs; reload to see the result.</p>
+{% endif %}
+
+<dl class="facts">
+  <div><dt>State</dt><dd><span class="state state-{{ pull.state }}">{{ pull.state }}</span></dd></div>
+  <div><dt>Author</dt><dd>{{ pull.author or "—" }}</dd></div>
+  <div><dt>Branch</dt><dd><code>{{ pull.head_ref }}</code></dd></div>
+  <div><dt>Head</dt><dd><code>{{ pull.head_sha[:10] }}</code></dd></div>
+  <div><dt>On GitHub</dt><dd>{% if pull.url %}<a href="{{ pull.url }}">#{{ pull.number }}</a>{% else %}—{% endif %}</dd></div>
+  {% if pull.data.get("merge_sha") %}<div><dt>Merged</dt><dd><code>{{ pull.data.merge_sha[:10] }}</code></dd></div>{% endif %}
+</dl>
+
+<section class="card gate{% if gate and gate.approved %} gate-ok{% endif %}" aria-labelledby="gate-h">
+  <h2 id="gate-h">Gate</h2>
+  {% if gate %}
+  <p><strong>{{ gate.title }}</strong></p>
+  <div class="prose small">{{ gate.summary|markdown }}</div>
+  {% if pull.data.get("merge") and pull.state == "open" %}<p class="small muted">Not merged yet: {{ pull.data.merge }}</p>{% endif %}
+  {% elif reviewing %}<p class="muted">Not checked on this commit yet.</p>
+  {% else %}<p class="muted">{{ pull.state|capitalize }}.</p>{% endif %}
+  {% include "_code_decide.html" %}
+</section>
+
+{% include "_code_review.html" %}
+{% endblock %}

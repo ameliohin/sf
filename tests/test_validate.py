@@ -4,30 +4,19 @@ import subprocess
 from pathlib import Path
 from typing import Any, cast
 
-import pytest
-
 from sf.checks.validate import Validator, check_spec
-from sf.db import Pool
 from sf.events.models import EventKind
 from sf.github.repo import Repo
-from sf.jobs.queue import JobQueue
-from sf.orchestrator.feature import FeatureState, FeatureStore
+from sf.orchestrator.feature import FeatureState
 from sf.orchestrator.router import route
-from sf.pipelines.planning.spec_writer import SpecDraftStore
 from sf.workspace import RepoMirror
-from tests.test_planning import REPO, FakeGitHub, event, job
-from tests.test_spec_writer import ScriptedAgent, make_flow, spec
-from tests.test_spec_writer import drafting as start_drafting
+from tests.test_planning import REPO, event, job
 from tests.test_spec_writer import repo as repo
+from tests.test_spec_writer import spec
 
 S = FeatureState
 PACKAGES = {"apps/notes-cli", "packages/notes-core"}
 PATH = "specs/3-tags/spec.md"
-
-
-@pytest.fixture
-def gh() -> FakeGitHub:
-    return FakeGitHub()
 
 
 # ---- the checks ------------------------------------------------------------------------
@@ -141,83 +130,3 @@ async def test_validator_checks_the_head_commit_once(tmp_path: Path, repo: Path)
     await validator.handle(the_job)
     assert fake.runs[0]["conclusion"] == "success"
     assert fake.runs[0]["title"] == "No factory documents changed"
-
-
-# ---- opening the spec PR ---------------------------------------------------------------
-
-
-class FakeRepo:
-    def __init__(self) -> None:
-        self.branches: dict[str, str] = {}
-        self.files: dict[tuple[str, str], str] = {}
-        self.pulls: list[dict[str, Any]] = []
-        self.commits = 0
-
-    async def create_branch(self, branch: str, sha: str) -> str:
-        return self.branches.setdefault(branch, sha)
-
-    async def put_file(self, path: str, *, branch: str, text: str, message: str) -> str | None:
-        if self.files.get((branch, path)) == text:
-            return None
-        self.files[(branch, path)] = text
-        self.commits += 1
-        self.branches[branch] = f"commit{self.commits}"
-        self.last_message = message
-        return self.branches[branch]
-
-    async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
-        self.auto_merge = node_id
-        return None
-
-    async def open_pull(self, *, head: str, base: str, title: str, body: str) -> dict[str, Any]:
-        for pr in self.pulls:
-            if pr["head"]["ref"] == head:
-                return pr
-        pr = {
-            "number": 20 + len(self.pulls),
-            "node_id": f"PR_{20 + len(self.pulls)}",
-            "html_url": f"https://github.com/{REPO}/pull/{20 + len(self.pulls)}",
-            "head": {"ref": head, "sha": self.branches[head]},
-            "title": title,
-            "body": body,
-        }
-        self.pulls.append(pr)
-        return pr
-
-
-async def test_valid_draft_becomes_a_spec_pr(pool: Pool, gh: FakeGitHub, repo: Path) -> None:
-    fake = FakeRepo()
-    flow = make_flow(pool, gh, repo, ScriptedAgent(spec()))
-    flow.repos = lambda r: cast(Repo, fake)
-    await start_drafting(flow, gh)
-    await flow.draft_spec(job("spec.draft", 3))
-
-    queue = JobQueue(pool)
-    [pr_job] = [j for j in await queue.list() if j.kind == "spec.pr"]
-    result = await flow.open_spec_pr(pr_job)
-    draft = await SpecDraftStore(pool).latest(REPO, 3)
-    assert draft is not None
-    branch = f"sf/spec/3-draft-{draft.id}"
-    assert result == {"state": "spec_approval", "pr": 20, "branch": branch}
-
-    assert fake.branches[branch] == "commit1"  # branched from the draft's base, then committed
-    assert fake.files[(branch, draft.path)] == draft.markdown
-    assert fake.last_message.startswith("Spec for #3: Filter notes by several tags (v1)")
-    [pr] = fake.pulls
-    assert pr["title"] == "Spec: Filter notes by several tags (#3)"
-    assert "Spec for #3, version 1" in pr["body"] and "**Approve**" in pr["body"]
-
-    [validate] = [j for j in await queue.list() if j.kind == "pr.validate"]
-    assert validate.payload == {"repo": REPO, "number": 20, "head_sha": "commit1"}
-
-    feature = await FeatureStore(pool).get(REPO, 3)
-    assert feature and feature.state == S.SPEC_APPROVAL
-    assert feature.data["spec_pr"]["number"] == 20
-    assert feature.data["spec_pr"]["auto_merge"] == "enabled" and fake.auto_merge == "PR_20"
-    assert gh.labels_of(3) == ["sf:feature", "sf:human", "sf:state/spec_approval"]
-    assert "draft v1 in #20, waiting for review" in gh.issues[3]["body"]
-    assert sum("ready for review in #20" in c["body"] for c in gh.comments[3]) == 1
-
-    # A repeat (retry after a crash) opens nothing new.
-    assert "ignored" in await flow.open_spec_pr(pr_job)
-    assert len(fake.pulls) == 1 and fake.commits == 1

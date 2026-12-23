@@ -3,10 +3,14 @@
 The scheduler starts ready tasks while path locks and the parallelism limit allow;
 the coder job implements one; SF commits through the API and opens the task PR.
 The reviewer agent reviews every head commit; failed CI, its blocking findings and
-humans' change requests send the task back to the coder, up to the round limit.
-`sf/approvals` reports the code gate. A merged task PR unblocks the tasks that
-depended on it. If the change reaches packages the repo's CD deploys, the task is
-`deployed` once every one of their environments has it; otherwise merged is final.
+people's change requests (on the task screen) send the task back to the coder, up to the
+round limit. The gate (§6.1) decides on the head commit: `sf/gate` reports it, and once
+it passes and CI is green SF merges, pinned to that commit. A merged task unblocks the
+tasks that depended on it. If the change reaches packages the repo's CD deploys, the
+task is `deployed` once every one of their environments has it; otherwise merged is final.
+
+Tasks live in the factory (`F-<n>/T<k>`). People review the code on the task screen; the
+PR only carries the change, and GitHub runs CI on it.
 """
 
 from __future__ import annotations
@@ -21,15 +25,17 @@ from typing import Any
 import httpx
 from psycopg.types.json import Jsonb
 
-from sf.checks.approvals import REVIEW_CHECK, AgentReview
 from sf.db import Pool
+from sf.gate.evaluator import AGENT, Verdict
+from sf.gate.keeper import AgentReview, Gatekeeper
+from sf.gate.store import Item, SnapshotStore, ThreadStore
 from sf.github.errors import GitHubError
-from sf.github.issues import Issues
 from sf.github.repo import FileChange, Repo
 from sf.jobs.queue import Job, JobQueue
 from sf.models.plan import PlannedTask, TaskPlan
 from sf.orchestrator.feature import FeatureState, FeatureStore
-from sf.orchestrator.planning import ALREADY_MERGEABLE, PlanningFlow
+from sf.orchestrator.notes import NoteStore
+from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.tasks import (
     BUSY,
     DONE,
@@ -42,7 +48,6 @@ from sf.pipelines.delivery.coder import Coder, CodeResult
 from sf.pipelines.delivery.deploys import DeployTracker, EnvDeploy, ts
 from sf.pipelines.delivery.reviewer import Reviewer, render_feedback, render_review
 from sf.pipelines.planning.plan_md import parse_plan
-from sf.policy.approvals import Verdict, latest_reviews
 from sf.repo.paths import overlap
 
 log = logging.getLogger(__name__)
@@ -52,6 +57,19 @@ JOB_TRAILER = "Sf-Job"  # in commit messages: finds the commit a retried job alr
 CI_FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 CI_LOG_LINES = 80
 _LOG_STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
+REVIEW_CHECK = "sf/review"  # the reviewer agent's verdict on a head commit, shown on GitHub
+
+
+def ci_state(runs: list[dict[str, Any]]) -> str:
+    """CI on a head commit, from its check runs (SF's own `sf/*` checks aside):
+    `none`, `pending`, `failed` or `passed`."""
+    runs = [r for r in runs if not r["name"].startswith("sf/")]
+    if not runs:
+        return "none"
+    if any(r.get("status") != "completed" for r in runs):
+        return "pending"
+    ok = ("success", "neutral", "skipped")
+    return "passed" if all(r.get("conclusion") in ok for r in runs) else "failed"
 
 
 def ci_log_tail(log_text: str, lines: int = CI_LOG_LINES, chars: int = 6000) -> str:
@@ -88,9 +106,6 @@ class TaskRunStore:
             return await cur.fetchone()
 
 
-DEPLOY_ICONS = {"waiting": "⏳", "in_progress": "🔄", "success": "✅", "failure": "❌"}
-
-
 def deploys(task: Task) -> dict[str, EnvDeploy]:
     """The task's deploy targets and where each stands ({} when no CD applies)."""
     return {env: EnvDeploy.model_validate(d) for env, d in task.data.get("deploy", {}).items()}
@@ -103,28 +118,6 @@ def delivered(task: Task) -> bool:
     return task.state == T.MERGED and all(d.state == "success" for d in deploys(task).values())
 
 
-def render_task_status(task: Task) -> str:
-    pr = f"#{task.pr}" if task.pr else "—"
-    targets = deploys(task)
-    deploy = (
-        "**Deploys:** "
-        + " · ".join(f"{d.link(env)} {DEPLOY_ICONS[d.state]}" for env, d in targets.items())
-        + "\n"
-        if targets
-        else ""
-    )
-    return (
-        "<!-- sf:status -->\n"
-        f"**State:** {task.state.display}\n"
-        f"**Feature:** #{task.feature}\n"
-        f"**PR:** {pr}\n"
-        f"{deploy}"
-        f"**Attempts:** {task.attempts} · **Cost:** ${task.cost_usd:.2f}\n\n"
-        "<sub>Software Factory status. Edits inside this block are overwritten.</sub>\n"
-        "<!-- /sf:status -->"
-    )
-
-
 def render_task_pr_body(task: Task, planned: PlannedTask, result: CodeResult) -> str:
     tests = result.tests
     if tests.skipped:
@@ -134,13 +127,14 @@ def render_task_pr_body(task: Task, planned: PlannedTask, result: CodeResult) ->
     files = "\n".join(f"- `{f}`" for f in result.changed)
     tries = f"{result.attempts} attempt{'s' if result.attempts > 1 else ''}"
     return (
-        f"Closes #{task.issue_number} · Part of #{task.feature} · Plan key {task.key}\n\n"
+        f"Task {task.ref}: {task.title}\n\n"
         f"> {result.summary}\n\n"
         f"**Changed files** (all within the task's allowed paths "
         f"{', '.join(f'`{t}`' for t in planned.touches)}):\n{files}\n\n"
         f"**Tests:** {ran}\n\n"
-        "Review this PR as usual. Merging it marks the task done and starts the tasks "
-        "that depend on it.\n\n"
+        "Review this change on the task's screen in the factory, not here: SF merges it "
+        "when the gate passes and CI is green. Merging marks the task done and starts the "
+        "tasks that depend on it.\n\n"
         f"<sub>coder: {tries} · ${result.cost_usd:.2f} · based on `{result.base_sha[:7]}`</sub>"
         f"\n\n<!-- sf:artifact task-pr feature={task.feature} key={task.key} -->"
     )
@@ -153,10 +147,13 @@ class DeliveryFlow:
         tasks: TaskStore,
         runs: TaskRunStore,
         queue: JobQueue,
-        issues: Callable[[str], Issues],
+        notes: NoteStore,
         repos: Callable[[str], Repo],
         *,
         planning: PlanningFlow,
+        gatekeeper: Gatekeeper | None = None,
+        threads: ThreadStore | None = None,
+        snapshots: SnapshotStore | None = None,
         coder: Coder | None = None,
         reviewer: Reviewer | None = None,
         deploys: DeployTracker | None = None,
@@ -167,9 +164,12 @@ class DeliveryFlow:
         self.tasks = tasks
         self.runs = runs
         self.queue = queue
-        self.issues = issues
+        self.notes = notes
         self.repos = repos
         self.planning = planning
+        self.gatekeeper = gatekeeper
+        self.threads = threads
+        self.snapshots = snapshots
         self.coder = coder
         self.reviewer = reviewer
         self.deploys = deploys
@@ -200,6 +200,9 @@ class DeliveryFlow:
             feature = await self.features.get(task.repo, task.feature)
             if feature is None or feature.state != FeatureState.IN_DELIVERY:
                 continue
+            if feature.paused_at:
+                waiting[task.key] = "feature paused"
+                continue
             policy = await self.planning.policy(repo)
             if feature.cost_usd >= Decimal(str(policy.limits.budget_usd_per_feature)):
                 waiting[task.key] = "feature budget used up"
@@ -212,14 +215,13 @@ class DeliveryFlow:
             task = await self.tasks.move(task, T.IN_PROGRESS, attempts=task.attempts + 1)
             await self.queue.enqueue(
                 "task.code",
-                {"repo": repo, "issue": task.issue_number},
-                key=f"task.code:{repo}#{task.issue_number}:{task.attempts}",
+                task.job_payload,
+                key=f"task.code:{repo}:{task.ref}:{task.attempts}",
                 max_attempts=2,
             )
-            log.info("task #%s (%s of #%s) started", task.issue_number, task.key, task.feature)
+            log.info("task %s started", task.ref)
             locks.append((task, planned))
-            started.append(task.issue_number)
-            await self.sync_task(task)
+            started.append(task.ref)
         return {"started": started, "waiting": waiting}
 
     async def enqueue_schedule(self, repo: str, *, reason: str) -> None:
@@ -233,14 +235,14 @@ class DeliveryFlow:
         """`task.code`: implement the task, commit it and open (or update) its PR."""
         assert self.coder is not None, "no coder configured"
         p = job.payload
-        task = await self.tasks.by_issue(p["repo"], p["issue"])
+        task = await self.tasks.get(p["repo"], p["feature"], p["key"])
         if task is None or task.state != T.IN_PROGRESS:
             return {"ignored": f"not in progress ({task.state if task else 'untracked'})"}
         feature = await self.features.get(task.repo, task.feature)
         assert feature is not None
         repo = self.repos(task.repo)
         planned = await self._planned(task)
-        branch = task.branch or f"sf/task-{task.issue_number}"
+        branch = task.branch or f"sf/task-{task.feature}-{task.key.lower()}"
 
         # A retried job finds the commit its earlier attempt made instead of redoing it.
         commit = await self._commit_of_job(repo, branch, job.id)
@@ -260,7 +262,7 @@ class DeliveryFlow:
                 files: dict[str, FileChange | None] = dict(result.files)
                 message = (
                     f"{result.commit_message}\n\n{result.summary}\n\n"
-                    f"Task #{task.issue_number} ({task.key} of #{task.feature})\n"
+                    f"Task {task.ref}\n"
                     f"{JOB_TRAILER}: {job.id}"
                 )
                 commit = await repo.commit_files(
@@ -283,59 +285,55 @@ class DeliveryFlow:
             pr = await repo.open_pull(
                 head=branch,
                 base="main",
-                title=f"{planned.title} (#{task.feature} {task.key})",
+                title=f"{planned.title} ({task.ref})",
                 body=render_task_pr_body(task, planned, result),
             )
-        auto_merge = task.data.get("auto_merge")
-        if auto_merge is None and "node_id" in pr:
-            # GitHub merges once the ruleset's reviews and checks pass; SF never merges.
-            auto_merge = await repo.enable_auto_merge(pr["node_id"]) or "enabled"
         rework, replies = bool(task.data.get("feedback")), task.data.get("reply_to") or []
         task = await self.tasks.move(
             task, T.IN_REVIEW, pr=pr["number"], branch=branch,
-            data={"feedback": None, "reply_to": [], "auto_merge": auto_merge},
+            data={"feedback": None, "reply_to": []},
         )  # fmt: skip
         summary = f": {result.summary}" if result and result.summary else "."
         if rework:
-            await self.issues(task.repo).comment(
-                pr["number"],
-                f"🛠️ Pushed {commit[:7]}{summary}\n\n"
-                f"<!-- sf:artifact task-fix pr={pr['number']} job={job.id} -->",
-            )
-            for comment_id in replies:
-                try:
-                    await repo.reply_to_review_comment(
-                        pr["number"], comment_id, f"Addressed in {commit[:7]}."
-                    )
-                except GitHubError as exc:  # the comment was deleted, or its thread resolved
-                    log.info("can't answer review comment %s: %s", comment_id, exc)
+            await self.notes.post(
+                task.repo, task.feature, f"Pushed `{commit[:7]}` to {task.key}{summary}",
+                task_key=task.key, marker=f"task-fix:{task.repo}:{task.ref}:{job.id}",
+            )  # fmt: skip
+            if self.threads is not None:
+                item = self.item(task)
+                open_ids = {t.root.id for t in await self.threads.open_threads(item)}
+                for thread in replies:
+                    if thread in open_ids:
+                        await self.threads.comment(
+                            item, f"Addressed in `{commit[:7]}`.", subject=commit, author=None,
+                            parent=thread,
+                        )  # fmt: skip
         else:
-            await self.issues(task.repo).comment(
-                task.issue_number,
-                f"🛠️ Implemented in #{pr['number']}{summary}"
-                f"\n\n<!-- sf:artifact task-pr pr={pr['number']} job={job.id} -->",
-            )
+            await self.notes.post(
+                task.repo, task.feature,
+                f"{task.key} is implemented in [PR #{pr['number']}]({pr.get('html_url', '')})"
+                f"{summary}",
+                task_key=task.key, marker=f"task-pr:{task.repo}:{task.ref}:{job.id}",
+            )  # fmt: skip
         if self.reviewer is not None:
             await self.queue.enqueue(
                 "task.review", {"repo": task.repo, "number": pr["number"], "sha": commit},
                 key=f"task.review:{task.repo}#{pr['number']}:{commit}", max_attempts=2,
             )  # fmt: skip
-        await self.sync_task(task)
-        await self._sync_feature(task)
         return {"state": task.state.value, "pr": pr["number"], "commit": commit}
 
     async def _not_done(self, task: Task, result: CodeResult) -> dict[str, Any]:
-        issues = self.issues(task.repo)
         if result.status == "spec_problem":
             task = await self.tasks.move(
                 task, T.SPEC_CHANGE_REQUESTED, data={"spec_problem": result.notes}
             )
-            await issues.comment(
-                task.issue_number,
-                f"⚠️ The coder found a problem with the spec:\n\n> {result.notes}\n\n"
-                "Changing the spec means a new spec PR (`/sf spec-change`, not built yet). Until "
-                "then, fix the spec or plan by hand, or comment `/sf retry` to try again.",
-            )
+            await self.notes.post(
+                task.repo, task.feature,
+                f"The coder found a problem with the spec while working on {task.key}:\n\n"
+                f"> {result.notes}\n\nChanging the spec (a new spec version) isn't built yet. "
+                "Until then, fix the spec or plan by hand, or press **Retry** to try again.",
+                kind="question", task_key=task.key,
+            )  # fmt: skip
         else:
             why = result.notes if result.status == "blocked" else (
                 "\n".join(f"- {p.splitlines()[0]}" for p in result.problems[-3:]) or "unknown"
@@ -347,17 +345,14 @@ class DeliveryFlow:
                 data={"blocked_from": back.value, "blocked": why,
                       "pending_feedback": task.data.get("feedback")},
             )  # fmt: skip
-            await issues.comment(
-                task.issue_number,
-                f"The coder couldn't finish this task in {result.attempts} attempts "
+            await self.notes.post(
+                task.repo, task.feature,
+                f"The coder couldn't finish {task.key} in {result.attempts} attempts "
                 f"(${result.cost_usd:.2f}):\n\n{why}\n\nClarify the task or the code, then "
-                "comment `/sf retry`.",
-            )
-        await self.sync_task(task)
-        await self._sync_feature(task)
-        await self.enqueue_schedule(
-            task.repo, reason=f"freed-{task.issue_number}-{time.time():.0f}"
-        )
+                "press **Retry**.",
+                kind="question", task_key=task.key,
+            )  # fmt: skip
+        await self.enqueue_schedule(task.repo, reason=f"freed-{task.ref}-{time.time():.0f}")
         return {
             "state": task.state.value,
             "status": result.status,
@@ -376,18 +371,21 @@ class DeliveryFlow:
     async def owns_pr(self, repo: str, pr: int) -> bool:
         return await self.tasks.by_pr(repo, pr) is not None
 
+    def item(self, task: Task) -> Item:
+        return Item(repo=task.repo, gate="code", feature=task.feature, task_key=task.key)
+
     async def pr_review(self, job: Job) -> dict[str, Any]:
         """`pr.review` on a task PR: reconcile it with everything that happened.
 
-        Level-triggered, so any event (a push, a review, CI finishing, the scheduler's
+        Level-triggered, so any event (a push, an approval, CI finishing, the scheduler's
         re-check) can run it:
-        1. New feedback (failed CI, the reviewer agent's blocking findings, a human's
-           "changes requested") sends the task back to the coder, all in one round.
-           After `max_review_rounds` rounds the factory stops and asks a human.
-        2. A head commit the reviewer agent hasn't seen gets reviewed.
-        3. `sf/approvals` reports the code gate on the head commit.
-        4. Auto-merge stays armed; when GitHub can't arm it on an already mergeable PR,
-           SF merges through the API at the head commit, only once the gate passes.
+        1. The task screen's snapshot of the head commit (files, CI) is refreshed.
+        2. New feedback (failed CI, the reviewer agent's blocking findings, a person's
+           change request) sends the task back to the coder, all in one round. After
+           `max_review_rounds` rounds the factory stops and asks a human.
+        3. A head commit the reviewer agent hasn't seen gets reviewed.
+        4. The gate decides on the head commit (`sf/gate`); when it passes and CI is
+           green, SF merges, pinned to that commit (§6.1).
         """
         p = job.payload
         task = await self.tasks.by_pr(p["repo"], p["number"])
@@ -399,9 +397,18 @@ class DeliveryFlow:
             return {"ignored": "closed"}
         head = pr["head"]["sha"]
         policy = await self.planning.policy(task.repo)
+        runs = await repo.all_check_runs(head)
+        files = await repo.pull_files(pr["number"])
+        if self.snapshots is not None:
+            await self.snapshots.save(task.repo, pr["number"], head, files=files, checks=[
+                {"name": r["name"], "status": r.get("status"), "conclusion": r.get("conclusion"),
+                 "url": r.get("html_url") or r.get("details_url")} for r in runs
+            ])  # fmt: skip
+        if task.data.get("head") != head:
+            task = await self.tasks.update(task, data={"head": head})
 
         if not task.data.get("stalled"):
-            parts, handled, replies = await self._new_feedback(task, repo, pr)
+            parts, handled, replies = await self._new_feedback(task, repo, pr, runs)
             if parts:
                 return await self._send_back(
                     task, pr, parts, handled=handled, replies=replies, policy=policy, job=job
@@ -414,14 +421,43 @@ class DeliveryFlow:
                 key=f"task.review:{task.repo}#{pr['number']}:{head}", max_attempts=2,
             )  # fmt: skip
 
-        verdict = await self._report_gate(task, pr)
-        result: dict[str, Any] = {"gate": verdict.title() if verdict else "unchecked"}
-        return result | await self._keep_auto_merge(task, repo, pr, verdict)
+        verdict = await self.verdict(task, pr, files)
+        if verdict is None:
+            return {"gate": "unchecked"}
+        await self.tasks.update(task, data={"gate": {
+            "sha": head, "approved": verdict.approved, "title": verdict.title(),
+            "summary": verdict.summary(), "waiting": [r.label for r in verdict.waiting],
+            "changes_requested": verdict.changes_requested,
+        }})  # fmt: skip
+        result: dict[str, Any] = {"gate": verdict.title()}
+        ci = ci_state(runs)
+        if not verdict.approved:
+            await self._report(task, head, verdict)
+            return result
+        if ci in ("pending", "failed"):
+            await self._report(task, head, verdict)
+            return result | {"waiting": f"CI {ci}"}
+        assert self.gatekeeper is not None
+        outcome = await self.gatekeeper.merge(
+            task.repo, pr, verdict, kind="task", feature=task.feature, task_key=task.key,
+            url=self.page_url(task),
+        )  # fmt: skip
+        if not outcome.merged:
+            await self.tasks.update(task, data={"merge": outcome.blocked or outcome.error})
+            return result | {"waiting": outcome.blocked or outcome.error}
+        approvers = sorted({r.approved_by for r in verdict.requirements
+                            if r.approved_by and r.approved_by != AGENT})  # fmt: skip
+        done = await self._merged(task, merge_sha=outcome.merge_sha)
+        return result | {"merged": True, "approvers": approvers} | done
+
+    def page_url(self, task: Task) -> str | None:
+        ui = self.planning.ui_url
+        return f"{ui.rstrip('/')}/features/{task.feature}/tasks/{task.key}" if ui else None
 
     def _agent_review(self, task: Task, head: str) -> AgentReview:
         review = task.data.get("review") or {}
         if self.reviewer is None:
-            return "approved"  # no reviewer configured: the gate is the humans' alone
+            return "none"  # no reviewer agent: people review every change
         if review.get("sha") == head and review.get("verdict") == "approve":
             return "approved"
         if task.data.get("stalled"):
@@ -430,70 +466,48 @@ class DeliveryFlow:
             return "changes_requested"
         return "pending"
 
-    async def _report_gate(
-        self, task: Task, pr: dict[str, Any], *, merged: bool = False
+    async def verdict(
+        self, task: Task, pr: dict[str, Any], files: list[dict[str, Any]] | None = None
     ) -> Verdict | None:
-        approvals = self.planning.approvals
-        if approvals is None:
+        if self.gatekeeper is None:
             return None
         feature = await self.features.get(task.repo, task.feature)
         assert feature is not None
         planned = await self._planned(task)
-        gate = await approvals.code_gate(
-            task.repo, pr, feature, await self.issues(task.repo).get(task.feature),
-            packages=[planned.package], files=await self.repos(task.repo).pull_files(pr["number"]),
+        if files is None:
+            files = await self.repos(task.repo).pull_files(pr["number"])
+        verdict, _ = await self.gatekeeper.code_verdict(
+            self.item(task), head_sha=pr["head"]["sha"], feature_owner=feature.owner,
+            author=None, packages=[planned.package], files=files,
             agent=self._agent_review(task, pr["head"]["sha"]),
         )  # fmt: skip
-        await approvals.report(task.repo, pr["head"]["sha"], gate.verdict, merged=merged)
-        return gate.verdict
+        return verdict
 
-    async def _keep_auto_merge(
-        self, task: Task, repo: Repo, pr: dict[str, Any], verdict: Verdict | None
-    ) -> dict[str, Any]:
-        if pr.get("auto_merge") is not None:
-            return {"auto_merge": "on"}
-        state = task.data.get("auto_merge")
-        if state not in (None, "enabled") and ALREADY_MERGEABLE not in state:
-            return {"auto_merge": f"unavailable: {state}"}
-        if state == "enabled":
-            by = await repo.auto_merge_disabled_by(pr["number"])
-            if by is None or not by.endswith("[bot]"):
-                return {"auto_merge": "turned off by a person"}
-        error = await repo.enable_auto_merge(pr["node_id"])
-        if error and ALREADY_MERGEABLE in error:
-            head = pr["head"]["sha"]
-            issues = self.issues(task.repo)
-            approvers = [
-                u for u, r in latest_reviews(await repo.reviews(pr["number"])).items()
-                if r["state"] == "APPROVED" and r.get("commit_id") == head
-                and not u.endswith("[bot]") and await issues.can_write(u)
-            ]  # fmt: skip
-            if not approvers:
-                return {"waiting": "no approval of the head commit yet"}
-            if verdict is not None and not verdict.approved:
-                return {"waiting": f"sf/approvals: {verdict.title()}"}
-            error = await repo.merge(pr["number"], head)
-            log.info(
-                "task PR #%s merged via the API%s", pr["number"], f": {error}" if error else ""
-            )
-            if error is None:
-                return {"merged": True, "approvers": approvers}
-        await self.tasks.update(task, data={"auto_merge": error or "enabled"})
-        return {"auto_merge": error or "enabled"}
+    async def _report(
+        self, task: Task, sha: str, verdict: Verdict, *, merged: bool = False
+    ) -> None:
+        if self.gatekeeper is not None:
+            await self.gatekeeper.report(task.repo, sha, verdict, merged=merged,
+                                         url=self.page_url(task))  # fmt: skip
+
+    async def _report_gate(self, task: Task, pr: dict[str, Any], *, merged: bool = False) -> None:
+        verdict = await self.verdict(task, pr)
+        if verdict is not None:
+            await self._report(task, pr["head"]["sha"], verdict, merged=merged)
 
     # ---- the review loop ----------------------------------------------------------------
 
     async def _new_feedback(
-        self, task: Task, repo: Repo, pr: dict[str, Any]
+        self, task: Task, repo: Repo, pr: dict[str, Any], all_runs: list[dict[str, Any]]
     ) -> tuple[list[str], list[str], list[int]]:
         """Feedback on the head commit not yet sent to the coder: (texts, keys that
-        mark it handled, review comment ids to answer once it's addressed)."""
+        mark it handled, review thread ids to answer once it's addressed)."""
         head = pr["head"]["sha"]
         handled = set(task.data.get("handled") or [])
         parts, keys, replies = [], [], []
 
         if f"ci:{head}" not in handled:
-            runs = [r for r in await repo.all_check_runs(head) if not r["name"].startswith("sf/")]
+            runs = [r for r in all_runs if not r["name"].startswith("sf/")]
             if runs and all(r["status"] == "completed" for r in runs):
                 failed = [r for r in runs if r.get("conclusion") in CI_FAILED]
                 if failed:
@@ -508,23 +522,21 @@ class DeliveryFlow:
             parts.append(review["feedback"])
             keys.append(f"agent:{head}")
 
-        issues = self.issues(task.repo)
-        for user, r in latest_reviews(await repo.reviews(pr["number"])).items():
-            key = f"human:{r['id']}"
-            if r["state"] != "CHANGES_REQUESTED" or key in handled or user.endswith("[bot]"):
-                continue
-            if not await issues.can_write(user):
-                continue
-            comments = await repo.review_comments(pr["number"], r["id"])
-            lines = [f"@{user} requested changes:"]
-            if (r.get("body") or "").strip():
-                lines.append(r["body"].strip())
-            for c in comments:
-                lines.append(f"- {c.get('path')}:{c.get('line') or c.get('original_line') or ''}: "
-                             f"{(c.get('body') or '').strip()}")  # fmt: skip
-                replies.append(c["id"])
-            parts.append("\n".join(lines))
-            keys.append(key)
+        if self.gatekeeper is not None:
+            # People's change requests on the head commit, with every open thread.
+            requests = [a for a in await self.gatekeeper.approvals.for_item(self.item(task))
+                        if a.subject == head and a.verdict == "request_changes"
+                        and a.username != AGENT and f"human:{a.id}" not in handled]  # fmt: skip
+            if requests:
+                threads = await self.threads.open_threads(self.item(task)) if self.threads else []
+                for a in requests:
+                    parts.append(f"{a.username} requested changes:\n{a.body}".strip())
+                    keys.append(f"human:{a.id}")
+                for t in threads:
+                    said = " / ".join(f"{c.author or 'agent'}: {c.body}"
+                                      for c in [t.root, *t.replies])  # fmt: skip
+                    parts.append(f"- {t.root.anchor or 'general'}: {said}")
+                    replies.append(t.root.id)
         return parts, keys, replies
 
     async def _ci_feedback(self, repo: Repo, head: str, failed: list[dict[str, Any]]) -> str:
@@ -577,29 +589,29 @@ class DeliveryFlow:
                 )  # fmt: skip
         except TaskConflict:
             return {"ignored": "the task moved meanwhile"}
-        issues = self.issues(task.repo)
         if task.data.get("stalled"):
-            await issues.comment(
-                pr["number"],
-                f"⏸️ Still not passing after {limit} rounds ({reasons}). The factory stops "
-                "here: fix the branch yourself, approve the PR as it is (your approval stands in "
-                f"for the code reviewer's), or comment `/sf retry` on #{task.issue_number} for "
-                f"{limit} more rounds.\n\n<details><summary>Open feedback</summary>\n\n"
-                f"{feedback}\n\n</details>",
+            stop = (
+                f"{task.key} is still not passing after {limit} rounds ({reasons}). The factory "
+                "stops here: fix the branch yourself, approve the change as it is on the task "
+                "screen (your approval stands in for the code reviewer's), or press **Retry** "
+                f"on {task.ref} for {limit} more rounds."
             )
-            await self.sync_task(task)
+            await self.notes.post(
+                task.repo, task.feature, stop, kind="question", task_key=task.key,
+                details=("Open feedback", feedback),
+            )  # fmt: skip
             await self._report_gate(task, pr)
             return {"stalled": True, "rounds": rounds - 1}
         await self.queue.enqueue(
-            "task.code", {"repo": task.repo, "issue": task.issue_number},
-            key=f"task.code:{task.repo}#{task.issue_number}:fix-{job.id}", max_attempts=2,
+            "task.code", task.job_payload,
+            key=f"task.code:{task.repo}:{task.ref}:fix-{job.id}", max_attempts=2,
         )  # fmt: skip
-        await issues.comment(
-            pr["number"],
-            f"🔁 Back to the coder ({reasons}), round {rounds} of {limit}.\n\n<details>"
-            f"<summary>Feedback</summary>\n\n{feedback}\n\n</details>",
-        )
-        await self.sync_task(task)
+        await self.notes.post(
+            task.repo, task.feature,
+            f"{task.key} goes back to the coder ({reasons}), round {rounds} of {limit}.",
+            task_key=task.key, details=("Feedback", feedback),
+            marker=f"task-back:{task.repo}:{task.ref}:{job.id}",
+        )  # fmt: skip
         return {"state": task.state.value, "round": rounds, "because": handled}
 
     async def review(self, job: Job) -> dict[str, Any]:
@@ -633,12 +645,22 @@ class DeliveryFlow:
         if result is None:
             return {"ignored": "the branch moved on during the review"}
         await self.features.add_cost(feature, result.cost_usd)
-        marker = f"<!-- sf:review sha={sha} -->"
-        if not any(marker in (r.get("body") or "") for r in await repo.reviews(pr["number"])):
-            await repo.post_review(
-                pr["number"], sha=sha, body=render_review(result, marker=marker),
-                comments=[{"path": f.path, "line": f.line, "side": "RIGHT",
-                           "body": f"**{f.severity}**: {f.body.strip()}"} for f in result.inline],
+        item = self.item(task)
+        if self.threads is not None:
+            # The findings, on their lines in the task screen (once per commit).
+            ours = [t.root for t in await self.threads.threads(item) if t.root.author is None]
+            known = {(c.subject, c.anchor, c.body) for c in ours}
+            for f in result.findings:
+                anchor = f"{f.path}:{f.line}" if f.path else ""
+                body = f"**{f.severity}**: {f.body.strip()}"
+                if (sha, anchor, body) not in known:
+                    await self.threads.comment(item, body, subject=sha, author=None,
+                                               anchor=anchor)  # fmt: skip
+        if self.gatekeeper is not None:
+            await self.gatekeeper.approvals.record(
+                item, subject=sha, username=AGENT,
+                verdict="approve" if result.verdict == "approve" else "request_changes",
+                body=render_review(result, marker=""),
             )  # fmt: skip
         blocking = len(result.blocking)
         await repo.report_check_run(
@@ -678,18 +700,35 @@ class DeliveryFlow:
                 task, T.BLOCKED_HUMAN,
                 data={"blocked_from": T.READY.value, "blocked": f"PR #{task.pr} closed"},
             )  # fmt: skip
-            await self.issues(task.repo).comment(
-                task.issue_number,
-                f"#{task.pr} was closed without merging. Comment `/sf retry` to have the task "
-                "implemented again from scratch, or close this issue.",
-            )
-            await self.sync_task(task)
-            await self._sync_feature(task)
+            await self.notes.post(
+                task.repo, task.feature,
+                f"PR #{task.pr} of {task.key} was closed without merging. Press **Retry** to "
+                "have the task implemented again from scratch, or cancel the feature.",
+                kind="question", task_key=task.key,
+            )  # fmt: skip
             return {"state": task.state.value}
 
         assert task.pr is not None
+        merge_sha = (await self.repos(task.repo).pull(task.pr)).get("merge_commit_sha")
+        if (
+            self.gatekeeper
+            and merge_sha
+            and not await self.gatekeeper.merges.by_merge_sha(task.repo, merge_sha)
+        ):
+            await self.notes.post(
+                task.repo, task.feature,
+                f"PR #{task.pr} of {task.key} was merged outside the factory's merge path. The "
+                "task counts as merged; the merge isn't in the merge log.",
+                kind="warning", task_key=task.key,
+            )  # fmt: skip
+        return await self._merged(task, merge_sha=merge_sha)
+
+    async def _merged(self, task: Task, *, merge_sha: str | None) -> dict[str, Any]:
+        """The task's PR is in `main`: done, and its dependents may start."""
+        assert task.pr is not None
         pr = await self.repos(task.repo).pull(task.pr)
-        merge_sha, merged_at = pr.get("merge_commit_sha"), pr.get("merged_at")
+        merge_sha = merge_sha or pr.get("merge_commit_sha")
+        merged_at = pr.get("merged_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         data: dict[str, Any] = {"merge_sha": merge_sha, "merged_at": merged_at}
         targets: list[str] = []
         if self.deploys is not None and merge_sha and merged_at:
@@ -701,7 +740,6 @@ class DeliveryFlow:
             data["deploy"] = {env: EnvDeploy().model_dump(exclude_none=True) for env in targets}
         task = await self.tasks.move(task, T.MERGED, data=data)
         await self._finish_gate(task)
-        await self.sync_task(task)
         unblocked = await self._unblock(task)
         await self._sync_feature(task, finished=True)
         await self.enqueue_schedule(task.repo, reason=f"merged-{task.pr}")
@@ -744,36 +782,38 @@ class DeliveryFlow:
         if now == before:
             return states
         data = {"deploy": {env: d.model_dump(exclude_none=True) for env, d in now.items()}}
-        issues = self.issues(task.repo)
         if all(d.state == "success" for d in now.values()):
             try:
                 task = await self.tasks.move(task, T.DEPLOYED, data=data)
             except TaskConflict:
                 return states
             links = ", ".join(d.link(env) for env, d in now.items())
-            await issues.comment(task.issue_number, f"🚀 Deployed to {links}.")
-            log.info("task #%s (%s) deployed to %s", task.issue_number, task.key, ", ".join(now))
-            await self.sync_task(task)
+            await self.notes.post(
+                task.repo, task.feature, f"{task.key} is deployed to {links}.",
+                kind="success", task_key=task.key, marker=f"deployed:{task.repo}:{task.ref}",
+            )  # fmt: skip
+            log.info("task %s deployed to %s", task.ref, ", ".join(now))
             await self._sync_feature(task, finished=True)
             return states
         task = await self.tasks.update(task, data=data)
         for env in failed:
-            await issues.comment(
-                task.issue_number,
-                f"❌ The deployment of this change to {now[env].link(env)} failed. The task "
-                f"stays merged; it counts as deployed once a later deployment to `{env}` "
-                "that includes it succeeds.",
-            )
-        await self.sync_task(task)
+            await self.notes.post(
+                task.repo, task.feature,
+                f"The deployment of {task.key} to {now[env].link(env)} failed. The task stays "
+                f"merged; it counts as deployed once a later deployment to `{env}` that includes "
+                "it succeeds.",
+                kind="warning", task_key=task.key,
+                marker=f"deploy-failed:{task.repo}:{task.ref}:{env}:{now[env].deployment}",
+            )  # fmt: skip
         return states
 
     async def _finish_gate(self, task: Task) -> None:
-        """A merged PR's `sf/approvals` must not stay pending (`neutral` if the gate
+        """A merged PR's `sf/gate` must not stay pending (`neutral` if the gate
         hadn't passed: the ruleset let it merge without the factory's approval)."""
         if task.pr is not None:
             await self._report_gate(task, await self.repos(task.repo).pull(task.pr), merged=True)
 
-    async def _unblock(self, done: Task) -> list[int]:
+    async def _unblock(self, done: Task) -> list[str]:
         siblings = await self.tasks.for_feature(done.repo, done.feature)
         state = {t.key: t.state for t in siblings}
         out = []
@@ -783,14 +823,13 @@ class DeliveryFlow:
             planned = await self._planned(task)
             if all(state.get(d) in DONE for d in planned.depends_on):
                 task = await self.tasks.move(task, T.READY)
-                await self.sync_task(task)
-                out.append(task.issue_number)
+                out.append(task.key)
         return out
 
     async def retry(self, job: Job) -> dict[str, Any]:
-        """`/sf retry` on a task issue: back to where it was blocked."""
+        """The task's Retry button: back to where it was blocked."""
         p = job.payload
-        task = await self.tasks.by_issue(p["repo"], p["number"])
+        task = await self.tasks.get(p["repo"], p["feature"], p["key"])
         stalled = task is not None and task.state == T.IN_REVIEW and task.data.get("stalled")
         if task is None or not (
             stalled or task.state in (T.BLOCKED_HUMAN, T.SPEC_CHANGE_REQUESTED)
@@ -820,21 +859,10 @@ class DeliveryFlow:
                 "pr.review", {"repo": task.repo, "number": number},
                 key=f"pr.review:{task.repo}#{number}:retry-{job.id}",
             )  # fmt: skip
-        await self.sync_task(task)
-        await self.enqueue_schedule(task.repo, reason=f"retry-{p.get('event_id', time.time())}")
+        await self.enqueue_schedule(task.repo, reason=f"retry-{job.id}")
         return {"state": task.state.value}
 
-    # ---- mirroring -------------------------------------------------------------------------
-
-    async def sync_task(self, task: Task) -> None:
-        issues = self.issues(task.repo)
-        issue = await issues.get(task.issue_number)
-        await issues.set_state_label(issue, task.state.label)
-        if task.state in (T.BLOCKED_HUMAN, T.SPEC_CHANGE_REQUESTED) or task.data.get("stalled"):
-            await issues.add_labels(issue, ["sf:human"])
-        else:
-            await issues.remove_label(issue, "sf:human")
-        await issues.set_status_block(issue, render_task_status(task))
+    # ---- the feature ---------------------------------------------------------------------
 
     async def _sync_feature(self, task: Task, *, finished: bool = False) -> None:
         feature = await self.features.get(task.repo, task.feature)
@@ -844,11 +872,10 @@ class DeliveryFlow:
             live = [t for t in await self.tasks.for_feature(task.repo, task.feature)
                     if t.state != T.CANCELLED]  # fmt: skip
             if live and all(delivered(t) for t in live):
-                feature = await self.features.transition(
+                await self.features.transition(
                     feature, FeatureState.VERIFYING,
                     reason=f"all {len(live)} tasks delivered (the verifier isn't built yet)",
                 )  # fmt: skip
-        await self.planning.sync(feature)
 
     async def _planned(self, task: Task) -> PlannedTask:
         """The task as the approved plan describes it."""
@@ -861,7 +888,7 @@ class DeliveryFlow:
                 feature.data["plan_draft"]["path"], approved["merge_sha"]
             )
             if found is None:
-                raise LookupError(f"#{task.feature}: the merged plan is missing")
+                raise LookupError(f"F-{task.feature}: the merged plan is missing")
             self._plans[cache_key] = parse_plan(found[0])
         planned = self._plans[cache_key].task(task.key)
         if planned is None:

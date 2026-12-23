@@ -14,6 +14,8 @@ from urllib.parse import quote
 from sf.github.client import GitHubClient
 from sf.github.errors import GitHubError
 
+WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
 
 @dataclass
 class FileChange:
@@ -252,71 +254,34 @@ class Repo:
 
     # ---- reviews and merging ---------------------------------------------------------
 
-    async def reviews(self, number: int) -> list[dict[str, Any]]:
-        return await self.gh.get_all(f"{self.base}/pulls/{number}/reviews")
+    async def compare(self, base: str, head: str) -> list[dict[str, Any]]:
+        """The commits on `head` that aren't on `base`, oldest first (up to 250)."""
+        page = await self.gh.get(f"{self.base}/compare/{base}...{head}")
+        return list(page.data.get("commits", []))
 
-    async def post_review(
-        self, number: int, *, sha: str, body: str, comments: list[dict[str, Any]]
-    ) -> dict[str, Any]:
-        """A `COMMENT` review pinned to `sha`: as the PR's author the App can't approve
-        or request changes; `sf/review` and `sf/approvals` carry the verdict."""
-        return await self.gh.post(
-            f"{self.base}/pulls/{number}/reviews",
-            {"commit_id": sha, "event": "COMMENT", "body": body, "comments": comments},
-        )
+    async def commit(self, sha: str) -> dict[str, Any]:
+        return (await self.gh.get(f"{self.base}/commits/{sha}")).data
 
-    async def review_comments(self, number: int, review_id: int) -> list[dict[str, Any]]:
-        return await self.gh.get_all(f"{self.base}/pulls/{number}/reviews/{review_id}/comments")
-
-    async def pull_comments(self, number: int) -> list[dict[str, Any]]:
-        return await self.gh.get_all(f"{self.base}/pulls/{number}/comments")
-
-    async def reply_to_review_comment(self, number: int, comment_id: int, body: str) -> None:
-        await self.gh.post(
-            f"{self.base}/pulls/{number}/comments/{comment_id}/replies", {"body": body}
-        )
-
-    async def request_reviewers(self, number: int, users: list[str]) -> None:
-        if users:
-            await self.gh.post(
-                f"{self.base}/pulls/{number}/requested_reviewers", {"reviewers": users}
-            )
-
-    async def auto_merge_disabled_by(self, number: int) -> str | None:
-        """Who last turned auto-merge off, from the PR's timeline (None if nobody).
-
-        When GitHub turns it off itself (the PR was closed, the base changed), the
-        event's actor is whoever enabled it: for us, the App."""
-        events = await self.gh.get_all(f"{self.base}/issues/{number}/timeline")
-        for event in reversed(events):
-            if event.get("event") == "auto_merge_disabled":
-                return (event.get("actor") or {}).get("login")
-        return None
+    async def branch_rules(self, branch: str) -> list[dict[str, Any]]:
+        """The ruleset rules GitHub enforces on a branch ([] when none apply, or when the
+        plan doesn't enforce rulesets on this repo)."""
+        return await self.gh.get_all(f"{self.base}/rules/branches/{branch}")
 
     async def merge(self, number: int, sha: str, method: str = "squash") -> str | None:
-        """Merge through the API, which enforces the same rules as the button. Only for
-        when auto-merge can't be enabled because the PR is already mergeable. `sha`
-        pins the head: a newer push makes the merge fail. Returns an error, or None."""
+        """Like `merge_at`, returning only the error (None when merged)."""
+        return (await self.merge_at(number, sha, method))[1]
+
+    async def merge_at(
+        self, number: int, sha: str, method: str = "squash"
+    ) -> tuple[str | None, str | None]:
+        """Merge through the API, pinned to `sha`: a newer push makes the merge fail, so
+        only what the gate approved can land (§6.1). GitHub still enforces the ruleset
+        (CI and `sf/gate`). Returns (the merge commit, None) or (None, the error)."""
         try:
-            await self.gh.request(
+            page = await self.gh.request(
                 "PUT", f"{self.base}/pulls/{number}/merge",
                 json={"sha": sha, "merge_method": method},
             )  # fmt: skip
         except GitHubError as exc:
-            return str(exc)
-        return None
-
-    async def enable_auto_merge(self, node_id: str, method: str = "SQUASH") -> str | None:
-        """Turn on auto-merge: GitHub merges once every rule passes. SF never merges
-        itself (§6.1). Returns an error message, or None on success."""
-        data = await self.gh.post(
-            "/graphql",
-            {
-                "query": "mutation($id: ID!, $method: PullRequestMergeMethod!) {"
-                " enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method})"
-                " { pullRequest { number } } }",
-                "variables": {"id": node_id, "method": method},
-            },
-        )
-        errors = (data or {}).get("errors")
-        return "; ".join(e.get("message", "?") for e in errors) if errors else None
+            return None, str(exc)
+        return (page.data or {}).get("sha"), None

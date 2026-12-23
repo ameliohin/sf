@@ -2,13 +2,16 @@
 
 Each cycle:
 
-1. **Change detection.** Probes ask for the most recently updated issues, comments
-   and review comments, and for the main branch, sending the last ETag. A `304`
+1. **Change detection.** A probe asks for the most recently updated pull requests, and
+   others for the main branch and open PRs' heads, sending the last ETag. A `304`
    costs nothing. When a probe changed, pages are read until the watermark (the
    newest `updated_at` already processed).
-2. **Details.** Reviews and check runs of open PRs, also with ETags.
+2. **Details.** Check runs of open PRs and the repo's deployments, also with ETags.
 3. **Diff.** Responses are compared with the snapshot in `PollState`; differences
    become `Event`s.
+
+GitHub is only for code (ARCHITECTURE.md §2): issues, comments and GitHub reviews are
+not read. People discuss and approve in the factory.
 
 The first cycle only records a baseline and emits nothing: the orchestrator is
 level-triggered and the reconciler reads current state, so history isn't replayed.
@@ -42,12 +45,10 @@ MAX_BACKOFF_S = 300.0  # cap on the wait after repeated failed cycles
 
 _SORTED = {"sort": "updated", "direction": "desc"}
 PROBES: dict[str, tuple[str, dict[str, str]]] = {
-    "issues": ("/repos/{repo}/issues", {"state": "all", **_SORTED}),
-    "issue_comments": ("/repos/{repo}/issues/comments", _SORTED),
-    "review_comments": ("/repos/{repo}/pulls/comments", _SORTED),
+    "pull_changes": ("/repos/{repo}/pulls", {"state": "all", **_SORTED}),
 }
 ACTIVE_WINDOW = timedelta(minutes=5)
-OWN_CHECKS = "sf/"  # the factory's own check runs (sf/validate, sf/approvals, sf/review)
+OWN_CHECKS = "sf/"  # the factory's own check runs (sf/validate, sf/gate, sf/review)
 FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 DEPLOYS_WATCHED = 30  # the newest deployments whose statuses are followed
 DEPLOY_FINAL = frozenset({"success", "failure", "error"})
@@ -69,9 +70,8 @@ class PollState(BaseModel):
     etags: dict[str, str] = Field(default_factory=dict)
     watermarks: dict[str, datetime] = Field(default_factory=dict)
     edges: dict[str, list[str]] = Field(default_factory=dict)  # "id@updated_at" at the mark
-    issues: dict[int, IssueSnapshot] = Field(default_factory=dict)
+    issues: dict[int, IssueSnapshot] = Field(default_factory=dict)  # pull requests
     branch_sha: str | None = None
-    reviews: dict[int, list[int]] = Field(default_factory=dict)  # open PR → seen review ids
     pr_heads: dict[int, str] = Field(default_factory=dict)  # open PR → head commit
     checks: dict[int, str] = Field(default_factory=dict)  # open PR → "sha:conclusion" emitted
     # Recent deployment → its latest status ("" none yet). None: not recorded yet, so the
@@ -109,13 +109,18 @@ def _login(obj: dict[str, Any] | None) -> str | None:
     return obj.get("login") if obj else None
 
 
+def _merged_at(item: dict[str, Any]) -> str | None:
+    """A pull from the pulls API carries `merged_at`; one from the issues API (older state
+    files) nests it under `pull_request`."""
+    return item.get("merged_at") or (item.get("pull_request") or {}).get("merged_at")
+
+
 def _snapshot(item: dict[str, Any]) -> IssueSnapshot:
-    pr = item.get("pull_request")
     content = f"{item.get('title', '')}\0{item.get('body') or ''}"
     return IssueSnapshot(
-        is_pr=pr is not None,
+        is_pr=True,
         state=item["state"],
-        merged=bool(pr and pr.get("merged_at")),
+        merged=bool(_merged_at(item)),
         labels=sorted(label["name"] for label in item.get("labels", [])),
         content_hash=hashlib.sha256(content.encode()).hexdigest()[:16],
         updated_at=_ts(item["updated_at"]) or datetime.now(UTC),
@@ -142,12 +147,9 @@ class RepoPoller:
             await self._baseline()
             return []
         events: list[Event] = []
-        events += await self._poll_issues()
-        events += await self._poll_comments("issue_comments")
-        events += await self._poll_comments("review_comments")
+        events += await self._poll_pull_changes()
         events += await self._poll_branch()
         events += await self._poll_pulls()
-        events += await self._poll_reviews()
         events += await self._poll_checks()
         events += await self._poll_deployments()
         if events:
@@ -162,17 +164,12 @@ class RepoPoller:
         return bool(self.state.open_prs() or recent)
 
     async def _baseline(self) -> None:
-        for item in await self.gh.get_all(f"/repos/{self.repo}/issues", params={"state": "open"}):
+        for item in await self.gh.get_all(f"/repos/{self.repo}/pulls", params={"state": "open"}):
             self.state.issues[item["number"]] = _snapshot(item)
-        for probe in PROBES:
-            for item in await self._changed(probe):
-                if probe == "issues":
-                    self.state.issues[item["number"]] = _snapshot(item)
+        for item in await self._changed("pull_changes"):
+            self.state.issues[item["number"]] = _snapshot(item)
         await self._poll_branch()
         await self._poll_pulls()
-        for number in self.state.open_prs():
-            reviews = await self._reviews(number)
-            self.state.reviews[number] = [r["id"] for r in reviews or []]
         await self._poll_checks()  # records what has finished; emits nothing yet
         await self._poll_deployments()
         self.state.baseline_at = self._clock()
@@ -216,24 +213,18 @@ class RepoPoller:
             self.state.edges[probe] = sorted(at_mark)
         return items
 
-    # ---- issues and PRs --------------------------------------------------------
+    # ---- pull requests ---------------------------------------------------------
 
-    async def _poll_issues(self) -> list[Event]:
+    async def _poll_pull_changes(self) -> list[Event]:
         events: list[Event] = []
-        for item in reversed(await self._changed("issues")):  # oldest change first
+        for item in reversed(await self._changed("pull_changes")):  # oldest change first
             number = item["number"]
             new = _snapshot(item)
             old = self.state.issues.get(number)
-            if old and old.is_pr and old.state == "open" and new.state != "open":
-                # A review and the merge it allowed can land in one cycle: read the
-                # PR's reviews one last time, before it leaves the open set.
-                events += await self._new_reviews(number)
             events += self._diff_issue(item, old, new)
             self.state.issues[number] = new
-            if not (new.is_pr and new.state == "open"):
-                self.state.reviews.pop(number, None)
+            if new.state != "open":
                 self.state.checks.pop(number, None)
-                self.state.etags.pop(f"reviews:{number}", None)
                 self.state.etags.pop(f"checks:{number}", None)
         return events
 
@@ -269,7 +260,7 @@ class RepoPoller:
 
         if old.state == "open" and new.state == "closed":
             if new.merged:
-                merged_at = item["pull_request"]["merged_at"]
+                merged_at = _merged_at(item) or stamp
                 events.append(event(EventKind.PR_MERGED, merged_at, merged_at))
             else:
                 kind = EventKind.PR_CLOSED if new.is_pr else EventKind.ISSUE_CLOSED
@@ -287,55 +278,12 @@ class RepoPoller:
             events.append(event(EventKind.ISSUE_EDITED, stamp, f"{stamp}:edit"))
         return events
 
-    # ---- comments --------------------------------------------------------------
-
-    async def _poll_comments(self, probe: str) -> list[Event]:
-        review = probe == "review_comments"
-        events = []
-        for item in reversed(await self._changed(probe)):
-            created = item["created_at"] == item["updated_at"]
-            if review:
-                kind = (
-                    EventKind.REVIEW_COMMENT_CREATED if created else EventKind.REVIEW_COMMENT_EDITED
-                )
-                number = int(item["pull_request_url"].rsplit("/", 1)[1])
-                extra = {
-                    "path": item.get("path"),
-                    "line": item.get("line"),
-                    "review_id": item.get("pull_request_review_id"),
-                    "in_reply_to_id": item.get("in_reply_to_id"),
-                }
-            else:
-                kind = EventKind.COMMENT_CREATED if created else EventKind.COMMENT_EDITED
-                number = int(item["issue_url"].rsplit("/", 1)[1])
-                extra = {}
-            key = f"{item['id']}" if created else f"{item['id']}:{item['updated_at']}"
-            events.append(
-                Event(
-                    id=f"{self.repo}:{kind}:{key}",
-                    kind=kind,
-                    source="poll",
-                    repo=self.repo,
-                    number=number,
-                    actor=_login(item.get("user")),
-                    occurred_at=_ts(item["updated_at"]) or self._clock(),
-                    payload={
-                        "comment_id": item["id"],
-                        "body": item.get("body") or "",
-                        "author_association": item.get("author_association"),
-                        "url": item.get("html_url"),
-                        **extra,
-                    },
-                )
-            )
-        return events
-
     # ---- main branch -----------------------------------------------------------
 
     async def _poll_pulls(self) -> list[Event]:
         """Open PRs' head commits: a new head (a push, or a new PR) is `pr_synchronized`.
 
-        The issues probe can't see pushes: they only bump a PR's `updated_at`.
+        The pulls probe can't see pushes: they only bump a PR's `updated_at`.
         """
         page = await self.gh.get(
             f"/repos/{self.repo}/pulls",
@@ -404,62 +352,6 @@ class RepoPoller:
                 },
             )
         ]
-
-    # ---- reviews ---------------------------------------------------------------
-
-    async def _reviews(self, number: int) -> list[dict[str, Any]] | None:
-        """Reviews of one PR, or None when unchanged since the last call."""
-        key = f"reviews:{number}"
-        page = await self.gh.get(
-            f"/repos/{self.repo}/pulls/{number}/reviews",
-            params={"per_page": 100},
-            etag=self.state.etags.get(key),
-        )
-        if page.not_modified:
-            return None
-        if page.etag:
-            self.state.etags[key] = page.etag
-        reviews = list(page.data)
-        while page.next_url:
-            page = await self.gh.get(page.next_url)
-            reviews.extend(page.data)
-        return reviews
-
-    async def _poll_reviews(self) -> list[Event]:
-        events = []
-        for number in self.state.open_prs():
-            events += await self._new_reviews(number)
-        return events
-
-    async def _new_reviews(self, number: int) -> list[Event]:
-        events: list[Event] = []
-        reviews = await self._reviews(number)
-        if reviews is not None:
-            seen = set(self.state.reviews.get(number, []))
-            for review in reviews:
-                if review["id"] in seen or review.get("state") == "PENDING":
-                    continue
-                seen.add(review["id"])
-                events.append(
-                    Event(
-                        id=f"{self.repo}:review:{review['id']}",
-                        kind=EventKind.REVIEW_SUBMITTED,
-                        source="poll",
-                        repo=self.repo,
-                        number=number,
-                        actor=_login(review.get("user")),
-                        occurred_at=_ts(review.get("submitted_at")) or self._clock(),
-                        payload={
-                            "review_id": review["id"],
-                            "state": review["state"].lower(),
-                            "commit_id": review.get("commit_id"),
-                            "body": review.get("body") or "",
-                            "author_association": review.get("author_association"),
-                        },
-                    )
-                )
-            self.state.reviews[number] = sorted(seen)
-        return events
 
     # ---- CI checks -------------------------------------------------------------
 

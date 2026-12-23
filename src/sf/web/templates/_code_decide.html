@@ -1,0 +1,22 @@
+  {# Approve or request changes on the head commit. Needs: base (the screen's URL), head, reviewing. #}
+  {% if reviewing %}
+  <div class="decide">
+    <form method="post" action="{{ base }}/decide" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="subject" value="{{ head }}">
+      <input type="hidden" name="verdict" value="approve">
+      <button type="submit">Approve <code>{{ head[:7] }}</code></button>
+    </form>
+    <details class="action-form">
+      <summary>Request changes…</summary>
+      <form method="post" action="{{ base }}/decide" class="stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="subject" value="{{ head }}">
+        <input type="hidden" name="verdict" value="request_changes">
+        <label>What should change? <textarea name="body" rows="4" required></textarea></label>
+        <p class="muted">{% if task is defined %}The coder gets your words with every open thread below, pushes a fix, and the review starts again on the new commit.{% else %}The author sees your words and the open threads here; a new commit starts the review again.{% endif %}</p>
+        <div class="row"><button type="submit">Request changes</button></div>
+      </form>
+    </details>
+  </div>
+  {% endif %}

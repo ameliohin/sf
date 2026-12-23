@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Admin · Software Factory{% endblock %}
+{% block content %}
+<h1>Admin</h1>
+
+<section class="card" aria-labelledby="prot-h">
+  <h2 id="prot-h">Protection of main</h2>
+  {% if not protection %}
+  <p class="muted">Not checked yet: <code>sf serve</code> checks at startup and every few minutes, and <code>sf doctor</code> on demand.</p>
+  {% elif protection.mode == "unprotected" %}
+  <p><strong>Unprotected</strong> (<code>main_protection: unprotected</code>): GitHub doesn't stop direct pushes. SF checks every commit on main against its merge log.</p>
+  {% elif protection.problems %}
+  <p class="error">The ruleset on main is incomplete, so SF doesn't merge: {{ protection.problems|join("; ") }}.</p>
+  {% else %}
+  <p>Protected by a ruleset: pull requests with green <code>sf/gate</code> and CI.</p>
+  {% endif %}
+  {% if protection %}<p class="small muted">Checked {{ protection.checked_at|when }}.</p>{% endif %}
+</section>
+
+<section aria-labelledby="foreign-h">
+  <h2 id="foreign-h">Foreign commits on main</h2>
+  <p class="muted">Commits that didn't come through the factory's merge path. While any is unacknowledged, SF doesn't merge. Look at each one: accept it, or revert it on main first, then acknowledge.</p>
+  {% if not foreign %}<p class="empty">None.</p>{% else %}
+  <table class="list">
+    <thead><tr><th>Commit</th><th>Author</th><th>Seen</th><th></th></tr></thead>
+    <tbody>
+      {% for f in foreign %}
+      <tr>
+        <td><a href="https://github.com/{{ f.repo }}/commit/{{ f.sha }}"><code>{{ f.sha[:10] }}</code></a> {{ f.message }}</td>
+        <td>{{ f.author or "—" }}</td>
+        <td class="muted">{{ f.seen_at|when }}</td>
+        <td>{% if f.acknowledged_at %}<span class="muted">acknowledged by {{ f.acknowledged_by }}, {{ f.acknowledged_at|when }}</span>{% else %}
+          <form method="post" action="/admin/foreign/{{ f.sha }}/acknowledge">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="secondary">Acknowledge</button>
+          </form>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
+<section aria-labelledby="backups-h">
+  <h2 id="backups-h">Backups</h2>
+  <p class="muted">Every day <code>sf serve</code> dumps the database and restores the dump into a scratch database to prove it works. <code>sf backup</code> makes one now, <code>sf restore</code> brings one back.</p>
+  {% if not backups %}<p class="empty">No backup yet.</p>{% else %}
+  <table class="list">
+    <thead><tr><th>When</th><th>File</th><th>Size</th><th>Result</th></tr></thead>
+    <tbody>
+      {% for b in backups %}
+      <tr>
+        <td class="muted">{{ b.created_at|when }}</td>
+        <td><code>{{ b.file or "—" }}</code></td>
+        <td>{{ "%.1f MB"|format(b.size / 1000000) }}</td>
+        <td>{% if b.error %}<span class="error-text">failed: {{ b.error }}</span>{% elif b.verified %}restored and read back: {{ b.counts.get("features", 0) }} features, {{ b.counts.get("tasks", 0) }} tasks, {{ b.counts.get("approvals", 0) }} approvals{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
+<section aria-labelledby="merges-h">
+  <h2 id="merges-h">Merge log</h2>
+  {% if not merges %}<p class="empty">Nothing merged yet.</p>{% else %}
+  <table class="list">
+    <thead><tr><th>Merged</th><th>What</th><th>Pinned to</th><th>Approved by</th><th>When</th></tr></thead>
+    <tbody>
+      {% for m in merges %}
+      <tr>
+        <td><code>{{ m.merge_sha[:10] }}</code></td>
+        <td>{{ m.kind }} {% if m.feature %}<a href="/features/{{ m.feature }}{% if m.task_key %}/tasks/{{ m.task_key }}{% endif %}">F-{{ m.feature }}{% if m.task_key %}/{{ m.task_key }}{% endif %}</a>{% elif m.kind == "pull" %}<a href="/pulls/{{ m.pr }}">#{{ m.pr }}</a>{% endif %}</td>
+        <td><code>{{ m.head_sha[:10] }}</code></td>
+        <td>{{ m.approvers|join(", ") or "the code reviewer" }}</td>
+        <td class="muted">{{ m.merged_at|when }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endblock %}

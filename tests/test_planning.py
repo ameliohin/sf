@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, cast
-from urllib.parse import unquote
+from typing import Any
 
 import pytest
 
 from sf.db import Pool
 from sf.events.models import Event, EventKind
-from sf.github.client import GitHubClient, Page
-from sf.github.errors import GitHubError
-from sf.github.issues import Issues, replace_status_block
 from sf.jobs.queue import Job, JobQueue, JobStatus
 from sf.orchestrator.feature import (
     FeatureState,
@@ -19,118 +15,26 @@ from sf.orchestrator.feature import (
     TransitionConflict,
     allowed,
 )
+from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.router import route
 
 S = FeatureState
 REPO = "o/r"
-BASE = f"/repos/{REPO}"
-
-
-class FakeGitHub:
-    """The issue endpoints the planning flow uses, kept in memory."""
-
-    def __init__(self) -> None:
-        self.issues: dict[int, dict[str, Any]] = {}
-        self.repo_labels: set[str] = {"bug", "sf:feature"}
-        self.events: dict[int, list[dict[str, Any]]] = {}
-        self.comments: dict[int, list[dict[str, Any]]] = {}
-        self.permissions = {"ameliohin": "admin", "reader": "read"}
-        self.writes: list[tuple[str, str]] = []
-
-    def issue(self, number: int, *, labels: list[str] = (), **extra: Any) -> dict[str, Any]:  # type: ignore[assignment]
-        self.issues[number] = {
-            "number": number,
-            "title": f"Feature {number}",
-            "body": "Users want tags.",
-            "state": "open",
-            "labels": [{"name": n} for n in labels],
-            **extra,
-        }
-        return self.issues[number]
-
-    def labeled(self, number: int, label: str, actor: str) -> None:
-        self.events.setdefault(number, []).append(
-            {"event": "labeled", "label": {"name": label}, "actor": {"login": actor}}
-        )
-
-    def labels_of(self, number: int) -> list[str]:
-        return sorted(lbl["name"] for lbl in self.issues[number]["labels"])
-
-    # GitHubClient surface
-    async def get(self, url: str, *, params: Any = None, etag: Any = None) -> Page:
-        parts = url.removeprefix(BASE + "/").split("/")
-        if parts[0] == "issues" and len(parts) == 2:
-            return Page(200, self.issues[int(parts[1])])
-        if parts[0] == "collaborators":
-            if parts[1] not in self.permissions:
-                raise GitHubError("not a collaborator", status=404)
-            return Page(200, {"permission": self.permissions[parts[1]]})
-        raise AssertionError(f"GET {url}")
-
-    async def get_all(self, url: str, *, params: Any = None) -> list[Any]:
-        parts = url.removeprefix(BASE + "/").split("/")
-        if parts == ["labels"]:
-            return [{"name": n} for n in sorted(self.repo_labels)]
-        if parts[0] == "issues" and parts[2] == "events":
-            return self.events.get(int(parts[1]), [])
-        if parts[0] == "issues" and parts[2] == "comments":
-            return self.comments.get(int(parts[1]), [])
-        raise AssertionError(f"GET* {url}")
-
-    async def post(self, url: str, json: Any) -> Any:
-        parts = url.removeprefix(BASE + "/").split("/")
-        self.writes.append(("POST", url))
-        if parts == ["labels"]:
-            self.repo_labels.add(json["name"])
-            return json
-        number = int(parts[1])
-        if parts[2] == "labels":
-            for name in json["labels"]:
-                assert name in self.repo_labels, f"label {name} was never created"
-                self.issues[number]["labels"].append({"name": name})
-            return self.issues[number]["labels"]
-        if parts[2] == "comments":
-            comment = {"id": len(self.comments.get(number, [])) + 1, **json}
-            self.comments.setdefault(number, []).append(comment)
-            return comment
-        raise AssertionError(f"POST {url}")
-
-    async def request(self, method: str, url: str, *, json: Any = None, **_: Any) -> Page:
-        parts = url.removeprefix(BASE + "/").split("/", 3)
-        self.writes.append((method, url))
-        number = int(parts[1])
-        if method == "DELETE" and parts[2] == "labels":
-            name = unquote(parts[3])
-            self.issues[number]["labels"] = [
-                lbl for lbl in self.issues[number]["labels"] if lbl["name"] != name
-            ]
-            return Page(200, [])
-        if method == "PATCH":
-            self.issues[number].update(json)
-            return Page(200, self.issues[number])
-        raise AssertionError(f"{method} {url}")
 
 
 @pytest.fixture
-def gh() -> FakeGitHub:
-    return FakeGitHub()
+def flow(pool: Pool) -> PlanningFlow:
+    return PlanningFlow(FeatureStore(pool), JobQueue(pool), NoteStore(pool))
 
 
-@pytest.fixture
-def flow(pool: Pool, gh: FakeGitHub) -> PlanningFlow:
-    return PlanningFlow(
-        FeatureStore(pool), JobQueue(pool), lambda repo: Issues(cast(GitHubClient, gh), repo)
-    )
-
-
-def job(kind: str, number: int, *, via: str = "label", actor: str | None = None) -> Job:
+def job(kind: str, number: int, *, actor: str | None = "alexander", jid: int = 1) -> Job:
     now = datetime.now(UTC)
     return Job(
-        id=1, kind=kind, key=None, status=JobStatus.RUNNING, priority=0, attempts=1,
+        id=jid, kind=kind, key=None, status=JobStatus.RUNNING, priority=0, attempts=1,
         max_attempts=5, run_after=now, locked_by="w", locked_until=None, last_error=None,
         result=None, created_at=now, finished_at=None,
-        payload={"repo": REPO, "number": number, "via": via, "actor": actor},
+        payload={"repo": REPO, "number": number, "actor": actor},
     )  # fmt: skip
 
 
@@ -138,10 +42,12 @@ async def draft_jobs(pool: Pool) -> list[Job]:
     return [j for j in await JobQueue(pool).list() if j.kind == "spec.draft"]
 
 
-# ---- state machine ---------------------------------------------------------------------
+# ---- state machine and store -----------------------------------------------------------
 
 
 def test_allowed_transitions() -> None:
+    assert allowed(S.DRAFT, S.TRIAGE) and not allowed(S.DRAFT, S.SPEC_DRAFTING)
+    assert allowed(S.DRAFT, S.CANCELLED)
     assert allowed(S.TRIAGE, S.SPEC_DRAFTING)
     assert allowed(S.SPEC_APPROVAL, S.DECOMPOSING)
     assert not allowed(S.TRIAGE, S.DECOMPOSING)
@@ -150,11 +56,30 @@ def test_allowed_transitions() -> None:
     assert not allowed(S.BLOCKED_HUMAN, S.BLOCKED_HUMAN)
 
 
-async def test_store_create_transition_conflict_history(pool: Pool) -> None:
+async def test_new_features_are_numbered_drafts(pool: Pool) -> None:
     store = FeatureStore(pool)
-    feature = await store.create(REPO, 5, "Tags", actor="ameliohin", reason="started")
-    assert feature and feature.state == S.TRIAGE
-    assert await store.create(REPO, 5, "Tags", actor="x", reason="again") is None
+    first = await store.new(REPO, "  Tags ", "Users want tags.", created_by="alexander")
+    second = await store.new("o/other", "Export", created_by="bob")
+    assert second.number == first.number + 1  # one sequence across repos
+    assert (first.state, first.title, first.owner, first.created_by) == (
+        S.DRAFT, "Tags", "alexander", "alexander",
+    )  # fmt: skip
+    assert await store.by_number(second.number) == second
+    assert await store.by_number(999) is None
+    with pytest.raises(ValueError, match="title"):
+        await store.new(REPO, "  ", created_by="alexander")
+    assert [
+        (t.from_state, t.to_state, t.reason) for t in await store.history(REPO, first.number)
+    ] == [(None, S.DRAFT, "created by alexander")]
+
+
+async def test_start_transition_conflict_history(pool: Pool) -> None:
+    store = FeatureStore(pool)
+    draft = await store.new(REPO, "Tags", created_by="alexander")
+    feature = await store.start(draft, actor="alexander")
+    assert feature.state == S.TRIAGE and feature.started_by == "alexander"
+    with pytest.raises(TransitionConflict):
+        await store.start(draft, actor="bob")  # stale copy: no longer a draft
 
     moved = await store.transition(feature, S.SPEC_DRAFTING, reason="go", data={"k": 1})
     assert moved.state == S.SPEC_DRAFTING and moved.data == {"k": 1}
@@ -162,21 +87,35 @@ async def test_store_create_transition_conflict_history(pool: Pool) -> None:
         await store.transition(feature, S.NEEDS_INFO, reason="stale copy")  # still says triage
     with pytest.raises(InvalidTransition):
         await store.transition(moved, S.DONE, reason="skip ahead")
-    assert [(t.from_state, t.to_state) for t in await store.history(REPO, 5)] == [
-        (None, S.TRIAGE),
+    assert [(t.from_state, t.to_state) for t in await store.history(REPO, draft.number)] == [
+        (None, S.DRAFT),
+        (S.DRAFT, S.TRIAGE),
         (S.TRIAGE, S.SPEC_DRAFTING),
     ]
-    assert [f.number for f in await store.active(REPO)] == [5]
+    assert [f.number for f in await store.active(REPO)] == [draft.number]
 
 
-def test_status_block_is_appended_then_replaced_in_place() -> None:
-    block1 = "<!-- sf:status -->\nA\n<!-- /sf:status -->"
-    block2 = "<!-- sf:status -->\nB\n<!-- /sf:status -->"
-    body = replace_status_block("Users want tags.", block1)
-    assert body == f"Users want tags.\n\n{block1}\n"
-    edited = body + "\nMore context added later by a human."
-    assert replace_status_block(edited, block2) == edited.replace(block1, block2)
-    assert replace_status_block(None, block1) == block1 + "\n"
+async def test_edit_keeps_state_and_entry_time(pool: Pool) -> None:
+    store = FeatureStore(pool)
+    feature = await store.new(REPO, "Tags", "old", created_by="alexander")
+    edited = await store.edit(feature, title="Tags v2", description="  new text  ")
+    assert (edited.title, edited.description) == ("Tags v2", "new text")
+    assert edited.updated_at == feature.updated_at  # it marks when the state was entered
+    with pytest.raises(ValueError, match="title"):
+        await store.edit(feature, title="", description="x")
+
+
+async def test_notes_are_posted_once_per_marker(pool: Pool) -> None:
+    store, notes = FeatureStore(pool), NoteStore(pool)
+    feature = await store.new(REPO, "Tags", created_by="alexander")
+    assert await notes.post(REPO, feature.number, "Spec ready", kind="question", marker="m1")
+    assert not await notes.post(REPO, feature.number, "Spec ready again", marker="m1")
+    assert await notes.post(REPO, feature.number, "T1 done", kind="success", task_key="T1")
+    found = await notes.for_feature(REPO, feature.number)
+    assert [(n.body, n.kind, n.task_key) for n in found] == [
+        ("Spec ready", "question", None),
+        ("T1 done", "success", "T1"),
+    ]
 
 
 # ---- routing ---------------------------------------------------------------------------
@@ -189,85 +128,61 @@ def event(kind: EventKind, **payload: Any) -> Event:
     )  # fmt: skip
 
 
-def test_routing_feature_label_and_commands() -> None:
-    [spec] = route(event(EventKind.LABEL_ADDED, label="sf:feature", is_pr=False))
-    assert spec.kind == "feature.start" and spec.payload["via"] == "label"
-    assert spec.payload["actor"] is None  # the handler looks it up
-    assert route(event(EventKind.LABEL_ADDED, label="sf:feature", is_pr=True)) == []
-    assert route(event(EventKind.LABEL_ADDED, label="bug", is_pr=False)) == []
-    [start] = route(event(EventKind.COMMENT_CREATED, body="/sf start"))
-    assert start.payload == {
-        "repo": REPO, "number": 7, "actor": "ameliohin", "via": "command", "event_id": "e1",
-    }  # fmt: skip
-    [cancel] = route(event(EventKind.COMMENT_CREATED, body="/sf cancel"))
-    assert cancel.kind == "feature.cancel"
+def test_github_no_longer_starts_or_controls_features() -> None:
+    assert route(event(EventKind.LABEL_ADDED, label="sf:feature", is_pr=False)) == []
+    for command in ("/sf start", "/sf cancel", "/sf retry", "/sf ping"):
+        assert route(event(EventKind.COMMENT_CREATED, body=command)) == []
 
 
 # ---- the flow --------------------------------------------------------------------------
 
 
-async def test_label_from_a_writer_starts_planning(
-    flow: PlanningFlow, gh: FakeGitHub, pool: Pool
-) -> None:
-    gh.issue(7, labels=["sf:feature", "bug"])
-    gh.labeled(7, "sf:feature", "ameliohin")
-    assert await flow.start(job("feature.start", 7)) == {"state": "spec_drafting"}
-
-    assert gh.labels_of(7) == ["bug", "sf:feature", "sf:state/spec_drafting"]
-    body = gh.issues[7]["body"]
-    assert body.startswith("Users want tags.\n\n<!-- sf:status -->")
-    assert "**State:** spec drafting" in body and "started by @ameliohin" in body
-    assert "last step: triage skipped" in body
+async def test_start_drafts_and_repeats_change_nothing(flow: PlanningFlow, pool: Pool) -> None:
+    feature = await flow.store.new(REPO, "Tags", "Users want tags.", created_by="alexander")
+    n = feature.number
+    assert await flow.start(job("feature.start", n)) == {"state": "spec_drafting"}
     [draft] = await draft_jobs(pool)
-    assert draft.payload == {"repo": REPO, "number": 7}
+    assert draft.payload == {"repo": REPO, "number": n}
+    history = await flow.store.history(REPO, n)
+    assert [t.reason for t in history][-2:] == [
+        "started by alexander",
+        "triage skipped (not built yet)",
+    ]
 
-    # A repeat (another event, or a retry) changes nothing and enqueues nothing.
-    gh.writes.clear()
-    assert await flow.start(job("feature.start", 7)) == {"state": "spec_drafting"}
+    # A repeat (a double click, or a retried job) changes nothing and enqueues nothing.
+    assert await flow.start(job("feature.start", n)) == {"ignored": "already spec_drafting"}
     assert len(await draft_jobs(pool)) == 1
-    assert gh.writes == []  # labels and status block already right
+    assert await flow.start(job("feature.start", 999)) == {"ignored": "no such feature"}
 
 
-async def test_only_writers_can_start(flow: PlanningFlow, gh: FakeGitHub, pool: Pool) -> None:
-    gh.issue(8, labels=["sf:feature"])
-    gh.labeled(8, "sf:feature", "reader")
-    result = await flow.start(job("feature.start", 8))
-    assert result == {"ignored": "reader can't start features"}
-    await flow.start(job("feature.start", 8))
-    assert len(gh.comments[8]) == 1  # told once
-    assert "@reader can't start planning" in gh.comments[8][0]["body"]
-    assert await FeatureStore(pool).get(REPO, 8) is None
+async def test_cancel_then_restart(flow: PlanningFlow, pool: Pool) -> None:
+    feature = await flow.store.new(REPO, "Tags", created_by="alexander")
+    n = feature.number
+    assert await flow.cancel(job("feature.cancel", n)) == {"state": "cancelled"}  # a draft
+    assert await flow.cancel(job("feature.cancel", n)) == {"ignored": "not an active feature"}
 
-    gh.issue(9, labels=["sf:feature"])
-    gh.labeled(9, "sf:feature", "orgmeliohin-software-factory[bot]")
-    assert "ignored" in await flow.start(job("feature.start", 9))
-    assert 9 not in gh.comments  # our own label: silent
-
-
-async def test_command_start_adds_the_label_and_cancel_then_restart(
-    flow: PlanningFlow, gh: FakeGitHub, pool: Pool
-) -> None:
-    gh.issue(10)
-    await flow.start(job("feature.start", 10, via="command", actor="ameliohin"))
-    assert gh.labels_of(10) == ["sf:feature", "sf:state/spec_drafting"]
-
-    assert await flow.cancel(job("feature.cancel", 10, actor="ameliohin")) == {"state": "cancelled"}
-    assert gh.labels_of(10) == ["sf:feature", "sf:state/cancelled"]
-    assert "cancelled by @ameliohin" in gh.issues[10]["body"]
-
-    await flow.start(job("feature.start", 10, via="command", actor="ameliohin"))
-    assert gh.labels_of(10) == ["sf:feature", "sf:state/spec_drafting"]
+    await flow.start(job("feature.start", n, actor="bob"))
+    assert len(await draft_jobs(pool)) == 1
+    await flow.cancel(job("feature.cancel", n))
+    await flow.start(job("feature.start", n))
     assert len(await draft_jobs(pool)) == 2  # the restart drafts again
-    history = await FeatureStore(pool).history(REPO, 10)
+    history = await flow.store.history(REPO, n)
     assert [t.to_state for t in history] == [
-        S.TRIAGE, S.SPEC_DRAFTING, S.CANCELLED, S.TRIAGE, S.SPEC_DRAFTING,
+        S.DRAFT, S.CANCELLED, S.TRIAGE, S.SPEC_DRAFTING, S.CANCELLED, S.TRIAGE, S.SPEC_DRAFTING,
     ]  # fmt: skip
+    assert "restarted by bob" in [t.reason for t in history]
 
 
-async def test_closed_issues_and_pull_requests_are_ignored(
-    flow: PlanningFlow, gh: FakeGitHub
-) -> None:
-    gh.issue(11, state="closed")
-    assert await flow.start(job("feature.start", 11)) == {"ignored": "issue is closed"}
-    gh.issue(12, pull_request={"url": "x"})
-    assert await flow.start(job("feature.start", 12)) == {"ignored": "pull request"}
+async def test_retry_resumes_a_blocked_feature(flow: PlanningFlow, pool: Pool) -> None:
+    feature = await flow.store.new(REPO, "Tags", created_by="alexander")
+    await flow.start(job("feature.start", feature.number))
+    assert await flow.retry(job("feature.retry", feature.number)) == {"ignored": "not blocked"}
+    current = await flow.store.by_number(feature.number)
+    assert current is not None
+    await flow.store.transition(
+        current, S.BLOCKED_HUMAN, reason="needs answers",
+        data={"blocked_from": S.SPEC_DRAFTING.value},
+    )  # fmt: skip
+    assert await flow.retry(job("feature.retry", feature.number)) == {"state": "spec_drafting"}
+    assert len(await draft_jobs(pool)) == 2  # drafting again
+    assert (await flow.store.history(REPO, feature.number))[-1].reason == "retried by alexander"

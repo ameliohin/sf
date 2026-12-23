@@ -2,10 +2,12 @@
 
 An autonomous software factory for GitHub monorepos. It runs two flows:
 
-- **Planning:** feature issue → spec PR → plan PR → task issues
-- **Delivery:** task issue → code PR → review → merge → standard CD
+- **Planning:** feature (in the factory UI) → spec PR → plan PR → tasks
+- **Delivery:** task → code PR → review → merge → standard CD
 
-Humans approve through ordinary PR reviews. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Features, tasks, reviews and approvals live in the factory's own UI; GitHub holds only the
+code, CI and CD. SF merges every change itself, pinned to the commit its gate approved. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Development
 
@@ -24,6 +26,7 @@ Settings live in `~/.config/sf/env` (`SF_GITHUB_APP_ID`, `SF_GITHUB_INSTALLATION
 
 ```bash
 uv run sf github check   # App credentials and where it is installed
+uv run sf doctor         # is the factory set up to run safely? (App, database, main's ruleset)
 uv run sf db migrate     # create or upgrade the schema
 uv run sf -v serve       # poller → event log → router → job queue → workers
 uv run sf events         # recent events
@@ -34,20 +37,59 @@ uv run sf poll --once    # poller alone, file-backed, prints events
 ### Factory UI
 
 `sf serve` also serves the factory's web UI on <http://127.0.0.1:8780> (`SF_WEB_HOST`,
-`SF_WEB_PORT`; `SF_WEB_ENABLED=false` turns it off). `sf web` runs the UI alone, without
-GitHub or agents. Create the first account on the factory's machine:
+`SF_WEB_PORT`; `SF_WEB_ENABLED=false` turns it off). `sf web --repo owner/name` runs the
+UI alone, without GitHub or agents (features started there wait for `sf serve`). Create
+the first account on the factory's machine:
 
 ```bash
-uv run sf user create <name> --admin   # asks for a password (10+ characters)
+uv run sf user create <name> --admin --github <login>   # asks for a password (10+ characters)
+uv run sf user github <name> [<login>]                  # link (or unlink) a GitHub login
 uv run sf user list | passwd | disable | enable
 uv run sf team create <team> && uv run sf team add <team> <user>
 ```
 
+Create a feature with **New feature**, write what you want, and press **Start planning**.
+What waits on you shows up in the **Inbox**:
+- specs and plans to review: rendered, with the diff between revisions, threads on sections
+  and ACs, edit, request changes, approve;
+- tasks whose code needs a person: the diff with the reviewer's findings on lines, CI,
+  threads, request changes, approve;
+- pull requests people opened on GitHub (**Pull requests**): the same code gate, and they
+  always need a human approval. Not the author's own, except in solo mode for a role
+  nobody else holds;
+- questions and stops.
+
+Approvals are pinned to the content (a spec's hash, a commit's SHA): a new revision or a new
+push needs a new approval. When the gate passes and CI is green, SF merges. Link your account
+to your GitHub login (`sf user github`) so a PR you open counts as yours. Pages update live,
+**Notifications** lists what reached you, and a daily digest (`SF_DIGEST_HOUR`, default 8)
+sums up what's waiting. Add a passkey on your account page to log in without a password.
+Set `SF_WEB_PUBLIC_URL` to have GitHub's `sf/gate` check link back to the factory.
+
+**Protecting `main`.** `sf doctor` checks for a ruleset on `main`: pull requests required
+with 0 approvals, the checks `sf/gate` and your CI required, force pushes and deletion
+blocked. Until it's there, SF doesn't merge. A private repo on GitHub Free can't enforce
+rulesets: set `main_protection: unprotected` in `.factory/config.yaml`, and SF then detects
+commits that bypassed it instead, and stops merging until an admin acknowledges them on the
+**Admin** page.
+
 The UI listens on localhost only. Before exposing it, put it behind HTTPS (Tailscale,
 Cloudflare Tunnel or a reverse proxy) and set `SF_WEB_SECURE_COOKIES=true`.
 
-Comment `/sf ping [question]` on an issue (as a repo owner, member or collaborator)
-and a read-only Claude agent answers from a fresh checkout.
+### Backups
+
+The database holds the only copy of features, reviews and approvals. `sf serve` dumps it
+daily (`SF_BACKUP_HOUR`, default 3; `-1` turns it off) into `SF_BACKUP_DIR` (default
+`~/.local/state/sf/backups`, the newest `SF_BACKUP_KEEP`=14 kept), and proves each dump by
+restoring it into a scratch database. Put that directory on storage off the machine, or
+sync it (rclone, restic). `pg_dump` runs from the host if installed, else from the
+`postgres:17` image in Docker (`SF_PG_TOOLS`, `SF_PG_IMAGE`).
+
+```bash
+uv run sf backup                 # dump now, verify by a restore, prune
+uv run sf backup list | verify [file]
+uv run sf restore [file] --yes   # replace the database (stop sf serve first)
+```
 
 Agents run in Docker (`docker build -t sf-agent docker/agent`). The sandbox needs
 Claude credentials: run `claude setup-token` and save the token to

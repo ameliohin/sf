@@ -1,8 +1,9 @@
-"""Map events to jobs (ARCHITECTURE.md §8.2).
+"""Map GitHub events to jobs (ARCHITECTURE.md §8.2).
 
-Phase 0 only knows `/sf ping`. The feature and task state machines plug in here
-in Phase 1. Job keys derive from event ids, so an event routed twice (a restart,
-or a webhook and a poll of the same change) still makes one job.
+People work in the factory UI, which enqueues its jobs itself; GitHub events only concern
+code: pull requests, CI, deployments and the main branch. Job keys derive from event ids,
+so an event routed twice (a restart, or a webhook and a poll of the same change) still
+makes one job.
 """
 
 from __future__ import annotations
@@ -11,9 +12,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sf.events.models import Event, EventKind
-
-# Who may give the factory commands. Repo roles come later with the policy (§6.2).
-TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 
 @dataclass(frozen=True)
@@ -24,23 +22,7 @@ class JobSpec:
     max_attempts: int = 5
 
 
-def parse_command(body: str) -> tuple[str, str] | None:
-    """`/sf <command> [args]` on the first non-blank line → (command, args)."""
-    for line in body.strip().splitlines()[:1]:
-        parts = line.strip().split(maxsplit=2)
-        if len(parts) >= 2 and parts[0] == "/sf":
-            return parts[1].lower(), parts[2] if len(parts) == 3 else ""
-    return None
-
-
 def route(event: Event) -> list[JobSpec]:
-    if (
-        event.kind == EventKind.LABEL_ADDED
-        and event.payload.get("label") == "sf:feature"
-        and not event.payload.get("is_pr")
-    ):
-        # Who added the label isn't in polled data: the handler checks it.
-        return [_feature_job("feature.start", event, via="label")]
     if event.kind == EventKind.PR_SYNCHRONIZED:
         # Every head commit of every PR gets `sf/validate`, whoever pushed it (us included).
         sha = event.payload["head_sha"]
@@ -51,7 +33,7 @@ def route(event: Event) -> list[JobSpec]:
                 key=f"pr.validate:{event.repo}#{event.number}:{sha}",
                 payload=pr | {"head_sha": sha},
             ),
-            # A new commit makes earlier approvals stale: recompute `sf/approvals`.
+            # A new head commit: approvals of the old one no longer count. Re-check the gate.
             JobSpec(
                 kind="pr.review", key=f"pr.review:{event.repo}#{event.number}:{sha}", payload=pr
             ),
@@ -74,12 +56,17 @@ def route(event: Event) -> list[JobSpec]:
                 payload={"repo": event.repo},
             )
         ]
-    if event.kind == EventKind.REVIEW_SUBMITTED:
+    if event.kind == EventKind.PUSH:
+        # A new commit on main: every one must have come through the merge path (§8.4).
         return [
             JobSpec(
-                kind="pr.review",
-                key=f"pr.review:{event.id}",
-                payload={"repo": event.repo, "number": event.number},
+                kind="main.watch",
+                key=f"main.watch:{event.id}",
+                payload={
+                    "repo": event.repo,
+                    "before": event.payload.get("before"),
+                    "after": event.payload.get("after"),
+                },
             )
         ]
     if event.kind in (EventKind.PR_MERGED, EventKind.PR_CLOSED):
@@ -94,50 +81,4 @@ def route(event: Event) -> list[JobSpec]:
                 },
             )
         ]
-    if event.kind != EventKind.COMMENT_CREATED:
-        return []
-    if not event.actor or event.actor.endswith("[bot]"):
-        return []  # never react to bots, including ourselves
-    if event.payload.get("author_association") not in TRUSTED_ASSOCIATIONS:
-        return []
-    command = parse_command(event.payload.get("body", ""))
-    if command is None:
-        return []
-    name, args = command
-    if name == "start":
-        return [_feature_job("feature.start", event, via="command")]
-    if name == "cancel":
-        return [_feature_job("feature.cancel", event, via="command")]
-    if name == "retry":
-        return [_feature_job("feature.retry", event, via="command")]
-    if name == "ping":
-        return [
-            JobSpec(
-                kind="ping",
-                key=f"ping:{event.id}",
-                max_attempts=3,
-                payload={
-                    "repo": event.repo,
-                    "number": event.number,
-                    "comment_id": event.payload.get("comment_id"),
-                    "actor": event.actor,
-                    "args": args,
-                    "event_id": event.id,
-                },
-            )
-        ]
     return []
-
-
-def _feature_job(kind: str, event: Event, *, via: str) -> JobSpec:
-    return JobSpec(
-        kind=kind,
-        key=f"{kind}:{event.id}",
-        payload={
-            "repo": event.repo,
-            "number": event.number,
-            "actor": event.actor if via == "command" else None,
-            "via": via,
-            "event_id": event.id,
-        },
-    )

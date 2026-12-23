@@ -12,7 +12,7 @@ from sf.events.models import Event, EventKind
 from sf.events.poller import IssueSnapshot, PollState
 from sf.jobs.queue import Job, JobQueue, JobStatus, LeaseLost, backoff
 from sf.jobs.worker import PermanentError, Worker
-from sf.orchestrator.router import parse_command, route
+from sf.orchestrator.router import route
 from sf.server import dispatch
 
 T = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
@@ -54,7 +54,6 @@ async def test_poll_state_round_trip(pool: Pool) -> None:
     assert (await store.load("o/r")).baseline_at is None
     state = PollState(repo="o/r", baseline_at=T, etags={"issues": 'W/"x"'})
     state.issues[3] = IssueSnapshot(is_pr=True, state="open", labels=["sf:task"], updated_at=T)
-    state.reviews[3] = [11, 12]
     await store.save(state)
     state.branch_sha = "abc"
     await store.save(state)
@@ -192,27 +191,28 @@ async def test_worker_records_success_failure_and_permanent_errors(pool: Pool) -
 # ---- routing -----------------------------------------------------------------------
 
 
-def test_parse_command() -> None:
-    assert parse_command("/sf ping") == ("ping", "")
-    assert parse_command("  /sf PING hello there\nmore") == ("ping", "hello there")
-    assert parse_command("hi\n/sf ping") is None  # only the first line counts
-    assert parse_command("/sfping") is None
+def test_github_comments_and_reviews_make_no_jobs() -> None:
+    # GitHub is only for code (§2): people talk and decide in the factory.
+    assert route(comment("/sf ping")) == []
+    review = comment("").model_copy(update={"kind": EventKind.REVIEW_SUBMITTED})
+    assert route(review) == []
 
 
-def test_route_only_trusted_humans() -> None:
-    [spec] = route(comment("/sf ping"))
-    assert spec.kind == "ping" and spec.key == "ping:o/r:comment_created:1"
-    assert spec.payload["number"] == 4 and spec.payload["actor"] == "ameliohin"
-    assert route(comment("/sf ping", actor="orgmeliohin-software-factory[bot]")) == []
-    assert route(comment("/sf ping", assoc="NONE")) == []
-    assert route(comment("just a comment")) == []
-    assert route(comment("/sf unknown")) == []
+def test_a_push_to_main_is_watched() -> None:
+    push = Event(id="o/r:push:main:b", kind=EventKind.PUSH, source="poll", repo="o/r",
+                 occurred_at=datetime.now(UTC), payload={"before": "a", "after": "b"})  # fmt: skip
+    [spec] = route(push)
+    assert spec.kind == "main.watch" and spec.key == "main.watch:o/r:push:main:b"
+    assert spec.payload == {"repo": "o/r", "before": "a", "after": "b"}
 
 
 async def test_dispatch_twice_makes_one_job(pool: Pool) -> None:
     q = JobQueue(pool)
-    events = [comment("/sf ping"), comment("hello", cid=2)]
+    closed = Event(id="o/r#4:pr_closed:x", kind=EventKind.PR_CLOSED, source="poll", repo="o/r",
+                   number=4, occurred_at=datetime.now(UTC), payload={})  # fmt: skip
+    events = [closed, comment("hello", cid=2)]
     assert await dispatch(events, q) == 1
     assert await dispatch(events, q) == 0
     [job] = await q.list()
-    assert job.kind == "ping" and job.payload["comment_id"] == 1
+    assert job.kind == "pr.closed" and job.payload == {"repo": "o/r", "number": 4,
+                                                        "merged": False}  # fmt: skip

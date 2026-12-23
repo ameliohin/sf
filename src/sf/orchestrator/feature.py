@@ -1,5 +1,8 @@
 """The feature state machine (ARCHITECTURE.md §4.1) and its Postgres store.
 
+Features are the factory's own (§2): created in the UI as drafts, numbered from the
+`feature_numbers` sequence, and started from there.
+
 Transitions use optimistic concurrency: `UPDATE … WHERE state = <from>`. If two
 workers race, one wins and the other gets `TransitionConflict` and re-reads.
 """
@@ -18,6 +21,7 @@ from sf.db import Pool
 
 
 class FeatureState(StrEnum):
+    DRAFT = "draft"
     TRIAGE = "triage"
     NEEDS_INFO = "needs_info"
     SPEC_DRAFTING = "spec_drafting"
@@ -33,16 +37,13 @@ class FeatureState(StrEnum):
     CANCELLED = "cancelled"
 
     @property
-    def label(self) -> str:
-        return f"sf:state/{self.value}"
-
-    @property
     def display(self) -> str:
         return self.value.replace("_", " ")
 
 
 S = FeatureState
 _DIAGRAM: dict[FeatureState, set[FeatureState]] = {
+    S.DRAFT: {S.TRIAGE},
     S.TRIAGE: {S.NEEDS_INFO, S.SPEC_DRAFTING},
     S.NEEDS_INFO: {S.TRIAGE},
     S.SPEC_DRAFTING: {S.SPEC_REVIEW},
@@ -54,11 +55,12 @@ _DIAGRAM: dict[FeatureState, set[FeatureState]] = {
     S.IN_DELIVERY: {S.SPEC_DRAFTING, S.DECOMPOSING, S.VERIFYING},
     S.VERIFYING: {S.DECOMPOSING, S.DONE},
     S.DONE: set(),
-    S.BLOCKED_HUMAN: set(),  # resumed by /sf retry into the state it was blocked in
+    S.BLOCKED_HUMAN: set(),  # resumed by a retry into the state it was blocked in
     S.CANCELLED: set(),
 }
 TERMINAL = frozenset({S.DONE, S.CANCELLED})
-ACTIVE_STATES = [s for s in FeatureState if s not in TERMINAL]
+ACTIVE_STATES = [s for s in FeatureState if s not in TERMINAL and s != S.DRAFT]
+"""States SF works on: a draft waits for someone to start it."""
 
 
 def allowed(src: FeatureState, dst: FeatureState) -> bool:
@@ -81,6 +83,9 @@ class Feature(BaseModel):
     number: int
     title: str
     state: FeatureState
+    description: str = ""
+    created_by: str | None = None  # factory usernames
+    owner: str | None = None  # the feature_owner role (§6.2)
     started_by: str | None = None
     spec_version: int | None = None
     plan_revision: int | None = None
@@ -88,6 +93,19 @@ class Feature(BaseModel):
     data: dict[str, Any] = {}
     created_at: datetime
     updated_at: datetime
+    paused_at: datetime | None = None
+    paused_by: str | None = None
+
+    @property
+    def ref(self) -> str:
+        return f"F-{self.number}"
+
+    @property
+    def blocked_from(self) -> FeatureState | None:
+        """The state a `blocked_human` feature resumes in."""
+        if self.state != S.BLOCKED_HUMAN:
+            return None
+        return FeatureState(self.data.get("blocked_from", S.TRIAGE.value))
 
 
 class Transition(BaseModel):
@@ -110,21 +128,87 @@ class FeatureStore:
             row = await cur.fetchone()
         return Feature.model_validate(row) if row else None
 
-    async def create(
-        self, repo: str, number: int, title: str, *, actor: str | None, reason: str
-    ) -> Feature | None:
-        """Start tracking a feature in `triage`. None if it is already tracked."""
+    async def by_number(self, number: int) -> Feature | None:
+        """Feature numbers come from one sequence, so a number alone finds the feature."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM features WHERE number = %s", (number,))
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else None
+
+    async def new(
+        self, repo: str, title: str, description: str = "", *, created_by: str | None
+    ) -> Feature:
+        """A new feature in `draft`, owned by whoever created it. SF doesn't act on it
+        until it is started."""
+        title, description = title.strip(), description.strip()
+        if not title:
+            raise ValueError("a feature needs a title")
         async with self.pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
-                "INSERT INTO features (repo, number, title, state, started_by)"
-                " VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING *",
-                (repo, number, title, S.TRIAGE.value, actor),
+                "INSERT INTO features (repo, number, title, description, state, created_by,"
+                " owner) VALUES (%s, nextval('feature_numbers'), %s, %s, %s, %s, %s) RETURNING *",
+                (repo, title, description, S.DRAFT.value, created_by, created_by),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            await self._record(
+                conn, repo, row["number"], None, S.DRAFT, f"created by {created_by}", created_by
+            )
+        return Feature.model_validate(row)
+
+    async def start(self, feature: Feature, *, actor: str | None) -> Feature:
+        """`draft` → `triage`, or a cancelled or finished feature started again."""
+        if feature.state in TERMINAL:
+            return await self.restart(feature, actor=actor, reason=f"restarted by {actor}")
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "UPDATE features SET state = %s, started_by = %s, updated_at = now()"
+                " WHERE repo = %s AND number = %s AND state = %s RETURNING *",
+                (S.TRIAGE.value, actor, feature.repo, feature.number, S.DRAFT.value),
             )
             row = await cur.fetchone()
             if row is None:
-                return None
-            await self._record(conn, repo, number, None, S.TRIAGE, reason, actor)
+                raise TransitionConflict(f"F-{feature.number} is no longer a draft")
+            await self._record(
+                conn, feature.repo, feature.number, S.DRAFT, S.TRIAGE, f"started by {actor}", actor
+            )
         return Feature.model_validate(row)
+
+    async def edit(self, feature: Feature, *, title: str, description: str) -> Feature:
+        """Change the title and description. Agents read them the next time they run, so
+        this is how people refine a feature before and during planning."""
+        title, description = title.strip(), description.strip()
+        if not title:
+            raise ValueError("a feature needs a title")
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET title = %s, description = %s"
+                " WHERE repo = %s AND number = %s RETURNING *",
+                (title, description, feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
+
+    async def set_paused(self, feature: Feature, *, paused: bool, actor: str | None) -> Feature:
+        """Pause or resume (not a state change: `updated_at` keeps the state's entry time)."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET paused_at = CASE WHEN %s THEN now() END,"
+                " paused_by = CASE WHEN %s THEN %s::text END"
+                " WHERE repo = %s AND number = %s RETURNING *",
+                (paused, paused, actor, feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
+
+    async def set_owner(self, feature: Feature, owner: str) -> Feature:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET owner = %s WHERE repo = %s AND number = %s RETURNING *",
+                (owner, feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        return Feature.model_validate(row) if row else feature
 
     async def restart(self, feature: Feature, *, actor: str | None, reason: str) -> Feature:
         """A cancelled or finished feature started again goes back to `triage`."""

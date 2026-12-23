@@ -1,31 +1,42 @@
-"""Decomposer → plan PR → review → merge → task issues (roadmap 1.8-1.9)."""
+"""Decomposer → plan review in the factory → commit → tasks (roadmap 1.8-1.9, 3.5, 3.7)."""
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from sf.accounts import TeamStore, UserStore
 from sf.agents.base import AgentRequest, AgentResult, Usage
-from sf.checks.approvals import ApprovalsCheck
 from sf.checks.validate import check_plan_file
 from sf.db import Pool
-from sf.github.client import GitHubClient, Page
-from sf.github.issues import Issues
+from sf.gate.keeper import Gatekeeper
+from sf.gate.store import (
+    AccountDirectory,
+    ApprovalStore,
+    Item,
+    MergeLog,
+    ThreadStore,
+    content_hash,
+)
 from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
 from sf.models.config import Backend
 from sf.models.plan import PlannedTask
 from sf.orchestrator.feature import FeatureState, FeatureStore
+from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.planning import PlanningFlow
-from sf.orchestrator.tasks import PlanApplier, PlanLinks, TaskStore, anchor, summarize
+from sf.orchestrator.tasks import PlanApplier, TaskState, TaskStore
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftOutput, PlanDraftStore
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.pipelines.planning.spec_writer import Reply, SpecDraftStore, SpecWriter
-from sf.workspace import RepoMirror
-from tests.test_approvals import FakeRepo, Mirror
-from tests.test_planning import BASE, REPO, FakeGitHub, job
+from sf.workspace import RepoMirror, Workspace
+from tests.db_fixtures import new_feature
+from tests.test_gate import Cycle, FakeRepo, Mirror
+from tests.test_planning import REPO
 from tests.test_spec_writer import ScriptedAgent, spec
 from tests.test_spec_writer import drafting as start_drafting
 from tests.test_spec_writer import repo as repo
@@ -75,7 +86,7 @@ class PlanAgent:
 
 
 class PlanMirror(Mirror):
-    """Like the approvals fixture, but files merged to main show on main."""
+    """Like the gate fixture, but files merged to main show on main."""
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)
@@ -87,235 +98,208 @@ class PlanMirror(Mirror):
         f = self.root / path
         return f.read_text() if f.is_file() else None
 
-
-class PlanRepo(FakeRepo):
-    """Spec PR #20, then plan PR #21."""
-
-    def __init__(self, root: Path) -> None:
-        super().__init__(root)
-        self.number, self.ref = 20, "sf/spec/3-draft-1"
-
-    def pr(self) -> dict[str, Any]:
-        return super().pr() | {
-            "number": self.number,
-            "node_id": f"PR_{self.number}",
-            "head": {"sha": self.head, "ref": self.ref},
-            "merge_commit_sha": MERGE_SHA if self.merged else None,
-        }
-
-    async def open_pull(self, **kw: Any) -> dict[str, Any]:
-        if kw["head"].startswith("sf/plan/"):
-            self.number, self.ref = 21, kw["head"]
-            self.state, self.merged, self.reviews_ = "open", False, []
-            self.body = kw["body"]
-        return self.pr()
-
-    async def file(self, path: str, ref: str) -> tuple[str, str] | None:
-        f = self.root / path
-        return (f.read_text(), "blob") if f.is_file() and path.startswith("specs/") else None
+    @contextlib.asynccontextmanager
+    async def checkout(self, ref: str = "main", *, fetch: bool = True) -> AsyncIterator[Workspace]:
+        self.checked_out = ref
+        async with super().checkout(ref, fetch=fetch) as ws:
+            yield ws
 
 
-class IssueHub(FakeGitHub):
-    """FakeGitHub plus creating issues, sub-issues and dependencies."""
+class Planner(Cycle):
+    async def run(self, kind: str) -> list[dict[str, Any]]:
+        queue, results = JobQueue(self.pool), []
+        handlers = {
+            "spec.draft": self.flow.draft_spec, "plan.draft": self.flow.draft_plan,
+            "gate.check": self.flow.gate_check, "plan.apply": self.flow.apply_plan,
+            "plan.edit": self.flow.edit,
+        }  # fmt: skip
+        while claimed := await queue.claim("w", kinds=[kind]):
+            results.append(await handlers[kind](claimed))
+            await queue.complete(claimed, "w", results[-1])
+        return results
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.sub_issues: list[tuple[int, int]] = []
-        self.blocked_by: list[tuple[int, int]] = []
+    async def plan_subject(self) -> str:
+        draft = await PlanDraftStore(self.pool).latest(REPO, 3)
+        assert draft is not None
+        return content_hash(draft.markdown)
 
-    async def get_all(self, url: str, *, params: Any = None) -> list[Any]:
-        if url == f"{BASE}/issues":
-            want = (params or {}).get("labels")
-            return [
-                i for i in self.issues.values()
-                if not want or want in {lbl["name"] for lbl in i["labels"]}
-            ]  # fmt: skip
-        return await super().get_all(url, params=params)
-
-    async def post(self, url: str, json: Any) -> Any:
-        parts = url.removeprefix(BASE + "/").split("/")
-        if parts == ["issues"]:
-            number = 100 + sum(n >= 100 for n in self.issues)
-            for name in json["labels"]:
-                assert name in self.repo_labels, f"label {name} was never created"
-            self.issues[number] = {
-                "number": number, "id": 9000 + number, "title": json["title"],
-                "body": json["body"], "state": "open",
-                "labels": [{"name": n} for n in json["labels"]],
-            }  # fmt: skip
-            return self.issues[number]
-        if parts[2:] == ["sub_issues"]:
-            self.sub_issues.append((int(parts[1]), json["sub_issue_id"]))
-            return {}
-        if parts[2:] == ["dependencies", "blocked_by"]:
-            self.blocked_by.append((int(parts[1]), json["issue_id"]))
-            return {}
-        return await super().post(url, json)
-
-    async def get(self, url: str, *, params: Any = None, etag: Any = None) -> Page:
-        return await super().get(url, params=params, etag=etag)
+    async def decide_plan(self, verdict: str, body: str = "") -> None:
+        await ApprovalStore(self.pool).record(
+            Item(repo=REPO, gate="plan", feature=3), subject=await self.plan_subject(),
+            username="alexander", verdict=verdict, body=body,  # type: ignore[arg-type]
+        )  # fmt: skip
+        await JobQueue(self.pool).enqueue("gate.check", {"repo": REPO, "number": 3}, key=None)
 
 
 @pytest.fixture
-def gh() -> IssueHub:
-    return IssueHub()
-
-
-async def run_jobs(flow: PlanningFlow, pool: Pool, kind: str) -> list[dict[str, Any]]:
-    queue, results = JobQueue(pool), []
-    handlers = {
-        "spec.draft": flow.draft_spec, "spec.pr": flow.open_spec_pr,
-        "plan.draft": flow.draft_plan, "plan.pr": flow.open_plan_pr,
-        "pr.review": flow.pr_review, "pr.closed": flow.pr_closed, "plan.apply": flow.apply_plan,
-    }  # fmt: skip
-    while claimed := await queue.claim("w", kinds=[kind]):
-        results.append(await handlers[kind](claimed))
-        await queue.complete(claimed, "w", results[-1])
-    return results
-
-
-def closed(number: int, merged: bool = True) -> Any:
-    return job("pr.closed", number).model_copy(
-        update={"payload": {"repo": REPO, "number": number, "merged": merged}}
-    )
-
-
-@pytest.fixture
-async def decomposing(
-    pool: Pool, gh: IssueHub, repo: Path
-) -> tuple[PlanningFlow, PlanRepo, PlanAgent, PlanMirror]:
-    """Spec PR approved and merged: the feature is in `decomposing`."""
-    fake, mirror = PlanRepo(repo), PlanMirror(repo)
+async def decomposing(pool: Pool, repo: Path) -> tuple[Planner, PlanAgent, PlanMirror]:
+    """The spec is approved and committed: the feature is in `decomposing`."""
+    await UserStore(pool).create("alexander", "correct horse battery")
+    fake, mirror = FakeRepo(), PlanMirror(repo)
     mirrors = cast(dict[str, RepoMirror], {REPO: mirror})
     agent = PlanAgent()
     drafts, plan_drafts = SpecDraftStore(pool), PlanDraftStore(pool)
+    gatekeeper = Gatekeeper(
+        lambda r: cast(Repo, fake), ApprovalStore(pool), MergeLog(pool),
+        directory=lambda: AccountDirectory(UserStore(pool), TeamStore(pool)),
+    )  # fmt: skip
     flow = PlanningFlow(
-        FeatureStore(pool), JobQueue(pool), lambda r: Issues(cast(GitHubClient, gh), r),
+        FeatureStore(pool), JobQueue(pool), NoteStore(pool),
         writer=SpecWriter(ScriptedAgent(spec()), mirrors, drafts), drafts=drafts,
-        repos=lambda r: cast(Repo, fake),
-        approvals=ApprovalsCheck(lambda r: cast(Repo, fake), mirrors),
+        repos=lambda r: cast(Repo, fake), gatekeeper=gatekeeper, threads=ThreadStore(pool),
         decomposer=Decomposer(agent, mirrors, plan_drafts), plan_drafts=plan_drafts,
         tasks=TaskStore(pool),
     )  # fmt: skip
-    await start_drafting(flow, gh)
-    await run_jobs(flow, pool, "spec.draft")
-    await run_jobs(flow, pool, "spec.pr")
-    fake.submit(1, "APPROVED")
-    fake.state, fake.merged = "closed", True
-    assert (await flow.pr_closed(closed(20)))["state"] == "decomposing"
+    await start_drafting(flow, pool)
+    planner = Planner(pool, flow, fake, cast(ScriptedAgent, agent))
+    await planner.run("spec.draft")
+    await planner.decide("approve")
+    await planner.run("gate.check")
+    assert (await planner.feature()).state == S.DECOMPOSING
     mirror.on_main.add(SPEC_PATH)
-    return flow, fake, agent, mirror
+    (repo / SPEC_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (repo / SPEC_PATH).write_text(fake.branch[SPEC_PATH])
+    return planner, agent, mirror
 
 
 async def test_full_plan_cycle(
-    decomposing: tuple[PlanningFlow, PlanRepo, PlanAgent, PlanMirror], pool: Pool, gh: IssueHub
+    decomposing: tuple[Planner, PlanAgent, PlanMirror], pool: Pool
 ) -> None:
-    flow, fake, agent, mirror = decomposing
-    store = FeatureStore(pool)
-    assert any("decomposer splits it into tasks" in c["body"] for c in gh.comments[3])
+    planner, agent, mirror = decomposing
+    fake, store, notes = planner.fake, FeatureStore(pool), NoteStore(pool)
+    plan_item = Item(repo=REPO, gate="plan", feature=3)
+
+    async def last_note() -> str:
+        return (await notes.for_feature(REPO, 3))[-1].body
+
+    assert "decomposer splits it into tasks" in await last_note()
 
     # 1. Draft: the first plan is invalid (AC-9 doesn't exist), the retry fixes it.
     bad = [task("T1", "packages/notes-core", implements=["AC-9"])]
     agent.plans += [bad, GOOD]
-    [drafted] = await run_jobs(flow, pool, "plan.draft")
+    [drafted] = await planner.run("plan.draft")
     assert drafted["valid"] and drafted["state"] == "plan_review"
     first, retry = agent.requests[0].prompt, agent.requests[1].prompt
     assert "### AC-1: Filter by two tags" in first and "repo graph" in first.lower()
     assert "not an active AC" in retry and "plan.coverage" in retry
     assert mirror.checked_out == MERGE_SHA  # planned from the commit that merged the spec
 
-    # 2. Plan PR: SF renders plan.md, pinned to the merged spec.
-    [opened] = await run_jobs(flow, pool, "plan.pr")
-    assert opened["state"] == "plan_approval" and opened["pr"] == 21
-    plan = parse_plan((fake.root / PLAN_PATH).read_text())
+    # 2. Review in the factory: SF rendered plan.md, pinned to the merged spec.
+    feature = await store.get(REPO, 3)
+    assert feature and feature.state == S.PLAN_APPROVAL
+    draft = await PlanDraftStore(pool).latest(REPO, 3)
+    assert draft is not None
+    plan = parse_plan(draft.markdown)
     assert plan.spec_sha == MERGE_SHA[:12] and plan.revision == 1
     assert [t.key for t in plan.tasks] == ["T1", "T2"]
-    assert "| T2 | code | apps/notes-cli | AC-1 | T1 | S |" in fake.body
-    assert any("plan (rev 1) is ready for review in #21" in c["body"] for c in gh.comments[3])
-    feature = await store.get(REPO, 3)
-    assert feature and "draft rev 1 in #21" in gh.issues[3]["body"]
+    assert "plan rev 1 is ready for review" in await last_note()
 
-    # 3. The plan gate (tech owners), pending until approved.
-    *_, pending = await run_jobs(flow, pool, "pr.review")  # the spec stage left one too
+    # 3. The plan gate (tech owners), waiting until approved.
+    [pending] = await planner.run("gate.check")
     assert pending["approved"] is False and pending["waiting"] == ["tech_owners (any)"]
 
-    # 4. Changes requested: the decomposer revises the plan on the same PR.
-    fake.submit(
-        8, "CHANGES_REQUESTED",
-        comments=[{"id": 80, "body": "T2 needs a test for no matches.", "path": PLAN_PATH}],
+    # 4. Changes requested with a thread: the decomposer revises the plan.
+    root = await ThreadStore(pool).comment(
+        plan_item, "T2 needs a test for no matches.", subject=await planner.plan_subject(),
+        author="alexander", anchor="T2",
     )  # fmt: skip
-    result = await flow.pr_review(job("pr.review", 21))
+    await planner.decide_plan("request_changes")
+    [result] = await planner.run("gate.check")
     assert result["state"] == "decomposing" and result["revision_round"] == 1
     revised = [GOOD[0], GOOD[1].model_copy(update={"tests": ["no-match test", "two-tag test"]})]
     agent.plans.append(revised)
-    agent.replies = [(80, "Added a no-match test to T2.")]
-    [redrafted] = await run_jobs(flow, pool, "plan.draft")
+    agent.replies = [(root.id, "Added a no-match test to T2.")]
+    [redrafted] = await planner.run("plan.draft")
     assert redrafted["valid"]
-    assert "This is a revision" in agent.requests[-1].prompt
-    assert mirror.checked_out == "refs/heads/sf/plan/3-draft-1"
-    [pushed] = await run_jobs(flow, pool, "plan.pr")
-    assert pushed == {"state": "plan_approval", "pr": 21, "revised": True}
-    assert fake.last_message.startswith("Revise plan for #3 after review (round 1)")
-    assert [cid for cid, _ in fake.replies] == [80]
-    assert "no-match test" in (fake.root / PLAN_PATH).read_text()
+    prompt = agent.requests[-1].prompt
+    assert "This is a revision" in prompt and "T2 needs a test for no matches." in prompt
+    assert mirror.checked_out == MERGE_SHA
+    [thread] = await ThreadStore(pool).open_threads(plan_item)
+    assert [r.body for r in thread.replies] == ["Added a no-match test to T2."]
+    assert fake.branch_name == "sf/spec-3"  # no plan commit before approval
 
-    # 5. Approve and merge: in delivery, then one issue per task.
-    fake.submit(9, "APPROVED")
-    assert (await flow.pr_review(job("pr.review", 21)))["approved"]
-    fake.state, fake.merged = "closed", True
-    merged = await flow.pr_closed(closed(21))
-    assert merged == {"state": "in_delivery", "approvers": ["ameliohin"]}
+    # 5. Approve: SF commits plan.md and merges, then one task row per planned task.
+    await planner.decide_plan("approve")
+    checks = await planner.run("gate.check")
+    [merged] = [c for c in checks if "approvers" in c]
+    assert merged["state"] == "in_delivery" and merged["approvers"] == ["alexander"]
+    assert fake.branch_name == "sf/plan-3" and "no-match test" in fake.branch[PLAN_PATH]
     feature = await store.get(REPO, 3)
     assert feature and feature.plan_revision == 1 and feature.data["review_rounds"] == 0
 
-    [applied] = await run_jobs(flow, pool, "plan.apply")
-    assert applied["tasks"] == {"T1": 100, "T2": 101}
-    t1, t2 = gh.issues[100], gh.issues[101]
-    assert t1["title"] == "#3 T1: Filter by all tags in the core"
-    assert gh.labels_of(100) == ["sf:state/ready", "sf:task"]
-    assert gh.labels_of(101) == ["sf:state/blocked", "sf:task"]
-    assert "**Depends on:** #100" in t2["body"] and "Part of #3" in t2["body"]
-    assert f"blob/{MERGE_SHA}/{SPEC_PATH}#ac-1-filter-by-two-tags" in t1["body"]
-    assert "<!-- sf:task feature=3 key=T2 -->" in t2["body"]
-    assert gh.sub_issues == [(3, 9100), (3, 9101)]
-    assert gh.blocked_by == [(101, 9100)]
-    assert any("Its tasks are open as sub-issues" in c["body"] for c in gh.comments[3])
-    assert "**Tasks:** 0/2 done · ready: #100 · blocked: #101" in gh.issues[3]["body"]
-    assert gh.labels_of(3) == ["sf:feature", "sf:state/in_delivery"]
+    [applied] = await planner.run("plan.apply")
+    assert applied == {"state": "in_delivery", "tasks": ["T1", "T2"]}
+    t1, t2 = await TaskStore(pool).for_feature(REPO, 3)
+    assert (t1.ref, t1.title, t1.state) == (
+        "F-3/T1",
+        "Filter by all tags in the core",
+        TaskState.READY,
+    )
+    assert (t2.key, t2.state, t2.plan_revision) == ("T2", TaskState.BLOCKED, 1)
+    listed = await last_note()
+    assert "Plan rev 1 is approved" in listed
+    assert "| T2 | Accept repeated --tag flags | T1 | blocked |" in listed
 
     # Applying again changes nothing.
-    feature = await store.get(REPO, 3)
-    assert feature is not None
-    await flow.advance(feature)
-    assert await run_jobs(flow, pool, "plan.apply") == []
+    await planner.flow.advance(feature)
+    assert await planner.run("plan.apply") == []
 
 
-async def test_apply_finds_issues_an_interrupted_run_created(pool: Pool, gh: IssueHub) -> None:
-    await FeatureStore(pool).create(REPO, 3, "Feature 3", actor="ameliohin", reason="t")
-    gh.issue(3)
-    issues = Issues(cast(GitHubClient, gh), REPO)
+def edit(base: int, markdown: str) -> dict[str, Any]:
+    return {"repo": REPO, "number": 3, "kind": "plan", "base": base, "actor": "alexander",
+            "markdown": markdown}  # fmt: skip
+
+
+async def test_a_persons_plan_edit_is_validated(
+    decomposing: tuple[Planner, PlanAgent, PlanMirror], pool: Pool
+) -> None:
+    planner, agent, _ = decomposing
+    agent.plans.append(GOOD)
+    await planner.run("plan.draft")
+    base = await PlanDraftStore(pool).latest(REPO, 3)
+    assert base is not None
+    queue = JobQueue(pool)
+    edited = base.markdown.replace("Filter by all tags in the core", "Filter by every tag")
+    await queue.enqueue("plan.edit", edit(base.id, edited), key=None)
+    [ok] = await planner.run("plan.edit")
+    assert ok["valid"] is True
+    draft = await PlanDraftStore(pool).latest(REPO, 3)
+    assert draft and draft.author == "alexander" and "Filter by every tag" in draft.markdown
+    broken = draft.markdown.replace("AC-1", "AC-9")
+    await queue.enqueue("plan.edit", edit(draft.id, broken), key=None)
+    [bad] = await planner.run("plan.edit")
+    assert bad["valid"] is False
+
+
+async def test_a_new_plan_revision_keeps_progress_and_cancels_dropped_tasks(pool: Pool) -> None:
     from sf.models.plan import TaskPlan
-    from sf.models.spec import parse_spec
 
-    plan = TaskPlan(feature=3, title="X", spec_version=1, spec_sha="abcdef123456", revision=1,
-                    tasks=GOOD)  # fmt: skip
-    links = PlanLinks(repo=REPO, spec_path=SPEC_PATH, spec_sha="a" * 40, plan_path=PLAN_PATH,
-                      plan_sha="b" * 40, plan_pr=21)  # fmt: skip
-    applier = PlanApplier(TaskStore(pool))
-    first = await applier.apply(issues, gh.issues[3], plan, parse_spec(spec()), links)
-    assert [t.issue_number for t in first] == [100, 101]
+    await new_feature(pool, 3)
+    store = TaskStore(pool)
+    applier = PlanApplier(store)
 
-    # The DB rows are lost (crash before recording): the body markers find the issues.
-    async with pool.connection() as conn:
-        await conn.execute("DELETE FROM tasks")
-    again = await applier.apply(issues, gh.issues[3], plan, parse_spec(spec()), links)
-    assert [t.issue_number for t in again] == [100, 101] and len(gh.issues) == 3
-    assert summarize(again) == "0/2 done · ready: #100 · blocked: #101"
+    def plan(revision: int, tasks: list[PlannedTask]) -> TaskPlan:
+        return TaskPlan(feature=3, title="X", spec_version=1, spec_sha="abcdef123456",
+                        revision=revision, tasks=tasks)  # fmt: skip
 
+    def states(tasks: list[Any]) -> list[tuple[str, TaskState, int]]:
+        return sorted((t.key, t.state, t.plan_revision) for t in tasks)
 
-def test_anchor_matches_github() -> None:
-    assert anchor("AC-1: Filter by two tags") == "ac-1-filter-by-two-tags"
-    assert anchor("T2: Accept repeated `--tag` flags") == "t2-accept-repeated---tag-flags"
+    first = await applier.apply(REPO, 3, plan(1, GOOD))
+    assert states(first) == [("T1", TaskState.READY, 1), ("T2", TaskState.BLOCKED, 1)]
+    assert states(await applier.apply(REPO, 3, plan(1, GOOD))) == states(first)  # a repeat
+
+    t1 = await store.get(REPO, 3, "T1")
+    assert t1 is not None
+    await store.move(t1, TaskState.IN_PROGRESS)
+    t3 = task("T3", "apps/notes-cli", title="Document the flag", depends_on=["T1"])
+    dropped = GOOD[1].model_copy(update={"status": "cancelled"})
+    second = await applier.apply(REPO, 3, plan(2, [GOOD[0], dropped, t3]))
+    assert states(second) == [
+        ("T1", TaskState.IN_PROGRESS, 2),  # work in flight is kept
+        ("T2", TaskState.CANCELLED, 2),
+        ("T3", TaskState.BLOCKED, 2),
+    ]
 
 
 def test_sf_validate_checks_plans_against_the_merged_spec() -> None:

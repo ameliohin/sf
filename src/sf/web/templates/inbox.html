@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Inbox · Software Factory{% endblock %}
+{% block content %}
+<div class="heading">
+  <h1>Inbox</h1>
+  {% if can_create %}<a class="button" href="/features/new">New feature</a>{% endif %}
+</div>
+{% if digest %}
+<section class="card digest" aria-labelledby="digest-h">
+  <h2 id="digest-h">{{ digest.title }}</h2>
+  <div class="prose small">{{ digest.body|markdown }}</div>
+  <p class="small"><a href="/notifications/{{ digest.id }}">Mark as read</a> · <span class="muted">{{ digest.created_at|when }}</span></p>
+</section>
+{% endif %}
+{% set kinds = {"admin": "Admin", "question": "Question", "blocked": "Stopped", "review": "Review", "task": "Task", "paused": "Paused", "draft": "Draft"} %}
+{% if items %}
+<ul class="inbox">
+  {% for i in items %}
+  <li class="item item-{{ i.kind }}">
+    <div class="item-head">
+      <span class="tag kind">{{ kinds[i.kind] }}</span>
+      <a href="{{ i.url }}"><span class="id">{{ i.ref }}</span> {{ i.title }}</a>
+      <span class="muted since">{{ i.since|when }}</span>
+    </div>
+    <div class="what">{{ i.what }}</div>
+    {% if i.detail %}
+    <details class="detail"><summary>What the factory said</summary><div class="prose">{{ i.detail|markdown }}</div></details>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="empty">Nothing is waiting on you. <a href="/board">See the board.</a></p>
+{% endif %}
+{% endblock %}

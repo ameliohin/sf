@@ -4,19 +4,17 @@ import contextlib
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import pytest
 
 from sf.agents.base import AgentRequest, AgentResult, ToolPolicy, Usage
 from sf.db import Pool
-from sf.github.client import GitHubClient
-from sf.github.issues import Issues
 from sf.jobs.queue import JobQueue
 from sf.models.config import AgentRole, Backend
 from sf.orchestrator.feature import FeatureState, FeatureStore
+from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.planning import PlanningFlow
-from sf.orchestrator.router import route
 from sf.pipelines.planning.spec_writer import (
     Reply,
     SpecDraftOutput,
@@ -26,15 +24,11 @@ from sf.pipelines.planning.spec_writer import (
     slugify,
 )
 from sf.workspace import RepoMirror, Workspace
-from tests.test_planning import REPO, FakeGitHub, event, job
+from tests.db_fixtures import new_feature
+from tests.test_planning import REPO, job
 
 S = FeatureState
 PACKAGES = {"packages/notes-core", "apps/notes-cli"}
-
-
-@pytest.fixture
-def gh() -> FakeGitHub:
-    return FakeGitHub()
 
 
 def spec(*, feature: int = 3, version: int = 1, acs: str | None = None, questions: str = "") -> str:
@@ -144,48 +138,44 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def make_flow(pool: Pool, gh: FakeGitHub, repo: Path, agent: ScriptedAgent) -> PlanningFlow:
+def make_flow(pool: Pool, repo: Path, agent: ScriptedAgent) -> PlanningFlow:
     drafts = SpecDraftStore(pool)
     mirrors = cast(dict[str, RepoMirror], {REPO: FakeMirror(repo)})
     return PlanningFlow(
         FeatureStore(pool),
         JobQueue(pool),
-        lambda r: Issues(cast(GitHubClient, gh), r),
+        NoteStore(pool),
         writer=SpecWriter(agent, mirrors, drafts),
         drafts=drafts,
     )
 
 
-async def drafting(flow: PlanningFlow, gh: FakeGitHub) -> None:
-    gh.issue(
+async def drafting(flow: PlanningFlow, pool: Pool) -> None:
+    await new_feature(
+        pool,
         3,
-        title="Filter notes by several tags in the CLI",
-        body="Let `notes list` take several tags.\n\n<!-- sf:status -->\nold\n<!-- /sf:status -->",
+        "Filter notes by several tags in the CLI",
+        "Let `notes list` take several tags. AND, not OR.",
+        started=False,
     )
-    gh.comments[3] = [
-        {"id": 1, "user": {"login": "ameliohin", "type": "User"}, "body": "AND, not OR."},
-        {"id": 2, "user": {"login": "ameliohin", "type": "User"}, "body": "/sf start"},
-        {"id": 3, "user": {"login": "sf[bot]", "type": "Bot"}, "body": "pong"},
-    ]
-    await flow.start(job("feature.start", 3, via="command", actor="ameliohin"))
+    await flow.start(job("feature.start", 3))
 
 
 async def test_writer_retries_with_the_problems_then_moves_to_review(
-    pool: Pool, gh: FakeGitHub, repo: Path
+    pool: Pool, repo: Path
 ) -> None:
     agent = ScriptedAgent(spec(acs="### AC-1: Vague\nIt works.\n"), spec())
-    flow = make_flow(pool, gh, repo, agent)
-    await drafting(flow, gh)
+    flow = make_flow(pool, repo, agent)
+    await drafting(flow, pool)
 
     result = await flow.draft_spec(job("spec.draft", 3))
     assert result["state"] == "spec_review" and result["valid"] and result["cost_usd"] == 0.5
 
     first, second = agent.requests
     assert first.role == AgentRole.SPEC_WRITER and first.tools == ToolPolicy.READ_ONLY
-    assert "Let `notes list` take several tags." in first.prompt
-    assert "sf:status" not in first.prompt  # our status block is not part of the request
-    assert '<comment author="ameliohin">\nAND, not OR.' in first.prompt
-    assert "/sf start" not in first.prompt and "pong" not in first.prompt
+    assert '<feature title="Filter notes by several tags in the CLI">' in first.prompt
+    assert "Let `notes list` take several tags. AND, not OR." in first.prompt
+    assert "feature F-3" in first.prompt and "issue" not in first.prompt.lower().split("## ")[0]
     assert "| `apps/notes-cli` | notes-cli | `packages/notes-core` |" in first.prompt
     assert "specs/3-filter-notes-by-several-tags-in-the-cli/spec.md" in first.prompt
     assert "previous draft failed" not in first.prompt
@@ -197,72 +187,54 @@ async def test_writer_retries_with_the_problems_then_moves_to_review(
     draft = await SpecDraftStore(pool).latest(REPO, 3)
     assert draft and draft.valid and draft.attempts == 2 and draft.base_sha.startswith("abc123")
     assert feature.data["spec_draft"] == {"id": draft.id, "version": 1, "path": draft.path}
-    body = gh.issues[3]["body"]
-    assert "**State:** spec review" in body and "draft v1" in body
-    assert "spec v1 drafted (2 attempts, $0.50)" in body
-    assert gh.labels_of(3) == ["sf:feature", "sf:state/spec_review"]
+    assert feature.state == S.SPEC_REVIEW
+    history = await FeatureStore(pool).history(REPO, 3)
+    assert history[-1].reason == "spec v1 drafted (2 attempts, $0.50)"
 
     # The job retried (say, the worker died after the transition): nothing runs again.
     assert await flow.draft_spec(job("spec.draft", 3)) == {"ignored": "not drafting (spec_review)"}
     assert len(agent.requests) == 2
 
 
-async def test_a_retried_job_reuses_its_stored_draft(
-    pool: Pool, gh: FakeGitHub, repo: Path
-) -> None:
+async def test_a_retried_job_reuses_its_stored_draft(pool: Pool, repo: Path) -> None:
     agent = ScriptedAgent(spec())
-    flow = make_flow(pool, gh, repo, agent)
-    await drafting(flow, gh)
-    feature = await FeatureStore(pool).get(REPO, 3)
-    assert feature
+    flow = make_flow(pool, repo, agent)
+    await drafting(flow, pool)
+    request = {"number": 3, "title": "Filter notes by several tags in the CLI", "body": "x"}
     # The first try stored its draft and then died before the transition.
     await SpecWriter(agent, flow.writer.mirrors, SpecDraftStore(pool)).write(  # type: ignore[union-attr]
-        1, REPO, gh.issues[3], []
+        1, REPO, request, []
     )
     result = await flow.draft_spec(job("spec.draft", 3))
     assert result["state"] == "spec_review" and len(agent.requests) == 1
 
 
-async def test_open_questions_ask_a_human_and_retry_resumes(
-    pool: Pool, gh: FakeGitHub, repo: Path
-) -> None:
+async def test_open_questions_ask_a_human_and_retry_resumes(pool: Pool, repo: Path) -> None:
     unsure = spec(questions="- Should tags match case-insensitively?\n")
     agent = ScriptedAgent(unsure, unsure, unsure, spec())
-    flow = make_flow(pool, gh, repo, agent)
-    await drafting(flow, gh)
+    flow = make_flow(pool, repo, agent)
+    await drafting(flow, pool)
 
     result = await flow.draft_spec(job("spec.draft", 3))
     assert result["state"] == "blocked_human" and not result["valid"]
-    assert gh.labels_of(3) == ["sf:feature", "sf:human", "sf:state/blocked_human"]
-    asked = gh.comments[3][-1]["body"]
-    assert "needs answers" in asked and "Should tags match case-insensitively?" in asked
-    assert "`/sf retry`" in asked
+    [asked] = await NoteStore(pool).for_feature(REPO, 3)
+    assert asked.kind == "question" and "needs answers" in asked.body
+    assert "Should tags match case-insensitively?" in asked.body and "**Retry**" in asked.body
 
-    # The same job again doesn't comment twice.
+    # The same job again doesn't ask twice.
     await flow.draft_spec(job("spec.draft", 3))
-    assert sum("needs answers" in c["body"] for c in gh.comments[3]) == 1
+    assert len(await NoteStore(pool).for_feature(REPO, 3)) == 1
 
-    [spec_job] = route(event_for_retry())
-    assert spec_job.kind == "feature.retry"
-    assert await flow.retry(job("feature.retry", 3, actor="ameliohin")) == {
-        "state": "spec_drafting"
-    }
+    assert await flow.retry(job("feature.retry", 3)) == {"state": "spec_drafting"}
     drafts = [j for j in await JobQueue(pool).list() if j.kind == "spec.draft"]
     assert len(drafts) == 2  # a fresh draft job for the resumed state
-    assert gh.labels_of(3) == ["sf:feature", "sf:state/spec_drafting"]
 
 
-def event_for_retry() -> Any:
-    from sf.events.models import EventKind
-
-    return event(EventKind.COMMENT_CREATED, body="/sf retry")
-
-
-async def test_an_existing_spec_is_amended(pool: Pool, gh: FakeGitHub, repo: Path) -> None:
+async def test_an_existing_spec_is_amended(pool: Pool, repo: Path) -> None:
     write(repo, "specs/3-tags/spec.md", spec().replace("status: draft", "status: approved"))
     agent = ScriptedAgent(spec(version=2))
-    flow = make_flow(pool, gh, repo, agent)
-    await drafting(flow, gh)
+    flow = make_flow(pool, repo, agent)
+    await drafting(flow, pool)
     result = await flow.draft_spec(job("spec.draft", 3))
     assert result["valid"]
     [request] = agent.requests

@@ -1,0 +1,87 @@
+{# Checks, the diff with its line threads, all threads and the decisions on a pull request.
+   Needs: base (the screen's URL), head, snapshot, files, by_anchor, threads, line_anchors,
+   approvals. #}
+{% if snapshot and snapshot.checks %}
+<section aria-labelledby="ci-h">
+  <h2 id="ci-h">Checks</h2>
+  <ul class="checks small">
+    {% for c in snapshot.checks %}
+    <li class="check-{{ c.conclusion or c.status }}">{% if c.url %}<a href="{{ c.url }}">{{ c.name }}</a>{% else %}{{ c.name }}{% endif %}: {{ c.conclusion or c.status }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section aria-labelledby="files-h">
+  <h2 id="files-h">Changes{% if files %} ({{ files|length }} file{{ "s" if files|length > 1 }}){% endif %}</h2>
+  {% if not snapshot %}<p class="muted">No snapshot of the head commit yet: it is taken when the factory checks the pull request.</p>{% endif %}
+  {% for f, lines in files %}
+  <details class="card file" open>
+    <summary><code>{{ f.filename }}</code> <span class="muted small">+{{ f.additions or 0 }} −{{ f.deletions or 0 }}{% if f.previous_filename %} · renamed from {{ f.previous_filename }}{% endif %}</span></summary>
+    {% if lines %}
+    <table class="patch">
+      {% for ln in lines %}
+      <tr class="p-{{ ln.kind }}" id="{{ (f.filename ~ ':' ~ ln.new)|anchor_id if ln.new else '' }}">
+        <td class="ln">{{ ln.old or "" }}</td><td class="ln">{{ ln.new or "" }}</td>
+        <td class="code"><pre>{{ ln.text }}</pre></td>
+      </tr>
+      {% for t in by_anchor.get(f.filename ~ ":" ~ ln.new, []) if ln.new %}
+      <tr class="inline-thread"><td colspan="3">
+        <div class="thread{% if not t.open %} resolved{% endif %}">
+          {% for c in [t.root] + t.replies %}<div class="comment"><strong>{{ c.author or "code reviewer" }}</strong> <span class="muted small">{{ c.created_at|when }}{% if c.subject and c.subject != head %} · on {{ c.subject[:7] }}{% endif %}</span><div class="prose">{{ c.body|markdown }}</div></div>{% endfor %}
+          <a class="small" href="#t{{ t.root.id }}">Reply or resolve</a>
+        </div>
+      </td></tr>
+      {% endfor %}
+      {% endfor %}
+    </table>
+    {% else %}<p class="muted small">No textual diff (binary, or too large for GitHub to show).</p>{% endif %}
+  </details>
+  {% endfor %}
+</section>
+
+<section id="threads" aria-labelledby="threads-h">
+  <h2 id="threads-h">Threads</h2>
+  <form method="post" action="{{ base }}/comment" class="stack card">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>On <input name="anchor" list="lines" placeholder="the whole change, or path:line"></label>
+    <datalist id="lines">{% for a in line_anchors %}<option value="{{ a }}">{% endfor %}</datalist>
+    <label class="sr-only" for="thread-body">Comment</label>
+    <textarea id="thread-body" name="body" rows="3" required placeholder="Start a thread.{% if task is defined %} Open threads go to the coder with your next change request.{% endif %}"></textarea>
+    <div class="row"><button type="submit" class="secondary">Comment</button></div>
+  </form>
+  {% if not threads %}<p class="muted">No threads yet.</p>{% endif %}
+  {% for t in threads|sort(attribute="open", reverse=True) %}
+  <div class="thread{% if not t.open %} resolved{% endif %}" id="t{{ t.root.id }}">
+    <div class="meta small">{% if t.root.anchor %}<a href="#{{ t.root.anchor|anchor_id }}">{{ t.root.anchor }}</a> · {% endif %}{% if not t.open %}resolved by {{ t.root.resolved_by }}{% endif %}</div>
+    {% for c in [t.root] + t.replies %}
+    <div class="comment"><strong>{{ c.author or "code reviewer" }}</strong> <span class="muted small">{{ c.created_at|when }}</span><div class="prose">{{ c.body|markdown }}</div></div>
+    {% endfor %}
+    <div class="row small">
+      <details><summary>Reply</summary>
+        <form method="post" action="{{ base }}/comment" class="stack">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="parent" value="{{ t.root.id }}">
+          <input type="hidden" name="anchor" value="{{ t.root.anchor }}">
+          <textarea name="body" rows="2" required aria-label="Reply"></textarea>
+          <div class="row"><button type="submit" class="secondary">Reply</button></div>
+        </form>
+      </details>
+      <form method="post" action="{{ base }}/resolve" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="thread" value="{{ t.root.id }}">
+        {% if not t.open %}<input type="hidden" name="reopen" value="1">{% endif %}
+        <button type="submit" class="link">{{ "Resolve" if t.open else "Reopen" }}</button>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+
+  <h2>Decisions</h2>
+  {% if not approvals %}<p class="muted">None yet.</p>{% endif %}
+  <ol class="steps small">
+    {% for a in approvals|reverse %}
+    <li><strong>{{ "code reviewer" if a.username == "sf:code_reviewer" else a.username }}</strong> {{ {"approve": "approved", "request_changes": "requested changes on", "withdraw": "withdrew from"}[a.verdict] }} <code>{{ a.subject[:7] }}</code>{% if a.subject != head %} <span class="muted">(an older commit)</span>{% endif %} <span class="muted">{{ a.created_at|when }}</span>{% if a.body and a.username != "sf:code_reviewer" %}<div class="prose">{{ a.body|markdown }}</div>{% endif %}</li>
+    {% endfor %}
+  </ol>
+</section>

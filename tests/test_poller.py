@@ -23,10 +23,7 @@ class FakeGitHub:
     """Serves the current state of a repo with ETags, like the REST API does."""
 
     def __init__(self) -> None:
-        self.issues: dict[int, dict[str, Any]] = {}
-        self.comments: list[dict[str, Any]] = []
-        self.review_comments: list[dict[str, Any]] = []
-        self.reviews: dict[int, list[dict[str, Any]]] = {}
+        self.issues: dict[int, dict[str, Any]] = {}  # pull requests, as the issues API had them
         self.sha = "sha0"
         self.check_runs: dict[str, list[dict[str, Any]]] = {}  # head sha → runs
         self.deployments: list[dict[str, Any]] = []  # newest first, with their "statuses"
@@ -35,7 +32,7 @@ class FakeGitHub:
         self.rate_limit = None
 
     # data helpers
-    def issue(self, number: int, minutes: int, *, pr: bool = False, **fields: Any) -> None:
+    def issue(self, number: int, minutes: int, *, pr: bool = True, **fields: Any) -> None:
         item = self.issues.get(number) or {
             "id": 1000 + number,
             "number": number,
@@ -54,20 +51,6 @@ class FakeGitHub:
             item["pull_request"]["merged_at"] = fields.pop("merged_at")
         item.update(fields, updated_at=iso(minutes))
         self.issues[number] = item
-
-    def comment(self, cid: int, number: int, minutes: int, body: str, created: int | None = None):
-        self.comments = [c for c in self.comments if c["id"] != cid]
-        self.comments.append(
-            {
-                "id": cid,
-                "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
-                "body": body,
-                "user": {"login": "ameliohin"},
-                "author_association": "OWNER",
-                "created_at": iso(minutes if created is None else created),
-                "updated_at": iso(minutes),
-            }
-        )
 
     # GitHubClient surface used by the poller
     async def get(
@@ -89,15 +72,6 @@ class FakeGitHub:
             return sorted(items, key=lambda i: i["updated_at"], reverse=True)
 
         base = f"/repos/{REPO}"
-        if url == f"{base}/issues":
-            items = list(self.issues.values())
-            if params.get("state") == "open":
-                items = [i for i in items if i["state"] == "open"]
-            return newest(items)
-        if url == f"{base}/issues/comments":
-            return newest(self.comments)
-        if url == f"{base}/pulls/comments":
-            return newest(self.review_comments)
         if url == f"{base}/branches/main":
             return {
                 "commit": {
@@ -109,20 +83,17 @@ class FakeGitHub:
                     },
                 }
             }
-        if url == f"{base}/pulls":
+        if url == f"{base}/pulls":  # the pulls API: merged_at at the top, head and base
+            items = [i for i in self.issues.values() if "pull_request" in i]
+            if params.get("state") == "open":
+                items = [i for i in items if i["state"] == "open"]
             return [
-                {
-                    "number": i["number"],
-                    "head": {"sha": i.get("head_sha", "h0"), "ref": f"branch-{i['number']}"},
-                    "base": {"ref": "main"},
-                    "user": i["user"],
-                    "updated_at": i["updated_at"],
-                }
-                for i in newest(list(self.issues.values()))
-                if "pull_request" in i and i["state"] == "open"
-            ]
-        if url.startswith(f"{base}/pulls/") and url.endswith("/reviews"):
-            return self.reviews.get(int(url.split("/")[-2]), [])
+                {k: v for k, v in i.items() if k not in ("pull_request", "head_sha")}
+                | {"merged_at": i["pull_request"]["merged_at"],
+                   "head": {"sha": i.get("head_sha", "h0"), "ref": f"branch-{i['number']}"},
+                   "base": {"ref": "main"}}
+                for i in newest(items)
+            ]  # fmt: skip
         if url.startswith(f"{base}/commits/") and url.endswith("/check-runs"):
             return {"check_runs": self.check_runs.get(url.split("/")[-2], [])}
         if url == f"{base}/deployments":
@@ -151,68 +122,52 @@ def kinds(events: list[Any]) -> list[tuple[EventKind, int | None, str | None]]:
     return [(e.kind, e.number, e.payload.get("label") or e.payload.get("state")) for e in events]
 
 
+def changes(events: list[Any]) -> list[tuple[EventKind, int | None, str | None]]:
+    """Like `kinds`, without the head-commit events every new PR also gets."""
+    return [k for k, e in zip(kinds(events), events, strict=True)
+            if e.kind != EventKind.PR_SYNCHRONIZED]  # fmt: skip
+
+
 async def test_baseline_emits_nothing_and_quiet_cycle_costs_nothing() -> None:
     fake = FakeGitHub()
-    fake.issue(1, 0, labels=["sf:feature"])
-    fake.issue(2, 1, pr=True)
-    fake.comment(10, 1, 2, "hello")
+    fake.issue(1, 0, state="closed")
+    fake.issue(2, 1)
     poller = await baseline(fake)
     assert poller.state.open_prs() == [2]
 
     counted = fake.counted
     assert await poller.poll_once() == []
     assert fake.counted == counted  # every probe answered 304
-    # issues, 2 comment probes, branch, pulls, PR 2's reviews and check runs, deployments
-    assert fake.not_modified == 8
+    # pull changes, branch, open pulls' heads, PR 2's check runs, deployments
+    assert fake.not_modified == 5
 
 
-async def test_labels_comments_and_new_issue() -> None:
+async def test_labels_edits_and_a_new_pull_request() -> None:
     fake = FakeGitHub()
     fake.issue(1, 0)
     poller = await baseline(fake)
 
-    fake.issue(1, 10, labels=["sf:feature"])
+    fake.issue(1, 10, labels=["deps"])
     fake.issue(3, 11, labels=["bug"])
-    fake.comment(20, 1, 12, "/sf ping")
     events = await poller.poll_once()
-    assert kinds(events) == [
-        (EventKind.LABEL_ADDED, 1, "sf:feature"),
-        (EventKind.ISSUE_OPENED, 3, None),
+    assert changes(events) == [
+        (EventKind.LABEL_ADDED, 1, "deps"),
+        (EventKind.PR_OPENED, 3, None),
         (EventKind.LABEL_ADDED, 3, "bug"),
-        (EventKind.COMMENT_CREATED, 1, None),
     ]
-    comment = events[-1]
-    assert comment.payload["body"] == "/sf ping" and comment.actor == "ameliohin"
+    assert events[1].actor == "ameliohin"
 
     fake.issue(1, 20, labels=[], title="Renamed")
-    fake.comment(20, 1, 21, "/sf ping again", created=12)
-    assert kinds(await poller.poll_once()) == [
-        (EventKind.LABEL_REMOVED, 1, "sf:feature"),
+    assert changes(await poller.poll_once()) == [
+        (EventKind.LABEL_REMOVED, 1, "deps"),
         (EventKind.ISSUE_EDITED, 1, None),
-        (EventKind.COMMENT_EDITED, 1, None),
     ]
 
 
-async def test_pr_reviews_merge_and_push() -> None:
+async def test_merge_and_push() -> None:
     fake = FakeGitHub()
-    fake.issue(5, 0, pr=True)
-    fake.reviews[5] = [{"id": 1, "state": "COMMENTED", "user": {"login": "x"}}]
+    fake.issue(5, 0)
     poller = await baseline(fake)
-
-    fake.reviews[5] = [
-        {"id": 1, "state": "COMMENTED", "user": {"login": "x"}},
-        {"id": 2, "state": "PENDING", "user": {"login": "y"}},
-        {
-            "id": 3,
-            "state": "APPROVED",
-            "user": {"login": "ameliohin"},
-            "commit_id": "abc",
-            "submitted_at": iso(30),
-        },
-    ]
-    events = await poller.poll_once()
-    assert kinds(events) == [(EventKind.REVIEW_SUBMITTED, 5, "approved")]
-    assert events[0].actor == "ameliohin" and events[0].payload["commit_id"] == "abc"
 
     fake.issue(5, 40, state="closed", merged_at=iso(40))
     fake.sha = "sha1"
@@ -224,37 +179,24 @@ async def test_pr_reviews_merge_and_push() -> None:
         "after": "sha1",
         "message": "commit sha1",
     }
-    assert poller.state.open_prs() == [] and 5 not in poller.state.reviews
+    assert poller.state.open_prs() == []
+
+    fake.issue(6, 50)
+    fake.issue(6, 51, state="closed")
+    assert changes(await poller.poll_once()) == [
+        (EventKind.PR_OPENED, 6, None), (EventKind.PR_CLOSED, 6, None),
+    ]  # fmt: skip
 
 
-async def test_review_that_lands_with_the_merge_is_not_lost() -> None:
-    # Approve → GitHub auto-merges within seconds: both show up in one cycle.
-    fake = FakeGitHub()
-    fake.issue(5, 0, pr=True)
-    fake.reviews[5] = []
-    poller = await baseline(fake)
-
-    fake.reviews[5] = [
-        {"id": 9, "state": "APPROVED", "user": {"login": "ameliohin"}, "commit_id": "abc"}
-    ]
-    fake.issue(5, 40, state="closed", merged_at=iso(40))
-    events = await poller.poll_once()
-    assert kinds(events) == [
-        (EventKind.REVIEW_SUBMITTED, 5, "approved"),
-        (EventKind.PR_MERGED, 5, None),
-    ]
-    assert 5 not in poller.state.reviews
-
-
-async def test_old_issue_first_seen_after_baseline_is_an_update() -> None:
+async def test_an_old_pull_request_first_seen_after_the_baseline_is_an_update() -> None:
     fake = FakeGitHub()
     fake.issue(7, -600, state="closed")
     poller = make_poller(fake)
     fake.issues.clear()  # not visible during the baseline (closed and old)
     await poller.poll_once()
     fake.issue(7, -600, state="closed")
-    fake.issue(7, 50, state="open", labels=["sf:feature"])
-    assert kinds(await poller.poll_once()) == [(EventKind.ISSUE_UPDATED, 7, "open")]
+    fake.issue(7, 50, state="open")
+    assert changes(await poller.poll_once()) == [(EventKind.ISSUE_UPDATED, 7, "open")]
 
 
 async def test_state_and_log_survive_restart(tmp_path: Path) -> None:
@@ -264,11 +206,11 @@ async def test_state_and_log_survive_restart(tmp_path: Path) -> None:
     poller = await baseline(fake)
     poller.state.save(state_path)
 
-    fake.comment(30, 1, 10, "/sf ping")
+    fake.issue(2, 10)
     restored = RepoPoller(cast(GitHubClient, fake), PollState.load(state_path, REPO))
     event_log = JsonlEventLog(log_path)
     await run_poller(restored, event_log, active_interval_s=1, idle_interval_s=1, once=True)
-    assert [e.kind for e in event_log.events] == [EventKind.COMMENT_CREATED]
+    assert [e.kind for e in event_log.events] == [EventKind.PR_OPENED, EventKind.PR_SYNCHRONIZED]
 
     # the same events seen again are dropped by id
     again = JsonlEventLog(log_path)
@@ -279,7 +221,7 @@ async def test_memory_log_dedupes() -> None:
     fake = FakeGitHub()
     fake.issue(1, 0)
     poller = await baseline(fake)
-    fake.comment(40, 1, 10, "hi")
+    fake.issue(1, 10, title="Renamed")
     events = await poller.poll_once()
     log = MemoryEventLog()
     assert len(await log.append(events)) == 1
@@ -288,18 +230,18 @@ async def test_memory_log_dedupes() -> None:
 
 async def test_items_at_the_watermark_are_not_emitted_again() -> None:
     fake = FakeGitHub()
-    fake.issue(1, 0)
-    fake.comment(10, 1, 2, "old, seen by the baseline")
+    fake.issue(1, 2)
     poller = await baseline(fake)
 
-    fake.comment(11, 1, 2, "same second as the watermark, but new")
+    # created before the baseline's clock, so first seen as updates, not as new
+    fake.issue(2, 2)  # the same second as the watermark, but new
     events = await poller.poll_once()
-    assert [e.payload["comment_id"] for e in events] == [11]
+    assert changes(events) == [(EventKind.ISSUE_UPDATED, 2, "open")]
 
-    fake.comment(12, 1, 3, "later")
+    fake.issue(3, 3)
     events = await poller.poll_once()
-    assert [e.payload["comment_id"] for e in events] == [12]
-    assert poller.state.edges["issue_comments"] == [f"12@{iso(3)}"]
+    assert changes(events) == [(EventKind.ISSUE_UPDATED, 3, "open")]
+    assert poller.state.edges["pull_changes"] == [f"1003@{iso(3)}"]
 
 
 async def test_network_errors_fail_the_cycle_not_the_loop(monkeypatch: Any) -> None:
@@ -312,7 +254,7 @@ async def test_network_errors_fail_the_cycle_not_the_loop(monkeypatch: Any) -> N
     fake = FakeGitHub()
     fake.issue(1, 0)
     poller = await baseline(fake)
-    fake.comment(50, 1, 10, "/sf ping")
+    fake.issue(1, 10, title="Renamed")
 
     real_get, outages = fake.get, [2]
 
@@ -342,7 +284,7 @@ async def test_network_errors_fail_the_cycle_not_the_loop(monkeypatch: Any) -> N
         poller, log, active_interval_s=1, idle_interval_s=10, after_cycle=after_cycle, stop=stop
     )
     assert waits == [10, 20, 1]  # backoff doubles while failing, resets on success
-    assert [e.kind for e in log.events] == [EventKind.COMMENT_CREATED]  # third cycle recovered
+    assert [e.kind for e in log.events] == [EventKind.ISSUE_EDITED]  # third cycle recovered
 
 
 async def test_a_cycle_that_fails_halfway_loses_nothing(monkeypatch: Any) -> None:
@@ -352,23 +294,23 @@ async def test_a_cycle_that_fails_halfway_loses_nothing(monkeypatch: Any) -> Non
     fake.issue(1, 0)
     poller = await baseline(fake)
     fake.issue(1, 60, title="Renamed")
-    fake.comment(60, 1, 61, "/sf ping")
+    fake.sha = "sha1"
 
     real_get, failed = fake.get, []
 
-    async def comments_time_out_once(url: str, **kw: Any) -> Page:
-        if url.endswith("/issues/comments") and not failed:
+    async def branch_times_out_once(url: str, **kw: Any) -> Page:
+        if url.endswith("/branches/main") and not failed:
             failed.append(url)
             raise httpx.ReadTimeout("timed out")
         return await real_get(url, **kw)
 
-    monkeypatch.setattr(fake, "get", comments_time_out_once)
+    monkeypatch.setattr(fake, "get", branch_times_out_once)
     log = MemoryEventLog()
     await run_poller(poller, log, active_interval_s=1, idle_interval_s=1, once=True)
-    assert failed and log.events == []  # the issue probe had succeeded, but nothing stuck
+    assert failed and log.events == []  # the pulls probe had succeeded, but nothing stuck
 
     await run_poller(poller, log, active_interval_s=1, idle_interval_s=1, once=True)
-    assert {e.kind for e in log.events} == {EventKind.ISSUE_EDITED, EventKind.COMMENT_CREATED}
+    assert {e.kind for e in log.events} == {EventKind.ISSUE_EDITED, EventKind.PUSH}
 
 
 async def test_pushes_to_open_prs_are_seen_by_their_head_commit() -> None:

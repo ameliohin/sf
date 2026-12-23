@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Notifications · Software Factory{% endblock %}
+{% block content %}
+<div class="heading">
+  <h1>Notifications</h1>
+  {% if unread %}
+  <form method="post" action="/notifications/read">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="secondary">Mark all read</button>
+  </form>
+  {% endif %}
+</div>
+<p class="muted">What reached you: each item when it entered your inbox, and the daily digest. The inbox shows what is waiting now.</p>
+{% if not notifications %}
+<p class="empty">Nothing yet.</p>
+{% else %}
+<ul class="notifications">
+  {% for n in notifications %}
+  <li class="{{ 'unread' if not n.read_at else 'read' }}">
+    <a href="/notifications/{{ n.id }}">{% if n.kind == "digest" %}<span class="tag">digest</span> {% endif %}{{ n.title }}</a>
+    <span class="muted small">{{ n.created_at|when }}</span>
+    {% if n.kind == "digest" and not n.read_at %}<div class="prose small">{{ n.body|markdown }}</div>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

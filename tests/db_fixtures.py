@@ -17,6 +17,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from sf.db import Pool, migrate, open_pool
+from sf.orchestrator.feature import Feature, FeatureStore
 
 ADMIN_URL = os.environ.get("SF_TEST_DATABASE_URL", "postgresql://sf:sf@127.0.0.1:5433/sf")
 
@@ -45,8 +46,31 @@ async def pool(database_url: str) -> AsyncIterator[Pool]:
     async with pool.connection() as conn:
         await conn.execute(
             "TRUNCATE events, poll_state, jobs, features, feature_transitions, spec_drafts,"
-            " plan_drafts, tasks, task_runs, sessions, team_members, teams, users"
+            " plan_drafts, tasks, task_runs, notes, sessions, team_members, teams, users,"
+            " approvals, review_comments, merges, code_snapshots, pulls, foreign_commits,"
+            " notifications, repo_status, backups, passkeys"
             " RESTART IDENTITY"
         )
+        await conn.execute("ALTER SEQUENCE feature_numbers RESTART WITH 1")
     yield pool
     await pool.close()
+
+
+async def new_feature(
+    pool: Pool,
+    number: int,
+    title: str = "Tags",
+    description: str = "Users want tags.",
+    *,
+    repo: str = "o/r",
+    created_by: str = "alexander",
+    started: bool = True,
+) -> Feature:
+    """A feature with a chosen number (tests pin spec paths like `specs/3-…`), started
+    unless `started=False`."""
+    async with pool.connection() as conn:
+        await conn.execute("SELECT setval('feature_numbers', %s, false)", (number,))
+    store = FeatureStore(pool)
+    feature = await store.new(repo, title, description, created_by=created_by)
+    assert feature.number == number
+    return await store.start(feature, actor=created_by) if started else feature

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Board · Software Factory{% endblock %}
+{% block content %}
+<div class="heading">
+  <h1>Board</h1>
+  {% if can_create %}<a class="button" href="/features/new">New feature</a>{% endif %}
+</div>
+<div class="board">
+  {% for name, items in columns %}
+  <section class="column">
+    <h2>{{ name }} <span class="muted">{{ items|length }}</span></h2>
+    {% for f in items %}
+    <a class="tile{% if f.state.value == 'blocked_human' %} tile-blocked{% endif %}" href="/features/{{ f.number }}">
+      <span class="id">F-{{ f.number }}</span> {{ f.title }}
+      <span class="tile-meta">
+        <span class="state state-{{ f.state.value }}">{{ f.state.display }}</span>
+        {% if f.paused_at %}<span class="tag">paused</span>{% endif %}
+        {% if f.cost_usd %}<span class="muted">${{ "%.2f"|format(f.cost_usd) }}</span>{% endif %}
+      </span>
+    </a>
+    {% else %}
+    <p class="muted small">—</p>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}

@@ -11,27 +11,40 @@ from datetime import timedelta
 import psycopg
 from psycopg_pool import PoolTimeout
 
-from sf.accounts import SessionStore
+from sf.accounts import SessionStore, TeamStore, UserStore
 from sf.agents.base import AgentBackend, AgentUnavailable
 from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.agents.codex import CodexBackend, codex_auth
 from sf.agents.router import RoutingBackend, parse_routes
-from sf.checks.approvals import ApprovalsCheck
+from sf.backup import BackupLog, Backups, PgTools
 from sf.checks.validate import Validator
 from sf.db import Pool, migrate
 from sf.db.stores import PgEventLog, PgPollStateStore
 from sf.events.models import Event
 from sf.events.poller import RepoPoller, run_poller
+from sf.gate.keeper import Gatekeeper
+from sf.gate.store import (
+    AccountDirectory,
+    ApprovalStore,
+    MergeLog,
+    SnapshotStore,
+    ThreadStore,
+)
+from sf.gate.watch import ForeignCommitStore, MainWatch, StatusStore
 from sf.github.client import GitHubClient
-from sf.github.issues import Issues
 from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
 from sf.jobs.worker import Worker, worker_name
+from sf.live import Changes, listen
 from sf.models.config import AgentRole, Backend
 from sf.orchestrator.delivery import DeliveryFlow, TaskRunStore
 from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
+from sf.orchestrator.inbox import Inbox
+from sf.orchestrator.notes import NoteStore
+from sf.orchestrator.notify import NotificationStore, Notifier
 from sf.orchestrator.planning import PlanningFlow
+from sf.orchestrator.pulls import PullFlow, PullStore
 from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
 from sf.orchestrator.tasks import TaskStore
@@ -167,14 +180,30 @@ async def serve(
     writer = SpecWriter(agent, mirrors, SpecDraftStore(pool))
     decomposer = Decomposer(agent, mirrors, PlanDraftStore(pool))
     features = FeatureStore(pool)
+    notes = NoteStore(pool)
+    threads = ThreadStore(pool)
+    merges = MergeLog(pool)
+    watch = MainWatch(lambda r: Repo(gh, r), merges, ForeignCommitStore(pool),
+                      statuses=StatusStore(pool))  # fmt: skip
+
+    def directory() -> AccountDirectory:
+        return AccountDirectory(UserStore(pool), TeamStore(pool))
+
+    gatekeeper = Gatekeeper(
+        lambda r: Repo(gh, r), ApprovalStore(pool), merges, directory=directory,
+        guard=watch.guard,
+    )  # fmt: skip
+    snapshots = SnapshotStore(pool)
     planning = PlanningFlow(
         features,
         queue,
-        lambda r: Issues(gh, r),
+        notes,
+        ui_url=settings.web_public_url,
         writer=writer,
         drafts=writer.drafts,
         repos=lambda r: Repo(gh, r),
-        approvals=ApprovalsCheck(lambda r: Repo(gh, r), mirrors),
+        gatekeeper=gatekeeper,
+        threads=threads,
         decomposer=decomposer,
         plan_drafts=decomposer.drafts,
         tasks=TaskStore(pool),
@@ -184,7 +213,8 @@ async def serve(
     if agent.sandbox.isolated:  # the coder needs a shell, so only in the docker sandbox
         delivery = DeliveryFlow(
             features, TaskStore(pool), TaskRunStore(pool), queue,
-            lambda r: Issues(gh, r), lambda r: Repo(gh, r), planning=planning,
+            notes, lambda r: Repo(gh, r), planning=planning, gatekeeper=gatekeeper,
+            threads=threads, snapshots=snapshots,
             coder=Coder(agent, mirrors, agent.sandbox, budget_usd=settings.coder_budget_usd),
             reviewer=Reviewer(agent, mirrors, budget_usd=settings.reviewer_budget_usd),
             deploys=DeployTracker(mirrors),
@@ -192,10 +222,20 @@ async def serve(
         )  # fmt: skip
     else:
         log.warning("delivery is off: the coder needs the docker sandbox (SF_SANDBOX=docker)")
+    pulls = PullFlow(PullStore(pool), lambda r: Repo(gh, r), gatekeeper, snapshots,
+                     directory, ui_url=settings.web_public_url)  # fmt: skip
+    users = UserStore(pool)
+    inbox = Inbox(features, TaskStore(pool), notes, users, pulls=PullStore(pool),
+                  foreign=ForeignCommitStore(pool), statuses=StatusStore(pool),
+                  backups=BackupLog(pool))  # fmt: skip
+    notifier = Notifier(inbox, users, NotificationStore(pool))
+    backups = Backups(PgTools(settings.pg_tools, settings.pg_image), settings.database_url,
+                      settings.backup_dir, settings.backup_keep, BackupLog(pool))  # fmt: skip
     handlers = make_handlers(
-        gh, mirrors=mirrors, agent=agent, planning=planning, validator=validator,
-        delivery=delivery,
+        planning=planning, validator=validator, delivery=delivery, pulls=pulls, watch=watch,
+        notifier=notifier, backups=backups,
     )  # fmt: skip
+    changes = Changes()
     tasks = [
         asyncio.create_task(
             run_poller(
@@ -211,7 +251,19 @@ async def serve(
             ),
             name="poller",
         ),
-        asyncio.create_task(run_reconciler(features, queue, repo, stop=stop), name="reconciler"),
+        asyncio.create_task(
+            run_reconciler(
+                features,
+                queue,
+                repo,
+                stop=stop,
+                digest_hour=settings.digest_hour,
+                backup_hour=settings.backup_hour if settings.backup_hour >= 0 else None,
+            ),
+            name="reconciler",
+        ),
+        asyncio.create_task(listen(settings.database_url, changes, stop), name="live"),
+        asyncio.create_task(notify_on_changes(changes, queue, stop), name="notify"),
         *(
             asyncio.create_task(
                 Worker(queue, handlers, name=worker_name(i)).run(stop), name=f"w{i}"
@@ -220,7 +272,11 @@ async def serve(
         ),
     ]
     if web_sock is not None:
-        tasks.append(asyncio.create_task(web(settings, pool, web_sock, stop), name="web"))
+        tasks.append(
+            asyncio.create_task(
+                web(settings, pool, web_sock, stop, repo=repo, changes=changes), name="web"
+            )
+        )
     log.info(
         "serving %s with %d workers, agent %s in %s sandbox",
         repo,
@@ -231,8 +287,47 @@ async def serve(
     await asyncio.gather(*tasks)
 
 
-async def web(settings: Settings, pool: Pool, sock: socket.socket, stop: asyncio.Event) -> None:
-    """The factory UI (§8.7) on an already bound socket, until `stop` is set."""
+async def web(
+    settings: Settings,
+    pool: Pool,
+    sock: socket.socket,
+    stop: asyncio.Event,
+    *,
+    repo: str | None,
+    changes: Changes | None = None,
+) -> None:
+    """The factory UI (§8.7) on an already bound socket, until `stop` is set. New features
+    are created in `repo`. Alone (`sf web`), it listens for live updates itself."""
     ttl = timedelta(days=settings.session_days)
-    app = create_app(pool, secure_cookies=settings.web_secure_cookies, session_ttl=ttl)
-    await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl))
+    helper = None
+    if changes is None:
+        changes = Changes()
+        helper = asyncio.create_task(listen(settings.database_url, changes, stop), name="web-live")
+    app = create_app(pool, repo=repo, secure_cookies=settings.web_secure_cookies,
+                     session_ttl=ttl, changes=changes,
+                     public_url=settings.web_public_url)  # fmt: skip
+    try:
+        await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl), changes=changes)
+    finally:
+        if helper is not None:
+            helper.cancel()
+
+
+NOTIFY_EVERY_S = 10
+
+
+async def notify_on_changes(changes: Changes, queue: JobQueue, stop: asyncio.Event) -> None:
+    """A change to what inboxes show queues `notify.scan`, at most one per 10 s window
+    (the queue's key drops the rest)."""
+    async with changes.subscribe() as updates:
+        while not stop.is_set():
+            table = await updates.get()
+            if table == "":
+                return
+            if table in ("notifications", "jobs"):
+                continue
+            window = int(time.time() // NOTIFY_EVERY_S)
+            try:
+                await queue.enqueue("notify.scan", {}, key=f"notify.scan:live:{window}")
+            except Exception:
+                log.exception("couldn't queue notify.scan")

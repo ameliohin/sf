@@ -3,19 +3,15 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
-from sf.agents.base import AgentError, AgentRequest, AgentResult, ToolPolicy, Usage
+from sf.agents.base import AgentError, AgentRequest, ToolPolicy
 from sf.agents.claude import ClaudeBackend, claude_auth_env
-from sf.github.client import GitHubClient
-from sf.jobs.queue import Job, JobStatus
-from sf.models.config import AgentRole, Backend
-from sf.orchestrator.handlers import PingAnswer, make_handlers, strip_greeting
+from sf.models.config import AgentRole
 from sf.sandbox import DockerSandbox, LocalSandbox, Mount
 from sf.workspace import RepoMirror
 
@@ -204,66 +200,3 @@ async def test_mirror_checkout_and_changed_files(tmp_path: Path, repo: Path) -> 
     subprocess.run(["git", "commit", "-qam", "v2"], cwd=repo, check=True)
     async with mirror.checkout("main") as ws:  # fetches the new commit
         assert (ws.path / "README.md").read_text() == "v2\n"
-
-
-# ---- ping handler ----------------------------------------------------------------------
-
-
-class FakeAgent:
-    name = Backend.CLAUDE
-
-    def __init__(self) -> None:
-        self.requests: list[AgentRequest] = []
-
-    async def run(self, request: AgentRequest) -> AgentResult:
-        self.requests.append(request)
-        assert (request.workdir / "README.md").exists()  # a real checkout
-        return AgentResult(
-            backend=self.name,
-            output=PingAnswer(answer="It's a repo with a README."),
-            changed_files=[],
-            usage=Usage(cost_usd=0.004, duration_s=3),
-        )
-
-
-class FakeComments:
-    def __init__(self) -> None:
-        self.comments: list[dict[str, Any]] = []
-
-    async def get_all(self, url: str, *, params: Any = None) -> list[dict[str, Any]]:
-        return self.comments
-
-    async def post(self, url: str, json: Any) -> Any:
-        comment = {"id": len(self.comments) + 1, **json}
-        self.comments.append(comment)
-        return comment
-
-
-async def test_ping_handler_answers_once(tmp_path: Path, repo: Path) -> None:
-    gh, agent = FakeComments(), FakeAgent()
-    mirror = RepoMirror(tmp_path / "state", "o/r", remote_url=str(repo))
-    handlers = make_handlers(cast(GitHubClient, gh), mirrors={"o/r": mirror}, agent=agent)
-    job = Job(
-        id=7, kind="ping", key="k", status=JobStatus.RUNNING, priority=0, attempts=1,
-        max_attempts=3, run_after=datetime.now(UTC), locked_by="w", locked_until=None,
-        last_error=None, result=None, created_at=datetime.now(UTC), finished_at=None,
-        payload={"repo": "o/r", "number": 2, "actor": "ameliohin", "args": "What is in README?"},
-    )  # fmt: skip
-    result = await handlers["ping"](job)
-    assert result == {"comment_id": 1, "cost_usd": 0.004, "transcript": "None"}
-    body = gh.comments[0]["body"]
-    assert body.startswith("@ameliohin pong 🏓\n\nIt's a repo with a README.")
-    assert "<!-- sf:artifact ping job=7 -->" in body and "$0.004" in body
-    [req] = agent.requests
-    assert req.tools == ToolPolicy.READ_ONLY and "What is in README?" in req.prompt
-    assert req.mounts == [Mount(mirror.path, mirror.path, read_only=True)]
-
-    retry = job.model_copy(update={"attempts": 2})
-    assert await handlers["ping"](retry) == {"comment_id": 1, "reused": True}
-    assert len(agent.requests) == 1 and len(gh.comments) == 1  # no second run, no second reply
-
-
-def test_strip_greeting() -> None:
-    assert strip_greeting("@maintainer Software Factory works.") == "Software Factory works."
-    assert strip_greeting("Hi @ameliohin, here it is") == "here it is"
-    assert strip_greeting("Use `@app.get` in app.py") == "Use `@app.get` in app.py"

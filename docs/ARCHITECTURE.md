@@ -10,6 +10,12 @@ Changes in v0.5 (decided 2026-12-23):
 - The factory database is now the source of truth for work items and can no longer be rebuilt from GitHub, so backups are required (§8.6).
 - New unprotected mode for private repos on GitHub Free, which can't enforce rulesets. SF detects foreign commits on `main` and stops merging until an admin acknowledges them (§6.6, §8.4).
 
+Settled while building Phase 3 (2026-12-23):
+- `sf/gate` is a check run, so the App needs Checks **write** (§8.1).
+- A missing or incomplete ruleset doesn't stop `sf serve`: SF keeps planning and reviewing, but doesn't merge until it's fixed. `sf doctor` reports it as a failure (§6.6).
+- Live updates come from Postgres `NOTIFY` triggers. Notifications record what entered someone's inbox, and the daily digest is a notification too (§8.7).
+- Backups are verified by a restore into a scratch database every day (§8.6).
+
 Changes in v0.4:
 - New §8.5: event sources. Webhooks, polling or both, including exactly what the poller requests.
 - New §8.6: hosting. The factory doesn't need a public IP.
@@ -120,7 +126,7 @@ Feature F-123 "Bulk export"
 ### 3.4 Accounts
 
 - SF has its own users and teams. Reviewers don't need a GitHub account.
-- Solo mode starts with a single admin account. Login uses a password or a passkey. OIDC can be added later for teams.
+- Solo mode starts with a single admin account. Login uses a password or a passkey (WebAuthn, discoverable credentials added on the account page). OIDC can be added later for teams.
 - Sessions use secure cookies with CSRF protection. Every action is recorded in the audit log with the person who did it.
 
 ## 4. State machines
@@ -432,7 +438,7 @@ The result is shown as an AC table on the feature page. If any AC isn't covered 
 - The fixed rules (§6.4) are hard-coded, not configured.
 - Every approval and merge is in the audit log.
 
-**Pull requests people open themselves** are shown in the factory as code reviews and go through the same gate with the code policy.
+**Pull requests people open themselves** are shown in the factory as code reviews and go through the same gate with the code policy. They always need a human approval, and the author never approves their own change, except under the solo-mode rule below.
 
 ### 6.2 Roles and decision ownership
 
@@ -487,6 +493,8 @@ The policy and the gates refer only to **roles**, never to people. Today every r
 #### Solo mode
 
 To begin with, one person fills every role. `solo_mode: true` lets a single approval count for every role that person holds. `forbid_self_approval` stays `false`, because the same person creates features and approves their specs.
+
+**Self-approval.** In solo mode the author of a change may approve it for a role that nobody else holds. This covers a pull request you open yourself on GitHub, which would otherwise wait forever. The gate notes it ("Solo mode: … may approve their own change"), and the merge log records the author as the approver. As soon as a second person holds that role, the author can't approve it any more, so a second pair of eyes comes back without a config change. With `solo_mode: false` the author never approves their own change.
 
 To make up for having one human, solo mode tightens a few rules:
 - **Cross-model critics are mandatory.** Spec and plan critics must run on a different backend from the writer.
@@ -544,6 +552,8 @@ owners:                           # package path globs → factory users or team
   # "services/export/**": ["team:export"]
 
 solo_mode: true                   # one approval counts for every role the approver holds
+                                  # and the author may approve their own change for a role
+                                  # nobody else holds
 
 # Role notation in gates:
 #   tech_owners      = one approval per affected package
@@ -598,7 +608,7 @@ reminders:
 
 ### 6.6 Required repo setup
 
-SF checks these at install time (`sf doctor`). It **refuses to run** if they're missing, unless the repo explicitly runs in unprotected mode (below):
+SF checks these at install time (`sf doctor`, which fails without them) and again every 10 minutes. While any is missing, SF **doesn't merge**: it keeps planning and reviewing, and the problem shows up on the Admin page and in the admins' inbox. The exception is a repo that explicitly runs in unprotected mode (below):
 
 - **A ruleset on `main`:**
   - require pull requests, with **0** required approvals (approvals live in the factory)
@@ -684,8 +694,8 @@ Each provider detects its workspace format: uv/Poetry workspaces, pnpm/npm works
 | Scope | Access |
 |---|---|
 | Contents, pull requests | Read and write (branches, commits, PRs, merges) |
-| Commit statuses | Read and write (for `sf/gate`) |
-| Checks, actions, deployments | Read |
+| Checks | Read and write (`sf/gate` and `sf/validate` are check runs) |
+| Actions, deployments | Read |
 | Metadata | Read |
 | Workflows | Write, **only if** the repo opts in to SF writing CD (§10) |
 
@@ -719,7 +729,7 @@ A slow sync, every 10–15 minutes and on startup. The database is the truth for
 
 It catches missed webhooks, changes made while the factory was offline, and pushes people made to SF branches.
 
-**Watching `main`.** On every cycle, the reconciler walks the new commits on `main` since the last SHA it checked. Each one must match an entry in SF's merge log: a merge SF made through the merge path, pinned to a SHA that had a passing `sf/gate`. A commit with no match is a foreign commit (§6.6). This runs in both protection modes. With the ruleset it should never fire, so a hit means the protection was bypassed or changed. The reconciler also re-reads the ruleset, so it notices when it disappears or stops being enforced.
+**Watching `main`.** Every push to `main` the event source sees (and, after downtime, the jump from the last SHA it saw) is compared commit by commit: SF walks the new commits since the last SHA it checked. Each one must match an entry in SF's merge log: a merge SF made through the merge path, pinned to a SHA that had a passing `sf/gate`. A commit with no match is a foreign commit (§6.6). This runs in both protection modes. With the ruleset it should never fire, so a hit means the protection was bypassed or changed. The reconciler also re-reads the ruleset, so it notices when it disappears or stops being enforced.
 
 ### 8.5 Event sources: webhooks and polling
 
@@ -767,7 +777,7 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 
 **Requirements:**
 - Docker, because every agent run happens in a container (§9.3). That rules out serverless platforms.
-- Postgres, **with backups**: it holds the only copy of features, reviews and approvals. A daily `pg_dump` to storage off the machine, plus a tested restore.
+- Postgres, **with backups**: it holds the only copy of features, reviews and approvals. `sf serve` runs a daily `pg_dump` (custom format, with a checksum) into `backup_dir`, then restores it into a scratch database and reads it back, so every kept dump is known to restore. It keeps the newest 14. A failed or stale backup goes to the admins' inbox. `backup_dir` should be on storage off the machine (a mounted volume, or synced with rclone or restic). `sf restore` brings a dump back.
 - About 4 vCPU and 8 GB RAM for 3 agent runs in parallel.
 - A public IP is **not** required for GitHub (polling works), but you need to reach the UI.
 
@@ -783,9 +793,9 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 
 ### 8.7 Web UI
 
-- **Stack:** FastAPI with Jinja templates and HTMX, served by `sf serve`. No separate JavaScript build. Small libraries only where needed: a diff renderer, a graph renderer for plans (Mermaid), Markdown rendering.
-- **Live updates:** server-sent events push state changes, new findings and run progress to open pages.
-- **Notifications:** the inbox is the primary channel. Email or a chat message (Telegram, Slack) can be added for "waiting on you" and the daily digest (§14).
+- **Stack:** FastAPI with Jinja templates and HTMX (vendored), served by `sf serve`. No separate JavaScript build. Diffs, the plan's dependency graph (SVG) and Markdown are rendered on the server. Two small scripts of our own: live updates and passkeys.
+- **Live updates:** triggers on the tables the UI shows send a Postgres `NOTIFY`. One connection listens and streams the changes to open pages over server-sent events. A page then reloads its content in place, or offers a reload while someone is typing.
+- **Notifications:** the inbox is the primary channel. When an item enters someone's inbox, SF records a notification (a badge and a list). Once a day each person gets a digest of what is waiting, oldest first, with anything past the escalation time flagged. Email or a chat message (Telegram, Slack) can be added for both later (§14).
 - **The same actions as the API:** every button calls an endpoint that writes an event. Nothing in the UI changes state directly, so the orchestrator stays the only writer of transitions.
 
 ## 9. Agent layer
@@ -970,7 +980,7 @@ Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves w
 
 1. **Notifications:** which channel besides the inbox: email, Telegram or Slack?
 2. **Deploy approval:** keep it in the repo's CD (GitHub Environments), or bring it into the factory UI as a fifth gate?
-3. **Migration:** carry the playground's existing features and tasks over with their numbers (feature numbers continue from the highest issue number), or start fresh?
+3. ~~**Migration:**~~ decided: start fresh. The playground's GitHub-based features and tasks were dropped; feature numbers continue from the highest one used.
 4. **Agy permissions:** check how `--mode` values map to `ToolPolicy`. Headless mode and structured output are confirmed (`agy -p --output-format json --json-schema`).
 5. **Hosting:** one SF instance per organization (multi-repo), or one per repo?
 6. **Where to keep the AC coverage marker:** a test comment convention (`# covers: 123/AC-2`), or a mapping file in the spec folder?

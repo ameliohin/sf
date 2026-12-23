@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -41,6 +41,9 @@ class FactoryConfig(BaseModel):
 
     agents: dict[AgentRole, list[Backend]]
     fallback: list[Backend] = Field(min_length=1)
+    # How `main` is protected (§6.6): GitHub's ruleset (the default), or `unprotected` for
+    # a private repo on GitHub Free, where SF detects foreign commits instead.
+    main_protection: Literal["ruleset", "unprotected"] = "ruleset"
 
     @field_validator("agents", mode="before")
     @classmethod

@@ -3,18 +3,29 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval": false, "includeIndicatorStyles": false, "historyCacheSize": 0}'>
   <title>{% block title %}Software Factory{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  {% if live %}<script src="/static/live.js" defer></script>{% endif %}
+  <script src="/static/passkey.js" defer></script>
+  {% block head %}{% endblock %}
 </head>
-<body{% if csrf_token %} hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'{% endif %}>
+<body{% if live %} data-live="/events"{% endif %}{% if csrf_token %} hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'{% endif %}{% if session %} hx-boost="true"{% endif %}>
+  <div id="page">
   <header class="top">
     <a class="brand" href="/">Software Factory</a>
     {% if session %}
     <nav>
-      <a href="/">Features</a>
+      <a href="/"{% if nav == "/" %} aria-current="page"{% endif %}>Inbox{% if inbox_count %} <span class="badge">{{ inbox_count }}</span>{% endif %}</a>
+      <a href="/board"{% if nav == "/board" %} aria-current="page"{% endif %}>Board</a>
+      <a href="/features"{% if nav.startswith("/features") %} aria-current="page"{% endif %}>Features</a>
+      <a href="/pulls"{% if nav.startswith("/pulls") %} aria-current="page"{% endif %}>Pull requests</a>
+      {% if session.user.is_admin %}<a href="/admin"{% if nav.startswith("/admin") %} aria-current="page"{% endif %}>Admin</a>{% endif %}
+      <a href="/notifications"{% if nav.startswith("/notifications") %} aria-current="page"{% endif %}>Notifications{% if unread %} <span class="badge">{{ unread }}</span>{% endif %}</a>
     </nav>
     <div class="me">
-      <span>{{ session.user.display_name }}{% if session.user.is_admin %} <span class="tag">admin</span>{% endif %}</span>
+      <a href="/account"{% if nav.startswith("/account") %} aria-current="page"{% endif %}>{{ session.user.display_name }}</a>{% if session.user.is_admin %} <span class="tag">admin</span>{% endif %}
       <form method="post" action="/logout">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button class="link" type="submit">Log out</button>
@@ -22,8 +33,9 @@
     </div>
     {% endif %}
   </header>
-  <main>
+  <main id="main">
     {% block content %}{% endblock %}
   </main>
+  </div>
 </body>
 </html>

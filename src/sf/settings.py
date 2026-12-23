@@ -47,7 +47,16 @@ class Settings(BaseModel):
     web_host: str = "127.0.0.1"
     web_port: int = Field(default=8780, gt=0, lt=65536)
     web_secure_cookies: bool = False  # True: cookies only over HTTPS
+    web_public_url: str | None = None  # e.g. https://sf.example.ts.net: links in PRs to the UI
     session_days: int = Field(default=30, gt=0)
+    digest_hour: int = Field(default=8, ge=0, le=23)  # local time of the daily digest
+    # Backups (§8.6): a daily dump, verified by a restore into a scratch database. Put
+    # backup_dir on storage off the machine. backup_hour -1 turns the daily backup off.
+    backup_dir: Path = DEFAULT_STATE_DIR / "backups"
+    backup_keep: int = Field(default=14, gt=0)
+    backup_hour: int = Field(default=3, ge=-1, le=23)
+    pg_tools: Literal["auto", "local", "docker"] = "auto"  # how to run pg_dump/pg_restore
+    pg_image: str = "postgres:17"  # with pg_tools=docker: the server's major version or newer
 
 
 def read_env_file(path: Path) -> dict[str, str]:

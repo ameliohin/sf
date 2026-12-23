@@ -100,9 +100,21 @@ Fix every problem and return the complete corrected plan. Previous plan, as rend
 ~~~~
 """
 
+REPLAN = """
+A person asked for a new plan revision while the feature is in delivery. Their reason:
+
+<reason>
+{reason}
+</reason>
+
+Start from the current plan above. Keep the keys of tasks that stay (merged and deployed
+tasks always stay); mark tasks that are no longer needed as cancelled instead of deleting
+them; add new tasks with new keys.
+"""
+
 REVISION = """\
-This is a revision. The plan is under review in PR #{pr}, and reviewers asked for changes.
-The current plan on the PR branch, including any edits people pushed, is:
+This is a revision. The plan is under review in the factory, and reviewers asked for
+changes. The current revision, including any edits people made, is:
 
 ~~~~markdown
 {current}
@@ -150,6 +162,7 @@ class PlanDraft(BaseModel):
     pr: int | None = None
     branch: str | None = None
     replies: list[Reply] = []
+    author: str | None = None  # a person's edit (§3.3); None: the agent wrote it
 
 
 class PlanDraftStore:
@@ -161,6 +174,20 @@ class PlanDraftStore:
             cur = await conn.execute("SELECT * FROM plan_drafts WHERE job_id = %s", (job_id,))
             row = await cur.fetchone()
         return PlanDraft.model_validate(row) if row else None
+
+    async def latest(self, repo: str, number: int) -> PlanDraft | None:
+        found = await self.history(repo, number)
+        return found[-1] if found else None
+
+    async def history(self, repo: str, number: int) -> list[PlanDraft]:
+        """Every revision of the feature's drafts, oldest first (the review screens diff them)."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM plan_drafts WHERE repo = %s AND number = %s ORDER BY id",
+                (repo, number),
+            )
+            rows = await cur.fetchall()
+        return [PlanDraft.model_validate(r) for r in rows]
 
     async def get(self, draft_id: int) -> PlanDraft:
         async with self.pool.connection() as conn:
@@ -176,13 +203,15 @@ class PlanDraftStore:
         fields["replies"] = Jsonb([r.model_dump() for r in fields.get("replies", [])])
         fields.setdefault("pr", None)
         fields.setdefault("branch", None)
+        fields.setdefault("author", None)
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "INSERT INTO plan_drafts (repo, number, job_id, revision, path, spec_sha, base_sha,"
                 " markdown, summary, valid, issues, attempts, cost_usd, transcripts, pr, branch,"
-                " replies) VALUES (%(repo)s, %(number)s, %(job_id)s, %(revision)s, %(path)s,"
-                " %(spec_sha)s, %(base_sha)s, %(markdown)s, %(summary)s, %(valid)s, %(issues)s,"
-                " %(attempts)s, %(cost_usd)s, %(transcripts)s, %(pr)s, %(branch)s, %(replies)s)"
+                " replies, author) VALUES (%(repo)s, %(number)s, %(job_id)s, %(revision)s,"
+                " %(path)s, %(spec_sha)s, %(base_sha)s, %(markdown)s, %(summary)s, %(valid)s,"
+                " %(issues)s, %(attempts)s, %(cost_usd)s, %(transcripts)s, %(pr)s, %(branch)s,"
+                " %(replies)s, %(author)s)"
                 " ON CONFLICT (job_id) DO UPDATE SET job_id = EXCLUDED.job_id RETURNING *",
                 fields,
             )
@@ -268,10 +297,12 @@ class Decomposer:
         spec_sha: str,
         max_tasks: int,
         revision: Revision | None = None,
+        guidance: str | None = None,
     ) -> PlanDraft:
+        """`guidance` is why a person asked for a new plan revision (a re-plan)."""
         mirror = self.mirrors[repo]
         path = plan_path(spec_path)
-        async with mirror.checkout(f"refs/heads/{revision.branch}" if revision else spec_sha) as ws:
+        async with mirror.checkout(spec_sha) as ws:
             spec_text = await mirror.show(spec_sha, spec_path)
             try:
                 spec = parse_spec(spec_text or "")
@@ -279,19 +310,14 @@ class Decomposer:
                 raise ValueError(f"the merged spec {spec_path}@{spec_sha[:7]} is broken") from exc
             graph = load_repo_graph(ws.path)
             previous = parse_plan_or_none(await mirror.show("refs/heads/main", path))
-            current_text: str | None = None
-            rev = previous.revision + 1 if previous else 1
-            if revision:
-                f = ws.path / path
-                current_text = f.read_text() if f.is_file() else None
-                if current := parse_plan_or_none(current_text):
-                    rev = current.revision
+            rev = revision.version if revision else (previous.revision + 1 if previous else 1)
             prompt = self.prompt(number, spec_path, spec, spec_text or "", graph, ws.sha,
                                  previous, max_tasks)  # fmt: skip
+            if guidance and previous:
+                prompt += REPLAN.format(reason=guidance.strip())
             if revision:
                 prompt += REVISION.format(
-                    pr=revision.pr,
-                    current=(current_text or "(the branch has no plan file)").strip(),
+                    current=revision.current.strip(),
                     notes=revision.render(),
                 )
 
@@ -368,10 +394,34 @@ class Decomposer:
                 attempts=attempt,
                 cost_usd=cost,
                 transcripts=transcripts,
-                pr=revision.pr if revision else None,
-                branch=revision.branch if revision else None,
                 replies=known_replies(output.replies, revision),
             )
+
+    async def check_edit(
+        self, repo: str, *, number: int, spec_path: str, spec_sha: str, markdown: str,
+        max_tasks: int,
+    ) -> tuple[str, list[ValidationIssue]]:  # fmt: skip
+        """Validate a person's edit of plan.md like a draft. Returns the plan rendered the
+        standard way (so revisions diff cleanly) and the problems; text that doesn't parse
+        comes back as written."""
+        try:
+            plan = parse_plan(markdown)
+        except PlanParseError as exc:
+            return markdown, [ValidationIssue(code="plan.parse", message=p) for p in exc.problems]
+        mirror = self.mirrors[repo]
+        async with mirror.checkout(spec_sha) as ws:
+            spec = parse_spec(await mirror.show(spec_sha, spec_path) or "")
+            graph = load_repo_graph(ws.path)
+            previous = parse_plan_or_none(
+                await mirror.show("refs/heads/main", plan_path(spec_path))
+            )
+            if plan.feature != number:
+                return markdown, [ValidationIssue(code="plan.feature",
+                                                  message=f"feature must be {number}")]  # fmt: skip
+            return check_plan(
+                plan, spec, spec_sha=spec_sha, known_packages={p.path for p in graph.packages()},
+                previous=previous, max_tasks=max_tasks,
+            )  # fmt: skip
 
     @staticmethod
     def prompt(

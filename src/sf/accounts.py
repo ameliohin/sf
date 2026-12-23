@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from psycopg import AsyncConnection, sql
+from psycopg.errors import UniqueViolation
 from psycopg.rows import DictRow
 from pydantic import BaseModel
 
@@ -91,9 +92,12 @@ class User(BaseModel):
     is_admin: bool
     disabled: bool
     created_at: datetime
+    # Their GitHub login: a pull request they open is theirs, so they can't approve it.
+    github_login: str | None = None
 
 
-_USER_COLUMNS = "id, username, display_name, is_admin, disabled, created_at"
+_USER_COLUMNS = "id, username, display_name, is_admin, disabled, created_at, github_login"
+GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 
 class UserStore:
@@ -137,6 +141,12 @@ class UserStore:
             row = await cur.fetchone()
         return User.model_validate(row) if row else None
 
+    async def by_id(self, id: int) -> User | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(f"SELECT {_USER_COLUMNS} FROM users WHERE id = %s", (id,))
+            row = await cur.fetchone()
+        return User.model_validate(row) if row else None
+
     async def list(self) -> list[User]:
         async with self.pool.connection() as conn:
             cur = await conn.execute(f"SELECT {_USER_COLUMNS} FROM users ORDER BY username")
@@ -171,10 +181,21 @@ class UserStore:
     async def set_admin(self, username: str, is_admin: bool) -> None:
         await self._update(username, "is_admin", is_admin, end_sessions=False)
 
+    async def set_github(self, username: str, login: str | None) -> None:
+        """Link the account to a GitHub login (None unlinks it)."""
+        if login is not None:
+            login = login.strip().removeprefix("@")
+            if not GITHUB_LOGIN.match(login):
+                raise AccountError(f"{login!r} is not a GitHub login")
+        try:
+            await self._update(username, "github_login", login, end_sessions=False)
+        except UniqueViolation:
+            raise AccountError(f"another account is already linked to {login}") from None
+
     async def _update(
         self,
         username: str,
-        column: Literal["password_hash", "disabled", "is_admin"],
+        column: Literal["password_hash", "disabled", "is_admin", "github_login"],
         value: object,
         *,
         end_sessions: bool = True,

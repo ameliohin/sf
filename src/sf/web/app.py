@@ -1,7 +1,12 @@
 """The factory UI (ARCHITECTURE.md §8.7): FastAPI with server-rendered Jinja pages.
 
-Roadmap 3.1: accounts, login and sessions, and a read-only list of features. Every
-state-changing route takes the CSRF token and checks it with `check_csrf`.
+Accounts, login and sessions (roadmap 3.1); features created here (3.2); the inbox, the
+board and the feature page with its actions and conversation (3.3); the spec, plan and
+task review screens, where people comment, edit, request changes and approve (3.4-3.6).
+Every state-changing route takes the CSRF token and checks it with `check_csrf`. Routes
+never change a feature's state themselves: they enqueue the job that does, so the
+orchestrator stays the only writer of transitions (§8.7). Comments and decisions are
+written directly: they are records, not transitions, and the gate job reads them.
 """
 
 from __future__ import annotations
@@ -10,21 +15,63 @@ import asyncio
 import contextlib
 import logging
 import socket
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import uvicorn
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markdown_it import MarkdownIt
+from markupsafe import Markup
 
-from sf.accounts import Session, SessionStore, UserStore
+from sf.accounts import Session, SessionStore, User, UserStore
+from sf.backup import BackupLog
 from sf.db import Pool
-from sf.orchestrator.feature import FeatureStore
+from sf.gate.store import (
+    ApprovalStore,
+    Item,
+    MergeLog,
+    SnapshotStore,
+    ThreadStore,
+    content_hash,
+)
+from sf.gate.watch import ForeignCommitStore, StatusStore
+from sf.jobs.queue import JobQueue
+from sf.live import Changes
+from sf.models.plan import TaskPlan
+from sf.models.spec import Spec, SpecParseError, parse_spec
+from sf.orchestrator.feature import TERMINAL, Feature, FeatureState, FeatureStore
+from sf.orchestrator.inbox import Inbox
+from sf.orchestrator.notes import NoteStore
+from sf.orchestrator.notify import NotificationStore
+from sf.orchestrator.pulls import Pull, PullStore
+from sf.orchestrator.tasks import TaskState, TaskStore
+from sf.passkeys import PasskeyError, Passkeys, PasskeyStore, parse_credential
+from sf.pipelines.planning.decomposer import PlanDraftStore
+from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
+from sf.pipelines.planning.spec_writer import SpecDraftStore
+from sf.web.review import (
+    anchors,
+    coverage,
+    doc_diff,
+    patch_lines,
+    plan_changes,
+    plan_graph,
+    render_document,
+    slug,
+)
 from sf.web.security import (
     CSRF_COOKIE,
     LoginThrottle,
@@ -48,20 +95,141 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
+# Notes carry agent output: raw HTML stays escaped, and unsafe link schemes are dropped.
+_MD = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table")
+
+
+def render_markdown(text: str) -> Markup:
+    return Markup(_MD.render(text or ""))  # html=False above: the output is escaped
+
+
+S = FeatureState
+ACTION_LABELS = {
+    "start": "Start planning", "pause": "Pause", "resume": "Resume", "retry": "Retry",
+    "replan": "Re-plan", "spec_change": "Change the spec", "cancel": "Cancel feature",
+}  # fmt: skip
+NEEDS_REASON = frozenset({"replan", "spec_change"})
+"""Actions that ask why: the reason goes to the agent that acts on it."""
+
+
+def actions(feature: Feature) -> list[str]:
+    """What people can do with a feature in its current state (§3.1, the Feature screen)."""
+    state, out = feature.state, []
+    if state == S.DRAFT or state in TERMINAL:
+        out.append("start")
+    if state not in TERMINAL and state != S.DRAFT:
+        out.append("resume" if feature.paused_at else "pause")
+    if state == S.BLOCKED_HUMAN:
+        out.append("retry")
+    if state in (S.IN_DELIVERY, S.VERIFYING):
+        out.append("replan")
+    if state == S.IN_DELIVERY:
+        out.append("spec_change")
+    if state not in TERMINAL:
+        out.append("cancel")
+    return out
+
+
+def waiting_for_answer(feature: Feature) -> bool:
+    return feature.state in (S.NEEDS_INFO, S.BLOCKED_HUMAN)
+
+
+BOARD_COLUMNS: list[tuple[str, set[FeatureState]]] = [
+    ("Draft", {S.DRAFT}),
+    ("Spec", {S.TRIAGE, S.NEEDS_INFO, S.SPEC_DRAFTING, S.SPEC_REVIEW, S.SPEC_APPROVAL}),
+    ("Plan", {S.DECOMPOSING, S.PLAN_REVIEW, S.PLAN_APPROVAL}),
+    ("Delivery", {S.IN_DELIVERY}),
+    ("Verifying", {S.VERIFYING}),
+    ("Done", {S.DONE}),
+]
+
+
+def board(features: list[Feature], *, done_limit: int = 10) -> list[tuple[str, list[Feature]]]:
+    """Features by phase. A blocked feature stays in the column it stopped in, marked;
+    cancelled features are left out; only the latest finished ones are shown."""
+    columns: list[tuple[str, list[Feature]]] = [(name, []) for name, _ in BOARD_COLUMNS]
+    for f in features:
+        state = f.blocked_from or f.state
+        for (_, states), (_, items) in zip(BOARD_COLUMNS, columns, strict=True):
+            if state in states:
+                items.append(f)
+    done = columns[-1][1]
+    del done[done_limit:]
+    return columns
+
+
+def task_retryable(task: object) -> bool:
+    state = getattr(task, "state", None)
+    data = getattr(task, "data", {}) or {}
+    return state in (TaskState.BLOCKED_HUMAN, TaskState.SPEC_CHANGE_REQUESTED) or bool(
+        state == TaskState.IN_REVIEW and data.get("stalled")
+    )
+
+
+CodeForm = dict[str, Any]
+"""The fields of a code review screen's forms (comment, resolve, decide)."""
+
+
+def code_form(
+    body: Annotated[str, Form()] = "", anchor: Annotated[str, Form()] = "",
+    parent: Annotated[int | None, Form()] = None, thread: Annotated[int, Form()] = 0,
+    reopen: Annotated[str, Form()] = "", verdict: Annotated[str, Form()] = "",
+    subject: Annotated[str, Form()] = "",
+) -> CodeForm:  # fmt: skip
+    return {"body": body, "anchor": anchor, "parent": parent, "thread": thread,
+            "reopen": reopen, "verdict": verdict, "subject": subject}  # fmt: skip
+
+
+def _parse_plan_or_none(markdown: str) -> TaskPlan | None:
+    try:
+        return parse_plan(markdown)
+    except PlanParseError:
+        return None
+
+
+def _parse_spec_or_none(markdown: str) -> Spec | None:
+    try:
+        return parse_spec(markdown)
+    except SpecParseError:
+        return None
+
+
 def create_app(
     pool: Pool,
     *,
+    repo: str | None = None,
     secure_cookies: bool = False,
     session_ttl: timedelta = timedelta(days=30),
     throttle: LoginThrottle | None = None,
+    changes: Changes | None = None,
+    heartbeat_s: float = 25,
+    public_url: str | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    notifications = NotificationStore(pool)
+    passkey_store = PasskeyStore(pool)
+    passkeys = Passkeys(passkey_store, UserStore(pool))
     users = UserStore(pool)
     sessions = SessionStore(pool, ttl=session_ttl)
     features = FeatureStore(pool)
+    tasks = TaskStore(pool)
+    notes = NoteStore(pool)
+    queue = JobQueue(pool)
+    approvals, threads = ApprovalStore(pool), ThreadStore(pool)
+    snapshots = SnapshotStore(pool)
+    spec_drafts, plan_drafts = SpecDraftStore(pool), PlanDraftStore(pool)
+    pulls, foreign, statuses = PullStore(pool), ForeignCommitStore(pool), StatusStore(pool)
+    merges, backups = MergeLog(pool), BackupLog(pool)
+    inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
+                  statuses=statuses, backups=backups)  # fmt: skip
     throttle = throttle or LoginThrottle()
     templates = Jinja2Templates(directory=HERE / "templates")
     templates.env.filters["when"] = lambda dt: dt.strftime("%Y-%m-%d %H:%M") if dt else ""
+    templates.env.filters["markdown"] = render_markdown
+    templates.env.filters["anchor_id"] = slug
+    templates.env.globals["task_retryable"] = task_retryable
+    templates.env.globals["action_labels"] = ACTION_LABELS
+    templates.env.globals["needs_reason"] = NEEDS_REASON
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     app.middleware("http")(security_headers)
 
@@ -93,9 +261,18 @@ def create_app(
         return templates.TemplateResponse(
             request,
             name,
-            {"session": session, "csrf_token": csrf, **context},
+            {"session": session, "csrf_token": csrf, "nav": request.url.path, **context},
             status_code=status_code,
         )
+
+    async def page_for(
+        request: Request, session: Session, name: str, context: dict[str, Any]
+    ) -> HTMLResponse:
+        """A logged-in page: adds the inbox and notification badges to the navigation."""
+        badges = {"inbox_count": await inbox.count(session.user),
+                  "unread": await notifications.unread(session.user.username),
+                  "live": changes is not None}  # fmt: skip
+        return page(request, name, {**badges, **context})
 
     def anon_csrf(request: Request) -> str:
         return request.cookies.get(CSRF_COOKIE) or new_csrf_token()
@@ -156,8 +333,12 @@ def create_app(
             log.warning("failed login for %r from %s", username, ip)
             return again("Wrong username or password.", 400)
         throttle.success(username)
+        return await logged_in(request, user, RedirectResponse(safe_next(next), status_code=303))
+
+    async def logged_in(request: Request, user: User, response: Response) -> Response:
+        """Starts a session for `user` on `response`."""
+        ip = _client_ip(request)
         token = await sessions.create(user, user_agent=request.headers.get("user-agent", ""), ip=ip)
-        response = RedirectResponse(safe_next(next), status_code=303)
         response.set_cookie(
             SESSION_COOKIE, token, max_age=int(session_ttl.total_seconds()), httponly=True,
             samesite="lax", secure=secure_cookies, path="/",
@@ -165,6 +346,88 @@ def create_app(
         response.delete_cookie(CSRF_COOKIE, path="/login")
         log.info("%s logged in from %s", user.username, ip)
         return response
+
+    # ---- passkeys (3.1) ------------------------------------------------------------------
+
+    def relying_party(request: Request) -> tuple[str, str]:
+        """(rp_id, origin): the public URL's host when set, else the host the browser used."""
+        if public_url:
+            parts = urlsplit(public_url)
+            return parts.hostname or "", f"{parts.scheme}://{parts.netloc}"
+        return request.url.hostname or "", f"{request.url.scheme}://{request.url.netloc}"
+
+    def json_error(exc: Exception, status_code: int = 400) -> JSONResponse:
+        return JSONResponse({"error": str(exc)}, status_code=status_code)
+
+    @app.post("/login/passkey/options")
+    async def passkey_login_options(request: Request) -> Response:
+        anon = request.cookies.get(CSRF_COOKIE)
+        check_csrf(request, anon, None)
+        rp_id, _ = relying_party(request)
+        return Response(passkeys.authentication_options(f"login:{anon}", rp_id),
+                        media_type="application/json")  # fmt: skip
+
+    @app.post("/login/passkey")
+    async def passkey_login(request: Request) -> Response:
+        anon = request.cookies.get(CSRF_COOKIE)
+        check_csrf(request, anon, None)
+        ip = _client_ip(request)
+        if throttle.blocked("passkey", ip):
+            return json_error(PasskeyError("too many failed attempts: try again later"), 429)
+        rp_id, origin = relying_party(request)
+        try:
+            credential, rest = parse_credential(await request.body())
+            user = await passkeys.authenticate(f"login:{anon}", credential, rp_id=rp_id,
+                                               origin=origin)  # fmt: skip
+        except PasskeyError as exc:
+            throttle.failure("passkey", ip)
+            log.warning("failed passkey login from %s: %s", ip, exc)
+            return json_error(exc)
+        target = safe_next(str(rest.get("next") or "/"))
+        return await logged_in(request, user, JSONResponse({"redirect": target}))
+
+    @app.get("/account", response_class=HTMLResponse)
+    async def account_page(request: Request) -> Response:
+        session = await require(request)
+        context = {"passkeys": await passkey_store.for_user(session.user),
+                   "added": request.query_params.get("added")}  # fmt: skip
+        return await page_for(request, session, "account.html", context)
+
+    @app.post("/account/passkeys/options")
+    async def passkey_options(request: Request) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, None)
+        rp_id, _ = relying_party(request)
+        options = await passkeys.registration_options(session.user, f"add:{session.csrf_token}",
+                                                      rp_id)  # fmt: skip
+        return Response(options, media_type="application/json")
+
+    @app.post("/account/passkeys")
+    async def add_passkey(request: Request) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, None)
+        rp_id, origin = relying_party(request)
+        try:
+            credential, rest = parse_credential(await request.body())
+            added = await passkeys.register(
+                session.user, f"add:{session.csrf_token}", credential, rp_id=rp_id,
+                origin=origin, name=str(rest.get("name") or ""),
+            )  # fmt: skip
+        except PasskeyError as exc:
+            return json_error(exc)
+        log.info("%s added passkey %r", session.user.username, added.name)
+        return JSONResponse({"redirect": "/account?added=1"})
+
+    @app.post("/account/passkeys/{id}/delete")
+    async def delete_passkey(
+        request: Request, id: int, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        if not await passkey_store.delete(session.user, id):
+            raise HTTPException(404, "no such passkey")
+        log.info("%s removed a passkey", session.user.username)
+        return RedirectResponse("/account", status_code=303)
 
     @app.post("/logout")
     async def logout(request: Request, csrf_token: Annotated[str, Form()] = "") -> Response:
@@ -178,8 +441,613 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def home(request: Request) -> Response:
+        session = await require(request)
+        items = await inbox.for_user(session.user)
+        context = {"items": items, "can_create": repo is not None,
+                   "digest": await notifications.latest_digest(session.user.username)}  # fmt: skip
+        return await page_for(request, session, "inbox.html", context)
+
+    @app.get("/events")
+    async def events(request: Request) -> Response:
+        """Live updates (§8.7): `change` events naming what changed, for `live.js`."""
         await require(request)
-        return page(request, "features.html", {"features": await features.recent()})
+        if changes is None:
+            return Response(status_code=204)  # EventSource stops reconnecting on 204
+        hub = changes
+
+        async def stream() -> AsyncIterator[str]:
+            yield "retry: 5000\n\n"
+            async with hub.subscribe() as updates:
+                while True:
+                    try:
+                        table = await asyncio.wait_for(updates.get(), timeout=heartbeat_s)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            return
+                        yield ": ping\n\n"
+                        continue
+                    if table == "":  # shutting down
+                        return
+                    yield f"event: change\ndata: {table}\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering": "no"})  # fmt: skip
+
+    @app.get("/notifications", response_class=HTMLResponse)
+    async def notifications_page(request: Request) -> Response:
+        session = await require(request)
+        context = {"notifications": await notifications.recent(session.user.username)}
+        return await page_for(request, session, "notifications.html", context)
+
+    @app.get("/notifications/{id}")
+    async def open_notification(request: Request, id: int) -> Response:
+        """Marks it read and goes where it points (only to a page of this site)."""
+        session = await require(request)
+        found = await notifications.get(session.user.username, id)
+        if found is None:
+            raise HTTPException(404, "no such notification")
+        await notifications.mark_read(session.user.username, id)
+        return RedirectResponse(safe_next(found.url), status_code=303)
+
+    @app.post("/notifications/read")
+    async def read_all(request: Request, csrf_token: Annotated[str, Form()] = "") -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        await notifications.mark_read(session.user.username)
+        return RedirectResponse("/notifications", status_code=303)
+
+    @app.get("/board", response_class=HTMLResponse)
+    async def board_page(request: Request) -> Response:
+        session = await require(request)
+        context = {"columns": board(await features.recent()), "can_create": repo is not None}
+        return await page_for(request, session, "board.html", context)
+
+    @app.get("/features", response_class=HTMLResponse)
+    async def features_page(request: Request) -> Response:
+        session = await require(request)
+        context = {"features": await features.recent(), "can_create": repo is not None}
+        return await page_for(request, session, "features.html", context)
+
+    @app.get("/features/new", response_class=HTMLResponse)
+    async def new_feature_form(request: Request) -> Response:
+        session = await require(request)
+        context = {"repo": repo, "title": "", "description": ""}
+        return await page_for(request, session, "feature_new.html", context)
+
+    @app.post("/features")
+    async def create_feature(
+        request: Request,
+        title: Annotated[str, Form()] = "",
+        description: Annotated[str, Form()] = "",
+        then: Annotated[str, Form()] = "save",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        if repo is None:
+            raise HTTPException(409, "this UI isn't connected to a repository")
+        if not title.strip():
+            context = {
+                "repo": repo,
+                "title": title,
+                "description": description,
+                "error": "Give the feature a title.",
+            }
+            response = await page_for(request, session, "feature_new.html", context)
+            response.status_code = 400
+            return response
+        feature = await features.new(repo, title, description, created_by=session.user.username)
+        log.info("F-%s created by %s", feature.number, session.user.username)
+        if then == "start":
+            await enqueue(feature, "start", session)
+        return RedirectResponse(f"/features/{feature.number}", status_code=303)
+
+    async def load(number: int) -> Feature:
+        feature = await features.by_number(number)
+        if feature is None:
+            raise HTTPException(404, f"there is no feature F-{number}")
+        return feature
+
+    async def active_users() -> list[User]:
+        return [u for u in await users.list() if not u.disabled]
+
+    async def may_act(user: User, feature: Feature) -> bool:
+        """The feature_owner role decides on a feature (§6.2). Admins may stand in, and
+        anyone may when the owner is gone, so nothing waits on nobody."""
+        if user.is_admin or feature.owner == user.username:
+            return True
+        return feature.owner not in {u.username for u in await active_users()}
+
+    async def require_owner(user: User, feature: Feature) -> None:
+        if not await may_act(user, feature):
+            raise HTTPException(403, f"only {feature.owner} (the owner) or an admin can")
+
+    async def enqueue(
+        feature: Feature,
+        action: str,
+        session: Session,
+        key: str = "",
+        since: Any = None,
+        extra: dict[str, Any] | None = None,
+        once: bool = True,
+    ) -> None:
+        """The job behind a button. Keyed by when the feature (or the task) entered its
+        state, so a double click, or two people clicking, makes one job. Actions that can
+        repeat in one state (`once=False`: pause, resume, answer) rely on their handlers
+        to ignore a repeat instead."""
+        kind = f"feature.{action}"
+        payload: dict[str, Any] = {
+            "repo": feature.repo,
+            "number": feature.number,
+            "actor": session.user.username,
+            **(extra or {}),
+        }
+        if key:
+            payload |= {"feature": feature.number, "key": key}
+        job_key = None
+        if once:
+            job_key = (
+                f"{kind}:F-{feature.number}{f'/{key}' if key else ''}:"
+                f"{(since or feature.updated_at).isoformat()}"
+            )
+        await queue.enqueue(kind, payload, key=job_key)
+        log.info("%s on F-%s%s by %s", kind, feature.number, f"/{key}" if key else "",
+                 session.user.username)  # fmt: skip
+
+    @app.get("/features/{number}", response_class=HTMLResponse)
+    async def feature_page(request: Request, number: int) -> Response:
+        session = await require(request)
+        feature = await load(number)
+        allowed = await may_act(session.user, feature)
+        context = {
+            "feature": feature,
+            "actions": actions(feature) if allowed else [],
+            "may_act": allowed,
+            "answering": allowed and waiting_for_answer(feature),
+            "history": await features.history(feature.repo, feature.number),
+            "notes": await notes.for_feature(feature.repo, feature.number),
+            "tasks": await tasks.for_feature(feature.repo, feature.number),
+            "users": await active_users(),
+            "pending": request.query_params.get("queued"),
+        }
+        return await page_for(request, session, "feature.html", context)
+
+    @app.post("/features/{number}/edit")
+    async def edit_feature(
+        request: Request,
+        number: int,
+        title: Annotated[str, Form()] = "",
+        description: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        await require_owner(session.user, feature)
+        if feature.state in TERMINAL:
+            raise HTTPException(409, f"F-{number} is {feature.state.display}")
+        if not title.strip():
+            raise HTTPException(400, "a feature needs a title")
+        await features.edit(feature, title=title, description=description)
+        log.info("F-%s edited by %s", number, session.user.username)
+        return RedirectResponse(f"/features/{number}", status_code=303)
+
+    @app.post("/features/{number}/comment")
+    async def comment(
+        request: Request,
+        number: int,
+        body: Annotated[str, Form()] = "",
+        answer: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        """A comment on the feature. With `answer`, it answers the factory's question and
+        the feature goes on (from `needs_info` or `blocked_human`)."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        if not body.strip():
+            raise HTTPException(400, "write something first")
+        reply_to = None
+        if answer:
+            await require_owner(session.user, feature)
+            if not waiting_for_answer(feature):
+                raise HTTPException(409, f"F-{number} isn't waiting for an answer")
+            asks = [n for n in await notes.for_feature(feature.repo, number)
+                    if n.kind in ("question", "warning") and n.task_key is None]  # fmt: skip
+            reply_to = asks[-1].id if asks else None
+        await notes.say(feature.repo, number, body, author=session.user.username,
+                        reply_to=reply_to)  # fmt: skip
+        if answer:
+            await enqueue(feature, "answer", session, once=False)
+            return RedirectResponse(f"/features/{number}?queued=answer", status_code=303)
+        return RedirectResponse(f"/features/{number}#activity", status_code=303)
+
+    @app.post("/features/{number}/owner")
+    async def change_owner(
+        request: Request,
+        number: int,
+        owner: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        await require_owner(session.user, feature)
+        if owner not in {u.username for u in await active_users()}:
+            raise HTTPException(400, f"there is no active user {owner!r}")
+        if owner != feature.owner:
+            await features.set_owner(feature, owner)
+            was = feature.owner or "nobody"
+            await notes.post(
+                feature.repo, number, f"{session.user.username} made {owner} the owner (was {was})."
+            )
+        return RedirectResponse(f"/features/{number}", status_code=303)
+
+    @app.post("/features/{number}/{action}")
+    async def feature_action(
+        request: Request,
+        number: int,
+        action: str,
+        reason: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        if action not in actions(feature):
+            raise HTTPException(409, f"F-{number} is {feature.state.display}: can't {action}")
+        await require_owner(session.user, feature)
+        extra: dict[str, Any] = {}
+        if action in NEEDS_REASON:
+            if not reason.strip():
+                raise HTTPException(400, "say why: the agent works from your reason")
+            extra["reason"] = reason.strip()
+            await notes.say(feature.repo, number, f"**{ACTION_LABELS[action]}:** {reason}",
+                            author=session.user.username)  # fmt: skip
+        await enqueue(feature, action, session, extra=extra,
+                      once=action not in ("pause", "resume"))  # fmt: skip
+        return RedirectResponse(f"/features/{number}?queued={action}", status_code=303)
+
+    @app.post("/features/{number}/tasks/{key}/retry")
+    async def retry_task(
+        request: Request, number: int, key: str, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        await require_owner(session.user, feature)
+        task = await tasks.get(feature.repo, feature.number, key)
+        if task is None:
+            raise HTTPException(404, f"F-{number} has no task {key}")
+        if not task_retryable(task):
+            raise HTTPException(409, f"{task.ref} is {task.state.display}: nothing to retry")
+        await enqueue(feature, "retry", session, key=key, since=task.updated_at)
+        return RedirectResponse(f"/features/{number}?queued=retry", status_code=303)
+
+    # ---- review screens: spec, plan (3.4, 3.5) and task (3.6) -----------------------
+
+    def doc_item(feature: Feature, kind: str) -> Item:
+        return Item(repo=feature.repo, gate=kind, feature=feature.number)  # type: ignore[arg-type]
+
+    def task_item(feature: Feature, key: str) -> Item:
+        return Item(repo=feature.repo, gate="code", feature=feature.number, task_key=key)
+
+    async def doc_drafts(feature: Feature, kind: str) -> list[Any]:
+        store = spec_drafts if kind == "spec" else plan_drafts
+        return await store.history(feature.repo, feature.number)
+
+    def current_id(feature: Feature, kind: str) -> int | None:
+        return (feature.data.get(f"{kind}_draft") or {}).get("id")
+
+    @app.get("/features/{number}/{kind}", response_class=HTMLResponse)
+    async def doc_page(
+        request: Request, number: int, kind: str, rev: int | None = None
+    ) -> Response:
+        if kind not in ("spec", "plan"):
+            raise HTTPException(404)
+        session = await require(request)
+        feature = await load(number)
+        drafts = await doc_drafts(feature, kind)
+        if not drafts:
+            raise HTTPException(404, f"F-{number} has no {kind} yet")
+        current = current_id(feature, kind) or drafts[-1].id
+        chosen = next((d for d in drafts if d.id == (rev or current)), None)
+        if chosen is None:
+            raise HTTPException(404, f"no {kind} revision {rev}")
+        index = drafts.index(chosen)
+        before = drafts[index - 1] if index else None
+        hashes = {content_hash(d.markdown): d.id for d in drafts}
+        item = doc_item(feature, kind)
+        subject = content_hash(chosen.markdown)
+        gate = feature.data.get("gate") or {}
+        approval_state = S.SPEC_APPROVAL if kind == "spec" else S.PLAN_APPROVAL
+        context: dict[str, Any] = {
+            "feature": feature, "kind": kind, "drafts": drafts, "draft": chosen,
+            "current": current, "is_current": chosen.id == current, "subject": subject,
+            "document": render_document(chosen.markdown),
+            "anchors": anchors(chosen.markdown),
+            "diff": doc_diff(before.markdown, chosen.markdown) if before else [],
+            "before": before,
+            "threads": await threads.threads(item),
+            "approvals": [(a, hashes.get(a.subject)) for a in await approvals.for_item(item)],
+            "gate": gate if gate.get("kind") == kind and gate.get("subject") == subject else None,
+            "reviewing": feature.state == approval_state and chosen.id == current,
+            "may_edit": await may_act(session.user, feature),
+            "pending": request.query_params.get("queued"),
+            "protection": await statuses.get(feature.repo),
+        }  # fmt: skip
+        if kind == "plan":
+            plan = _parse_plan_or_none(chosen.markdown)
+            spec_info = feature.data.get("spec_draft") or {}
+            spec = None
+            if spec_info.get("id"):
+                spec = _parse_spec_or_none((await spec_drafts.get(spec_info["id"])).markdown)
+            committed_id = (feature.data.get("plan_approved") or {}).get("draft")
+            committed = None
+            if committed_id and committed_id != chosen.id:
+                committed = _parse_plan_or_none((await plan_drafts.get(committed_id)).markdown)
+            states = {t.key: t.state.value
+                      for t in await tasks.for_feature(feature.repo, feature.number)}  # fmt: skip
+            context |= {
+                "plan": plan,
+                "graph": plan_graph(plan, states) if plan else "",
+                "coverage": coverage(spec, plan),
+                "changes": plan_changes(committed, plan) if plan else [],
+                "committed": committed,
+            }
+        return await page_for(request, session, "review_doc.html", context)
+
+    async def doc_for_post(request: Request, number: int, kind: str, csrf_token: str) -> Any:
+        if kind not in ("spec", "plan"):
+            raise HTTPException(404)
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        return session, await load(number)
+
+    async def current_draft(feature: Feature, kind: str, subject: str) -> Any:
+        """The revision a decision is for. It must be the one the person saw."""
+        draft_id = current_id(feature, kind)
+        approval_state = S.SPEC_APPROVAL if kind == "spec" else S.PLAN_APPROVAL
+        if feature.state != approval_state or draft_id is None:
+            raise HTTPException(409, f"the {kind} isn't waiting for review")
+        store = spec_drafts if kind == "spec" else plan_drafts
+        draft = await store.get(draft_id)
+        if content_hash(draft.markdown) != subject:
+            raise HTTPException(409, f"a newer revision of the {kind} exists: reload the page")
+        return draft
+
+    @app.post("/features/{number}/{kind}/comment")
+    async def doc_comment(
+        request: Request, number: int, kind: str,
+        body: Annotated[str, Form()] = "", anchor: Annotated[str, Form()] = "",
+        parent: Annotated[int | None, Form()] = None, rev: Annotated[int, Form()] = 0,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:  # fmt: skip
+        session, feature = await doc_for_post(request, number, kind, csrf_token)
+        if not body.strip():
+            raise HTTPException(400, "write something first")
+        drafts = await doc_drafts(feature, kind)
+        draft = next((d for d in drafts if d.id == rev), None)
+        if draft is None:
+            raise HTTPException(404, f"no {kind} revision {rev}")
+        await threads.comment(
+            doc_item(feature, kind), body.strip(), subject=content_hash(draft.markdown),
+            author=session.user.username, anchor=anchor.strip()[:200], revision=draft.id,
+            parent=parent,
+        )  # fmt: skip
+        return RedirectResponse(f"/features/{number}/{kind}?rev={rev}#threads", status_code=303)
+
+    @app.post("/features/{number}/{kind}/resolve")
+    async def doc_resolve(
+        request: Request, number: int, kind: str, thread: Annotated[int, Form()] = 0,
+        reopen: Annotated[str, Form()] = "", csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:  # fmt: skip
+        session, feature = await doc_for_post(request, number, kind, csrf_token)
+        await threads.set_resolved(doc_item(feature, kind), thread,
+                                   by=None if reopen else session.user.username)  # fmt: skip
+        return RedirectResponse(f"/features/{number}/{kind}#threads", status_code=303)
+
+    @app.post("/features/{number}/{kind}/decide")
+    async def doc_decide(
+        request: Request, number: int, kind: str,
+        verdict: Annotated[str, Form()] = "", subject: Annotated[str, Form()] = "",
+        body: Annotated[str, Form()] = "", csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:  # fmt: skip
+        """Approve, request changes on or withdraw from exactly the revision on screen."""
+        session, feature = await doc_for_post(request, number, kind, csrf_token)
+        if verdict not in ("approve", "request_changes", "withdraw"):
+            raise HTTPException(400, "unknown decision")
+        if verdict == "request_changes" and not body.strip():
+            raise HTTPException(400, "say what should change: the agent works from it")
+        draft = await current_draft(feature, kind, subject)
+        await approvals.record(
+            doc_item(feature, kind), subject=subject, username=session.user.username,
+            verdict=verdict, body=body.strip(), revision=draft.id,  # type: ignore[arg-type]
+        )  # fmt: skip
+        await queue.enqueue("gate.check", {"repo": feature.repo, "number": number}, key=None)
+        log.info("%s %s on F-%s %s by %s", verdict, kind, number, draft.id, session.user.username)
+        return RedirectResponse(f"/features/{number}/{kind}?queued={verdict}", status_code=303)
+
+    @app.post("/features/{number}/{kind}/edit")
+    async def doc_edit(
+        request: Request, number: int, kind: str,
+        markdown: Annotated[str, Form()] = "", subject: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:  # fmt: skip
+        """A person's edit: validated and stored as a new revision by the `*.edit` job."""
+        session, feature = await doc_for_post(request, number, kind, csrf_token)
+        await require_owner(session.user, feature)
+        draft = await current_draft(feature, kind, subject)
+        if not markdown.strip():
+            raise HTTPException(400, f"the {kind} can't be empty")
+        await queue.enqueue(
+            f"{kind}.edit",
+            {"repo": feature.repo, "number": number, "kind": kind, "base": draft.id,
+             "actor": session.user.username, "markdown": markdown},
+            key=f"{kind}.edit:{feature.repo}#{number}:{draft.id}:{content_hash(markdown)}",
+        )  # fmt: skip
+        return RedirectResponse(f"/features/{number}/{kind}?queued=edit", status_code=303)
+
+    async def code_context(item: Item, repo_name: str, pr: int | None, head: str | None) -> Any:
+        """What a code review screen shows (task or pull): the head commit's snapshot, its
+        diff with the threads on each line, and the decisions."""
+        snapshot = await snapshots.get(repo_name, pr, head) if pr and head else None
+        all_threads = await threads.threads(item)
+        by_anchor: dict[str, list[Any]] = {}
+        for t in all_threads:
+            by_anchor.setdefault(t.root.anchor, []).append(t)
+        files = [(f, patch_lines(f.get("patch"))) for f in (snapshot.files if snapshot else [])]
+        lines = [f"{f['filename']}:{ln.new}" for f, pl in files for ln in pl
+                 if ln.kind == "add" and ln.new][:500]  # fmt: skip
+        return {
+            "head": head, "snapshot": snapshot, "files": files, "threads": all_threads,
+            "by_anchor": by_anchor, "line_anchors": lines,
+            "approvals": await approvals.for_item(item),
+            "protection": await statuses.get(repo_name),
+        }  # fmt: skip
+
+    async def code_post(
+        session: Session, item: Item, op: str, *, head: str | None, reviewing: bool,
+        back: str, pr: int | None, form: dict[str, Any],
+    ) -> Response:  # fmt: skip
+        """Comments, thread resolution and decisions on a head commit (§6.5)."""
+        if op == "comment":
+            body = form["body"].strip()
+            if not body:
+                raise HTTPException(400, "write something first")
+            await threads.comment(
+                item, body, subject=head or "", parent=form["parent"],
+                author=session.user.username, anchor=form["anchor"].strip()[:300],
+            )  # fmt: skip
+            return RedirectResponse(f"{back}#threads", status_code=303)
+        if op == "resolve":
+            by = None if form["reopen"] else session.user.username
+            await threads.set_resolved(item, form["thread"], by=by)
+            return RedirectResponse(f"{back}#threads", status_code=303)
+        if op != "decide":
+            raise HTTPException(404)
+        verdict = form["verdict"]
+        if verdict not in ("approve", "request_changes", "withdraw"):
+            raise HTTPException(400, "unknown decision")
+        if not reviewing or not head or not pr:
+            raise HTTPException(409, "nothing is waiting for review here")
+        if form["subject"] != head:
+            raise HTTPException(409, "the branch has a newer commit: reload the page")
+        if verdict == "request_changes" and not form["body"].strip():
+            raise HTTPException(400, "say what should change")
+        await approvals.record(item, subject=head, username=session.user.username,
+                               verdict=verdict, body=form["body"].strip())  # fmt: skip
+        await queue.enqueue("pr.review", {"repo": item.repo, "number": pr}, key=None)
+        log.info("%s on %s at %s by %s", verdict, back, head[:7], session.user.username)
+        return RedirectResponse(f"{back}?queued={verdict}", status_code=303)
+
+    @app.get("/features/{number}/tasks/{key}", response_class=HTMLResponse)
+    async def task_page(request: Request, number: int, key: str) -> Response:
+        session = await require(request)
+        feature = await load(number)
+        task = await tasks.get(feature.repo, feature.number, key)
+        if task is None:
+            raise HTTPException(404, f"F-{number} has no task {key}")
+        head = task.data.get("head")
+        gate = task.data.get("gate") or {}
+        context = await code_context(task_item(feature, key), feature.repo, task.pr, head)
+        context |= {
+            "feature": feature, "task": task,
+            "gate": gate if gate.get("sha") == head else None,
+            "review": task.data.get("review") or {},
+            "reviewing": task.state == TaskState.IN_REVIEW and bool(head),
+            "may_act": await may_act(session.user, feature),
+            "pending": request.query_params.get("queued"),
+        }  # fmt: skip
+        return await page_for(request, session, "task.html", context)
+
+    @app.post("/features/{number}/tasks/{key}/{op}")
+    async def task_post(
+        request: Request, number: int, key: str, op: str,
+        form: Annotated[CodeForm, Depends(code_form)], csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:  # fmt: skip
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        task = await tasks.get(feature.repo, feature.number, key)
+        if task is None:
+            raise HTTPException(404, f"F-{number} has no task {key}")
+        return await code_post(
+            session, task_item(feature, key), op, head=task.data.get("head"),
+            reviewing=task.state == TaskState.IN_REVIEW, pr=task.pr,
+            back=f"/features/{number}/tasks/{key}", form=form,
+        )  # fmt: skip
+
+    # ---- pull requests people opened (3.7) and the admin page (3.8) ------------------
+
+    @app.get("/pulls", response_class=HTMLResponse)
+    async def pulls_page(request: Request) -> Response:
+        session = await require(request)
+        return await page_for(request, session, "pulls.html", {"pulls": await pulls.recent()})
+
+    async def load_pull(number: int) -> Pull:
+        pull = await pulls.by_number(number)
+        if pull is None:
+            raise HTTPException(404, f"the factory hasn't seen pull request #{number}")
+        return pull
+
+    @app.get("/pulls/{number}", response_class=HTMLResponse)
+    async def pull_page(request: Request, number: int) -> Response:
+        session = await require(request)
+        pull = await load_pull(number)
+        gate = pull.data.get("gate") or {}
+        context = await code_context(pull.item, pull.repo, pull.number, pull.head_sha)
+        context |= {
+            "pull": pull, "gate": gate if gate.get("sha") == pull.head_sha else None,
+            "reviewing": pull.state == "open",
+            "pending": request.query_params.get("queued"),
+        }  # fmt: skip
+        return await page_for(request, session, "pull.html", context)
+
+    @app.post("/pulls/{number}/{op}")
+    async def pull_post(
+        request: Request, number: int, op: str,
+        form: Annotated[CodeForm, Depends(code_form)], csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:  # fmt: skip
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        pull = await load_pull(number)
+        return await code_post(
+            session, pull.item, op, head=pull.head_sha, reviewing=pull.state == "open",
+            pr=pull.number, back=f"/pulls/{number}", form=form,
+        )  # fmt: skip
+
+    def require_admin(session: Session) -> None:
+        if not session.user.is_admin:
+            raise HTTPException(403, "only an admin can")
+
+    @app.get("/admin", response_class=HTMLResponse)
+    async def admin_page(request: Request) -> Response:
+        session = await require(request)
+        require_admin(session)
+        context = {
+            "protection": await statuses.get(repo),
+            "foreign": await foreign.recent(),
+            "merges": await merges.recent(repo) if repo else [],
+            "users": await users.list(),
+            "backups": await backups.recent(),
+        }
+        return await page_for(request, session, "admin.html", context)
+
+    @app.post("/admin/foreign/{sha}/acknowledge")
+    async def acknowledge(
+        request: Request, sha: str, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        """An admin accepts a foreign commit (or reverted it first): merging may go on."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        require_admin(session)
+        pending = [f for f in await foreign.unacknowledged() if f.sha == sha]
+        if not pending:
+            raise HTTPException(404, "no unacknowledged foreign commit with that SHA")
+        await foreign.acknowledge(pending[0].repo, sha, by=session.user.username)
+        log.warning("foreign commit %s acknowledged by %s", sha[:7], session.user.username)
+        return RedirectResponse("/admin", status_code=303)
 
     return app
 
@@ -212,13 +1080,17 @@ async def run_web(
     *,
     stop: asyncio.Event,
     sessions: SessionStore | None = None,
+    changes: Changes | None = None,
 ) -> None:
     """Serves the UI on an already bound socket until `stop` is set. Purges expired sessions
-    every hour when given the session store."""
+    every hour when given the session store. Closing `changes` ends the live streams, which
+    would otherwise keep the server from stopping."""
     server = _Server(uvicorn.Config(app, log_level="warning", lifespan="off", proxy_headers=False))
 
     async def stopper() -> None:
         await stop.wait()
+        if changes is not None:
+            changes.close()
         server.should_exit = True
 
     async def purger() -> None:

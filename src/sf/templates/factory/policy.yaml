@@ -8,13 +8,19 @@ planning:
     - task_count_lte: 3
 
 roles:                            # gates refer to roles, never to people
-  feature_owner:     issue_assignee_or_author
-  product_approvers: []           # empty = not used. Later: ["@org/product"]
-  tech_owners:       codeowners_of_affected_packages
-  factory_admins:    ["@you"]     # replace with your GitHub user or "@org/team"
-  release_approvers: ["@you"]     # enforced by the production environment
+  feature_owner:     feature_owner_field
+  product_approvers: []           # empty = not used. Later: ["team:product"]
+  tech_owners:       owners_of_affected_packages
+  factory_admins:    ["you"]      # replace with your factory username, or "team:<name>"
+  release_approvers: ["you"]      # documentation only: the repo's CD enforces it
+
+owners:                           # package path globs → factory users or teams. Last match wins
+  "*":               ["you"]
+  # "services/export/**": ["team:export"]
 
 solo_mode: true                   # one approval counts for every role the approver holds
+                                  # and the author may approve their own change for a role
+                                  # nobody else holds
 
 # tech_owners      = one approval per affected package
 # tech_owners:any  = one approval from the owners of any affected package

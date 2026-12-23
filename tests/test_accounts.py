@@ -86,6 +86,25 @@ async def test_password_change_ends_sessions(pool: Pool) -> None:
         await users.set_password("nobody", "another long password")
 
 
+async def test_github_login_link(pool: Pool) -> None:
+    users, sessions = UserStore(pool), SessionStore(pool)
+    bob = await users.create("bob", PASSWORD)
+    await users.create("eve", PASSWORD)
+    token = await sessions.create(bob)
+    await users.set_github("bob", " @Bob-Smith ")
+    assert (await users.get("bob")).github_login == "Bob-Smith"  # type: ignore[union-attr]
+    assert await sessions.get(token) is not None  # linking doesn't log anyone out
+    with pytest.raises(AccountError, match="already linked"):
+        await users.set_github("eve", "bob-smith")  # GitHub logins ignore case
+    for bad in ("-bob", "a b", "bob_smith", "x" * 40, ""):
+        with pytest.raises(AccountError, match="not a GitHub login"):
+            await users.set_github("eve", bad)
+    await users.set_github("bob", None)
+    assert (await users.get("bob")).github_login is None  # type: ignore[union-attr]
+    with pytest.raises(AccountError, match="no user"):
+        await users.set_github("nobody", "someone")
+
+
 # ---- sessions ----------------------------------------------------------------------
 
 

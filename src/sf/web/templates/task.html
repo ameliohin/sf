@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}{{ task.ref }} {{ task.title }} · Software Factory{% endblock %}
+{% block content %}
+{% set base = "/features/%d/tasks/%s"|format(feature.number, task.key) %}
+<p class="crumbs"><a href="/board">Board</a> / <a href="/features/{{ feature.number }}">F-{{ feature.number }}</a> / {{ task.key }}</p>
+<div class="heading">
+  <h1><span class="id">{{ task.ref }}</span> {{ task.title }}</h1>
+  {% if may_act and task_retryable(task) %}
+  <form method="post" action="{{ base }}/retry">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Retry</button>
+  </form>
+  {% endif %}
+</div>
+
+{% include "_protection.html" %}
+{% if pending %}
+<p class="notice" role="status">Recorded. The gate re-checks within seconds while <code>sf serve</code> runs; reload to see the result.</p>
+{% endif %}
+
+<dl class="facts">
+  <div><dt>State</dt><dd><span class="state state-{{ task.state.value }}">{{ task.state.display }}</span>{% if task.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</dd></div>
+  <div><dt>Pull request</dt><dd>{% if task.pr %}<a href="https://github.com/{{ task.repo }}/pull/{{ task.pr }}">#{{ task.pr }}</a>{% else %}—{% endif %}</dd></div>
+  <div><dt>Head</dt><dd>{% if head %}<code>{{ head[:10] }}</code>{% else %}—{% endif %}</dd></div>
+  <div><dt>Rounds</dt><dd>{{ task.data.get("rounds", 0) }}</dd></div>
+  <div><dt>Attempts</dt><dd>{{ task.attempts }}</dd></div>
+  <div><dt>Cost</dt><dd>${{ "%.2f"|format(task.cost_usd) }}</dd></div>
+  {% if task.data.get("merge_sha") %}<div><dt>Merged</dt><dd><code>{{ task.data.merge_sha[:10] }}</code></dd></div>{% endif %}
+</dl>
+
+<section class="card gate{% if gate and gate.approved %} gate-ok{% endif %}" aria-labelledby="gate-h">
+  <h2 id="gate-h">Gate</h2>
+  {% if gate %}
+  <p><strong>{{ gate.title }}</strong></p>
+  <div class="prose small">{{ gate.summary|markdown }}</div>
+  {% elif reviewing %}<p class="muted">Not checked on this commit yet.</p>
+  {% else %}<p class="muted">{{ task.state.display }}: nothing to review now.</p>{% endif %}
+  {% if review %}
+  <p class="small">Code reviewer on <code>{{ review.sha[:10] }}</code>: <strong>{{ "no blocking issues" if review.verdict == "approve" else "%d blocking issue(s)"|format(review.blocking) }}</strong>, {{ review.findings }} finding(s){% if review.sha != head %} <span class="muted">(an older commit)</span>{% endif %}.</p>
+  {% endif %}
+  {% include "_code_decide.html" %}
+</section>
+
+{% include "_code_review.html" %}
+{% endblock %}

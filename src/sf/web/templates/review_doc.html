@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+{% set Kind = kind|capitalize %}
+{% set label = ("v%d"|format(draft.version)) if kind == "spec" else ("rev %d"|format(draft.revision)) %}
+{% block title %}{{ Kind }} · F-{{ feature.number }} {{ feature.title }} · Software Factory{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/board">Board</a> / <a href="/features/{{ feature.number }}">F-{{ feature.number }}</a> / {{ Kind }}</p>
+<div class="heading">
+  <h1><span class="id">F-{{ feature.number }}</span> {{ Kind }} {{ label }}</h1>
+  <div class="row small">
+    {% if kind == "spec" and feature.data.get("plan_draft") %}<a href="/features/{{ feature.number }}/plan">Plan →</a>{% endif %}
+    {% if kind == "plan" %}<a href="/features/{{ feature.number }}/spec">← Spec</a>{% endif %}
+  </div>
+</div>
+
+{% include "_protection.html" %}
+{% if pending %}
+<p class="notice" role="status">{% if pending == "edit" %}Your edit is being checked. It becomes a new revision within seconds while <code>sf serve</code> runs; reload to see it.{% else %}Recorded. The gate re-checks within seconds while <code>sf serve</code> runs; reload to see the result.{% endif %}</p>
+{% endif %}
+
+<section class="card gate{% if gate and gate.approved %} gate-ok{% endif %}" aria-labelledby="gate-h">
+  <h2 id="gate-h">Gate</h2>
+  {% if not is_current %}
+  <p class="muted">An older revision. Decisions are made on <a href="?rev={{ current }}">the current one</a>.</p>
+  {% elif gate %}
+  <p><strong>{{ gate.title }}</strong></p>
+  <div class="prose small">{{ gate.summary|markdown }}</div>
+  {% elif reviewing %}
+  <p class="muted">Not checked yet: the gate runs within seconds while <code>sf serve</code> runs.</p>
+  {% else %}
+  <p class="muted">{{ feature.state.display }}: the {{ kind }} isn't waiting for review.</p>
+  {% endif %}
+  {% if reviewing %}
+  <div class="decide">
+    <form method="post" action="/features/{{ feature.number }}/{{ kind }}/decide" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="subject" value="{{ subject }}">
+      <input type="hidden" name="verdict" value="approve">
+      <button type="submit"{% if not draft.valid %} disabled title="It doesn't pass validation"{% endif %}>Approve {{ label }}</button>
+    </form>
+    <details class="action-form">
+      <summary>Request changes…</summary>
+      <form method="post" action="/features/{{ feature.number }}/{{ kind }}/decide" class="stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="subject" value="{{ subject }}">
+        <input type="hidden" name="verdict" value="request_changes">
+        <label>What should change? <textarea name="body" rows="4" required></textarea></label>
+        <p class="muted">The {{ "spec writer" if kind == "spec" else "decomposer" }} revises the {{ kind }} from your words and every open thread below, then it comes back here.</p>
+        <div class="row"><button type="submit">Request changes</button></div>
+      </form>
+    </details>
+    {% if approvals|selectattr("0.username", "equalto", session.user.username)|selectattr("1", "equalto", draft.id)|list %}
+    <form method="post" action="/features/{{ feature.number }}/{{ kind }}/decide" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="subject" value="{{ subject }}">
+      <input type="hidden" name="verdict" value="withdraw">
+      <button type="submit" class="secondary">Withdraw my decision</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+{% if draft.issues %}
+<section class="card problems" aria-labelledby="problems-h">
+  <h2 id="problems-h">Validation problems ({{ draft.issues|length }})</h2>
+  <p class="muted">No approval overrules these. Edit the {{ kind }}, or request changes.</p>
+  <ul>{% for i in draft.issues %}<li><code>{{ i.code }}</code> {{ i.message }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+<div class="revisions small">
+  Revisions:
+  {% for d in drafts %}
+  {% if d.id == draft.id %}<strong>{{ d.id }}</strong>{% else %}<a href="?rev={{ d.id }}">{{ d.id }}</a>{% endif %}{% if d.id == current %} <span class="tag">current</span>{% endif %}{% if d.author %} <span class="muted">by {{ d.author }}</span>{% endif %}{% if not d.valid %} <span class="tag warn">invalid</span>{% endif %}{% if not loop.last %} ·{% endif %}
+  {% endfor %}
+  · <span class="muted">{{ draft.created_at|when }}{% if draft.author %}, edited by {{ draft.author }}{% else %}, by the agent{% endif %}</span>
+</div>
+
+{% if kind == "plan" and plan %}
+<section aria-labelledby="graph-h">
+  <h2 id="graph-h">Tasks and dependencies</h2>
+  <div class="graph-wrap">{{ graph }}</div>
+</section>
+<section aria-labelledby="changes-h">
+  <h2 id="changes-h">{% if committed %}Against the committed plan (rev {{ committed.revision }}){% else %}Tasks{% endif %}</h2>
+  <table class="list">
+    <thead><tr><th>Task</th><th>Change</th><th>What</th></tr></thead>
+    <tbody>
+      {% for c in changes %}
+      <tr><td><a href="#{{ c.key|anchor_id }}"><span class="id">{{ c.key }}</span></a> {{ c.title }}</td><td><span class="tag change-{{ c.change }}">{{ c.change }}</span></td><td class="muted">{{ c.what }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+<section aria-labelledby="coverage-h">
+  <h2 id="coverage-h">Acceptance criteria coverage</h2>
+  {% if coverage %}
+  <table class="list">
+    <thead><tr><th>AC</th><th>Implemented by</th></tr></thead>
+    <tbody>
+      {% for c in coverage %}
+      <tr{% if not c.tasks %} class="uncovered"{% endif %}><td><span class="id">{{ c.ac }}</span> {{ c.title }}</td><td>{{ c.tasks|join(", ") if c.tasks else "nothing" }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No spec to check coverage against.</p>{% endif %}
+</section>
+{% endif %}
+
+<div class="review-layout">
+  <article class="card document prose" aria-label="{{ Kind }}">{{ document }}</article>
+
+  <aside id="threads" aria-labelledby="threads-h">
+    <h2 id="threads-h">Threads</h2>
+    <form method="post" action="/features/{{ feature.number }}/{{ kind }}/comment" class="stack card">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="rev" value="{{ draft.id }}">
+      <label>On <select name="anchor"><option value="">the whole {{ kind }}</option>{% for a in anchors %}<option>{{ a }}</option>{% endfor %}</select></label>
+      <label class="sr-only" for="thread-body">Comment</label>
+      <textarea id="thread-body" name="body" rows="3" required placeholder="Start a thread. Open threads go to the agent with the next revision."></textarea>
+      <div class="row"><button type="submit" class="secondary">Comment</button></div>
+    </form>
+    {% if not threads %}<p class="muted">No threads yet.</p>{% endif %}
+    {% for t in threads|sort(attribute="open", reverse=True) %}
+    <div class="thread{% if not t.open %} resolved{% endif %}">
+      <div class="meta small">{% if t.root.anchor %}<a href="#{{ t.root.anchor|anchor_id }}">{{ t.root.anchor }}</a> · {% endif %}{% if t.root.revision and t.root.revision != draft.id %}on revision {{ t.root.revision }} · {% endif %}{% if not t.open %}resolved by {{ t.root.resolved_by }}{% endif %}</div>
+      {% for c in [t.root] + t.replies %}
+      <div class="comment"><strong>{{ c.author or "agent" }}</strong> <span class="muted small">{{ c.created_at|when }}</span><div class="prose">{{ c.body|markdown }}</div></div>
+      {% endfor %}
+      <div class="row small">
+        <details><summary>Reply</summary>
+          <form method="post" action="/features/{{ feature.number }}/{{ kind }}/comment" class="stack">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="rev" value="{{ draft.id }}">
+            <input type="hidden" name="parent" value="{{ t.root.id }}">
+            <input type="hidden" name="anchor" value="{{ t.root.anchor }}">
+            <textarea name="body" rows="2" required aria-label="Reply"></textarea>
+            <div class="row"><button type="submit" class="secondary">Reply</button></div>
+          </form>
+        </details>
+        <form method="post" action="/features/{{ feature.number }}/{{ kind }}/resolve" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="thread" value="{{ t.root.id }}">
+          {% if not t.open %}<input type="hidden" name="reopen" value="1">{% endif %}
+          <button type="submit" class="link">{{ "Resolve" if t.open else "Reopen" }}</button>
+        </form>
+      </div>
+    </div>
+    {% endfor %}
+
+    <h2>Decisions</h2>
+    {% if not approvals %}<p class="muted">None yet.</p>{% endif %}
+    <ol class="steps small">
+      {% for a, rev in approvals|reverse %}
+      <li><strong>{{ a.username }}</strong> {{ {"approve": "approved", "request_changes": "requested changes on", "withdraw": "withdrew from"}[a.verdict] }} {% if rev %}<a href="?rev={{ rev }}">revision {{ rev }}</a>{% else %}an unknown revision{% endif %}{% if rev and rev != current %} <span class="muted">(stale)</span>{% endif %} <span class="muted">{{ a.created_at|when }}</span>{% if a.body %}<div class="prose">{{ a.body|markdown }}</div>{% endif %}</li>
+      {% endfor %}
+    </ol>
+  </aside>
+</div>
+
+{% if diff %}
+<details class="card diff-card" open>
+  <summary>Changes from revision {{ before.id }}</summary>
+  <pre class="diff">{% for line in diff %}<span class="d-{{ line.kind }}">{{ {"add": "+", "del": "-", "ctx": " ", "hunk": ""}[line.kind] }}{{ line.text }}</span>
+{% endfor %}</pre>
+</details>
+{% endif %}
+
+{% if reviewing and may_edit %}
+<details class="card edit" id="edit">
+  <summary>Edit the {{ kind }}</summary>
+  <form method="post" action="/features/{{ feature.number }}/{{ kind }}/edit" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="subject" value="{{ subject }}">
+    <textarea name="markdown" rows="30" class="mono" aria-label="{{ Kind }} markdown">{{ draft.markdown }}</textarea>
+    <p class="muted">Your edit becomes a new revision once it is checked like the agent's. Approvals of this revision then no longer count.{% if kind == "plan" %} The plan is re-rendered the standard way.{% endif %}</p>
+    <div class="row"><button type="submit">Save as a new revision</button></div>
+  </form>
+</details>
+{% endif %}
+{% endblock %}

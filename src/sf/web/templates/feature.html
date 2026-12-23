@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}F-{{ feature.number }} {{ feature.title }} · Software Factory{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/board">Board</a> / F-{{ feature.number }}</p>
+<div class="heading">
+  <h1><span class="id">F-{{ feature.number }}</span> {{ feature.title }}</h1>
+  <div class="row">
+    {% for action in actions if action not in needs_reason %}
+    <form method="post" action="/features/{{ feature.number }}/{{ action }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit"{% if action == "cancel" %} class="secondary danger"{% elif action in ("pause", "resume") %} class="secondary"{% endif %}>{{ action_labels[action] }}</button>
+    </form>
+    {% endfor %}
+  </div>
+</div>
+
+{% if pending %}
+<p class="notice" role="status">{{ (action_labels.get(pending) or pending)|capitalize }} requested. The factory picks it up within seconds while <code>sf serve</code> runs; reload to see the result.</p>
+{% endif %}
+{% if feature.paused_at %}
+<p class="notice" role="status">Paused by {{ feature.paused_by }} on {{ feature.paused_at|when }}. Nothing new starts until it is resumed; work already running finishes its current step.</p>
+{% endif %}
+
+<dl class="facts">
+  <div><dt>State</dt><dd><span class="state state-{{ feature.state.value }}">{{ feature.state.display }}</span>{% if feature.blocked_from %} <span class="muted">in {{ feature.blocked_from.display }}</span>{% endif %}</dd></div>
+  <div><dt>Owner</dt><dd>
+    {% if may_act and users|length > 1 %}
+    <form method="post" action="/features/{{ feature.number }}/owner" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <select name="owner" aria-label="Owner">
+        {% for u in users %}<option value="{{ u.username }}"{% if u.username == feature.owner %} selected{% endif %}>{{ u.display_name }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="link">Change</button>
+    </form>
+    {% else %}{{ feature.owner or "—" }}{% endif %}
+  </dd></div>
+  <div><dt>Repo</dt><dd>{{ feature.repo }}</dd></div>
+  <div><dt>Cost</dt><dd>${{ "%.2f"|format(feature.cost_usd) }}</dd></div>
+  {% if feature.data.get("spec_draft") %}<div><dt>Spec</dt><dd><a href="/features/{{ feature.number }}/spec">{% if feature.state.value == "spec_approval" %}Review{% else %}Open{% endif %}</a>{% if feature.spec_version %} · v{{ feature.spec_version }} approved{% endif %}</dd></div>{% endif %}
+  {% if feature.data.get("plan_draft") %}<div><dt>Plan</dt><dd><a href="/features/{{ feature.number }}/plan">{% if feature.state.value == "plan_approval" %}Review{% else %}Open{% endif %}</a>{% if feature.plan_revision %} · rev {{ feature.plan_revision }} approved{% endif %}</dd></div>{% endif %}
+</dl>
+
+{% for action in actions if action in needs_reason %}
+<details class="action-form">
+  <summary>{{ action_labels[action] }}…</summary>
+  <form method="post" action="/features/{{ feature.number }}/{{ action }}" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Why? <textarea name="reason" rows="4" required placeholder="{% if action == 'replan' %}What should change in the plan: tasks to add, split or drop{% else %}What is wrong with the spec, and what it should say instead{% endif %}"></textarea></label>
+    <p class="muted">{% if action == "replan" %}The decomposer writes a new plan revision from the current plan and your reason. Merged tasks stay; new tasks don't start until the new plan is approved.{% else %}The spec writer drafts a new spec version from the committed one and your reason; a new plan follows it. New tasks don't start meanwhile.{% endif %}</p>
+    <div class="row"><button type="submit">{{ action_labels[action] }}</button></div>
+  </form>
+</details>
+{% endfor %}
+
+{% if answering %}
+<section class="card answer" id="answer">
+  <h2>{% if feature.state.value == "needs_info" %}The factory has questions{% else %}The factory stopped and needs you{% endif %}</h2>
+  {% set asks = notes|selectattr("kind", "in", ["question", "warning"])|rejectattr("task_key")|list %}
+  {% if asks %}<div class="prose">{{ asks[-1].body|markdown }}</div>{% endif %}
+  <form method="post" action="/features/{{ feature.number }}/comment" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="answer" value="1">
+    <label>Your answer <textarea name="body" rows="5" required></textarea></label>
+    <p class="muted">The agent reads your answer with the feature's description and goes on. If nothing needs saying, press <strong>Retry</strong> above instead.</p>
+    <div class="row"><button type="submit">Answer and continue</button></div>
+  </form>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Description</h2>
+  {% if feature.description %}<div class="prose">{{ feature.description|markdown }}</div>{% else %}<p class="muted">No description.</p>{% endif %}
+  {% if may_act and feature.state.value not in ("done", "cancelled") %}
+  <details class="edit">
+    <summary>Edit</summary>
+    <form method="post" action="/features/{{ feature.number }}/edit" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label>Title <input name="title" value="{{ feature.title }}" maxlength="200" required></label>
+      <label>Description <textarea name="description" rows="10">{{ feature.description }}</textarea></label>
+      <p class="muted">Agents read the new text the next time they run.</p>
+      <div class="row"><button type="submit">Save</button></div>
+    </form>
+  </details>
+  {% endif %}
+</section>
+
+{% if tasks %}
+<section>
+  <h2>Tasks</h2>
+  <table class="list">
+    <thead><tr><th>Task</th><th>State</th><th>PR</th><th class="num">Attempts</th><th class="num">Cost</th><th></th></tr></thead>
+    <tbody>
+      {% for t in tasks %}
+      <tr>
+        <td><a href="/features/{{ feature.number }}/tasks/{{ t.key }}"><span class="id">{{ t.key }}</span> {{ t.title }}</a></td>
+        <td><span class="state state-{{ t.state.value }}">{{ t.state.display }}</span>{% if t.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</td>
+        <td>{% if t.pr %}<a href="https://github.com/{{ t.repo }}/pull/{{ t.pr }}">#{{ t.pr }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="num">{{ t.attempts }}</td>
+        <td class="num">${{ "%.2f"|format(t.cost_usd) }}</td>
+        <td>{% if may_act and task_retryable(t) %}
+          <form method="post" action="/features/{{ feature.number }}/tasks/{{ t.key }}/retry">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="link">Retry</button>
+          </form>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+<section id="activity">
+  <h2>Activity</h2>
+  <form method="post" action="/features/{{ feature.number }}/comment" class="stack comment-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="sr-only" for="comment-body">Comment</label>
+    <textarea id="comment-body" name="body" rows="3" required placeholder="Comment on the feature. Agents read comments as discussion."></textarea>
+    <div class="row"><button type="submit" class="secondary">Comment</button></div>
+  </form>
+  {% if not notes and not history %}<p class="muted">Nothing yet.</p>{% endif %}
+  <ol class="timeline">
+    {% for n in notes|reverse %}
+    <li class="note note-{{ n.kind }}">
+      <div class="meta">{% if n.author %}<strong>{{ n.author }}</strong>{% if n.reply_to %} answered{% endif %} · {% endif %}{% if n.task_key %}<span class="id">{{ n.task_key }}</span> {% endif %}{{ n.created_at|when }}</div>
+      <div class="prose">{{ n.body|markdown }}</div>
+      {% if n.details %}<details class="attachment"><summary>{{ n.details_title or "Details" }}</summary><div class="prose">{{ n.details|markdown }}</div></details>{% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  <details class="history">
+    <summary>State history ({{ history|length }})</summary>
+    <ol class="steps">
+      {% for h in history|reverse %}
+      <li><span class="muted">{{ h.at|when }}</span> <span class="state state-{{ h.to_state.value }}">{{ h.to_state.display }}</span> {{ h.reason }}</li>
+      {% endfor %}
+    </ol>
+  </details>
+</section>
+{% endblock %}

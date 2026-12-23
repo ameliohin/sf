@@ -38,7 +38,12 @@ CONDITION_KEYS = frozenset(
         "has_kind",
     }
 )
-_MEMBER_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9._-]+)?$")
+_MEMBER_RE = re.compile(
+    r"^(?:(?:team:)?[a-z0-9][a-z0-9_-]{0,38}"  # a factory user, or team:<name>
+    r"|@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)$"  # legacy: a linked GitHub login
+)
+"""Policy members are factory accounts (§3.4): `alexander`, `team:platform`. `@login` is
+the GitHub-era form: it means the factory user linked to that GitHub login."""
 _DURATION_RE = re.compile(r"^(\d+)\s*([smhd])$")
 _DURATION_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 
@@ -97,20 +102,30 @@ class PlanningPolicy(_Strict):
     combined_if: Conditions = Field(default_factory=list[Condition])
 
 
-class Roles(_Strict):
-    feature_owner: Literal["issue_assignee_or_author", "issue_author"] = "issue_assignee_or_author"
-    product_approvers: list[str] = Field(default_factory=list[str])
-    tech_owners: Literal["codeowners_of_affected_packages"] = "codeowners_of_affected_packages"
-    factory_admins: list[str] = Field(min_length=1)
-    release_approvers: list[str] = Field(default_factory=list[str])
+def _check_members(members: list[str]) -> list[str]:
+    for m in members:
+        if not _MEMBER_RE.match(m):
+            raise ValueError(f"{m!r} is not a factory user, 'team:<name>' or a linked '@login'")
+    return members
 
-    @field_validator("product_approvers", "factory_admins", "release_approvers")
-    @classmethod
-    def _members(cls, members: list[str]) -> list[str]:
-        for m in members:
-            if not _MEMBER_RE.match(m):
-                raise ValueError(f"{m!r} is not '@user' or '@org/team'")
-        return members
+
+Members = Annotated[list[str], AfterValidator(_check_members)]
+
+
+class Roles(_Strict):
+    # The feature's owner field in the factory (§6.2). The issue-based values are from
+    # before features left GitHub and mean the same now.
+    feature_owner: Literal["feature_owner_field", "issue_assignee_or_author", "issue_author"] = (
+        "feature_owner_field"
+    )
+    product_approvers: Members = Field(default_factory=list[str])
+    # The policy's `owners` of the affected packages. The CODEOWNERS name is from before
+    # owners moved into the policy; it reads CODEOWNERS only while `owners` is empty.
+    tech_owners: Literal["owners_of_affected_packages", "codeowners_of_affected_packages"] = (
+        "owners_of_affected_packages"
+    )
+    factory_admins: Members = Field(min_length=1)
+    release_approvers: Members = Field(default_factory=list[str])
 
 
 class ApprovalGate(_Strict):
@@ -160,9 +175,22 @@ class Reminders(_Strict):
         return value
 
 
+def _check_owners(owners: dict[str, list[str]]) -> dict[str, list[str]]:
+    for glob, members in owners.items():
+        if not members:
+            raise ValueError(f"owners[{glob!r}] is empty: name at least one owner")
+        _check_members(members)
+    return owners
+
+
 class Policy(_Strict):
     planning: PlanningPolicy = Field(default_factory=PlanningPolicy)
     roles: Roles
+    owners: Annotated[dict[str, list[str]], AfterValidator(_check_owners)] = Field(
+        default_factory=dict[str, list[str]]
+    )
+    """Package path globs → factory users or teams: the `tech_owners` of what they match.
+    The last matching glob wins. Replaces CODEOWNERS (§6.4)."""
     solo_mode: bool = False
     gates: Gates
     risk: RiskPolicy = Field(default_factory=RiskPolicy)

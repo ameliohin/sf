@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Your account · Software Factory{% endblock %}
+{% block content %}
+<h1>{{ session.user.display_name }} <span class="muted">({{ session.user.username }})</span></h1>
+{% if added %}<p class="notice" role="status">Passkey added. Next time, log in with it.</p>{% endif %}
+
+<section class="card" aria-labelledby="pk-h">
+  <h2 id="pk-h">Passkeys</h2>
+  <p class="muted">Log in with your device's screen lock or a security key instead of your password. Passkeys work over HTTPS, or on localhost.</p>
+  {% if passkeys %}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Added</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+      {% for p in passkeys %}
+      <tr>
+        <td>{{ p.name }}</td>
+        <td class="muted">{{ p.created_at|when }}</td>
+        <td class="muted">{{ p.last_used_at|when if p.last_used_at else "never" }}</td>
+        <td>
+          <form method="post" action="/account/passkeys/{{ p.id }}/delete">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="link">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">No passkeys yet.</p>{% endif %}
+  <div class="row" data-passkey-add hidden>
+    <label>Name <input name="passkey-name" placeholder="e.g. Laptop" maxlength="60" data-passkey-name></label>
+    <button type="button" data-passkey-action="add">Add a passkey</button>
+  </div>
+  <p class="error" role="alert" hidden data-passkey-error></p>
+  <p class="muted small" data-passkey-unsupported hidden>This browser doesn't support passkeys here.</p>
+  <p class="muted small">Your password is set with <code>sf user passwd</code> on the factory's machine.</p>
+</section>
+{% endblock %}

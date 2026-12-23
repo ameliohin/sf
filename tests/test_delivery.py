@@ -1,4 +1,5 @@
-"""Delivery: scheduler, path locks, coder, task PR, merge → dependents (roadmap 2.1-2.3)."""
+"""Delivery: scheduler, path locks, coder, task PR, the code gate, SF merges → dependents
+(roadmap 2.1-2.3, 3.6-3.7)."""
 
 from __future__ import annotations
 
@@ -13,13 +14,14 @@ import pytest
 
 from sf.agents.base import AgentRequest, AgentResult, ToolPolicy, Usage
 from sf.db import Pool
+from sf.gate.store import ApprovalStore, Item, MergeLog, SnapshotStore, ThreadStore
 from sf.github.client import Page
 from sf.github.repo import FileChange, Repo
 from sf.jobs.queue import JobQueue
 from sf.models.config import Backend
 from sf.orchestrator.delivery import JOB_TRAILER, DeliveryFlow, TaskRunStore, delivered
 from sf.orchestrator.feature import FeatureState, FeatureStore
-from sf.orchestrator.planning import PlanningFlow
+from sf.orchestrator.notes import Note, NoteStore
 from sf.orchestrator.tasks import TaskState, TaskStore
 from sf.pipelines.delivery.coder import Coder, CodeResult, CoderOutput, TestResult
 from sf.pipelines.delivery.deploys import DeployTracker
@@ -27,10 +29,9 @@ from sf.pipelines.delivery.reviewer import Finding, Reviewer, ReviewResult
 from sf.repo.paths import allowed, matches, overlap
 from sf.sandbox import ExecResult, Mount
 from sf.workspace import RepoMirror, Workspace
-from tests.test_plan_flow import GOOD, PlanRepo, closed, task
+from tests.test_gate import FakeRepo
+from tests.test_plan_flow import GOOD, Planner, task
 from tests.test_plan_flow import decomposing as decomposing
-from tests.test_plan_flow import gh as gh
-from tests.test_plan_flow import run_jobs as run_planning_jobs
 from tests.test_planning import REPO, job
 from tests.test_spec_writer import repo as repo
 from tests.test_spec_writer import spec
@@ -168,11 +169,11 @@ async def test_coder_runs_the_repos_lint_checks_before_the_tests(repo: Path) -> 
 # ---- the flow --------------------------------------------------------------------------
 
 
-class TaskRepo(PlanRepo):
+class TaskRepo(FakeRepo):
     """Adds branches, API commits and task PRs to the planning fake."""
 
-    def __init__(self, root: Path) -> None:
-        super().__init__(root)
+    def __init__(self) -> None:
+        super().__init__()
         self.branches: dict[str, str] = {}
         self.messages: dict[str, str] = {}
         self.commits: list[tuple[str, dict[str, Any]]] = []
@@ -181,7 +182,7 @@ class TaskRepo(PlanRepo):
         self.gh = cast(Any, self)
         self.ci: dict[str, list[dict[str, Any]]] = {}  # head sha → check runs
         self.named_checks: dict[tuple[str, str], dict[str, Any]] = {}  # (name, sha) → run
-        self.posted: list[dict[str, Any]] = []  # reviews SF posted
+        self.task_merges: list[str] = []
         self.files = [{"filename": "packages/notes-core/src/core.py", "status": "modified",
                        "additions": 2, "deletions": 1,
                        "patch": "@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3"}]  # fmt: skip
@@ -190,7 +191,7 @@ class TaskRepo(PlanRepo):
         return Page(200, {"message": self.messages[url.rsplit("/", 1)[1]]})
 
     async def branch_sha(self, branch: str) -> str | None:
-        return self.branches.get(branch)
+        return self.branches.get(branch, "main0" if branch == "main" else None)
 
     async def commit_files(self, branch: str, *, parent: str, files: dict[str, Any],
                            message: str) -> str:  # fmt: skip
@@ -206,7 +207,7 @@ class TaskRepo(PlanRepo):
 
     async def open_pull(self, **kw: Any) -> dict[str, Any]:
         if not kw["head"].startswith("sf/task-"):
-            return await super().open_pull(**kw)
+            return await super().open_pull(**kw)  # a spec or plan commit PR
         n = 30 + len(self.pulls)
         pr = {**kw, "number": n, "head": {"ref": kw["head"], "sha": self.branches[kw["head"]]},
               "base": {"ref": "main"}, "user": {"login": "sf[bot]"},
@@ -240,19 +241,15 @@ class TaskRepo(PlanRepo):
             name=name, sha=sha, conclusion=conclusion, title=title, summary=summary
         )
 
-    async def post_review(self, number: int, *, sha: str, body: str,
-                          comments: list[dict[str, Any]]) -> dict[str, Any]:  # fmt: skip
-        review = {
-            "id": 900 + len(self.posted),
-            "user": {"login": "sf[bot]"},
-            "state": "COMMENTED",
-            "commit_id": sha,
-            "body": body,
-            "comments": comments,
-        }
-        self.posted.append(review)
-        self.reviews_.append(review)
-        return review
+    async def merge_at(self, number: int, sha: str, method: str = "squash") -> tuple[Any, Any]:
+        pr = next((p for p in self.pulls.values() if p["number"] == number), None)
+        if pr is None:
+            return await super().merge_at(number, sha, method)
+        assert pr["head"]["sha"] == sha, "the merge must be pinned to the head"
+        self.task_merges.append(sha)
+        merge_sha = f"t{len(self.task_merges)}".ljust(40, "0")
+        pr.update(state="closed", merge_commit_sha=merge_sha, merged_at="2026-12-23T12:00:00Z")
+        return merge_sha, None
 
 
 class StubCoder:
@@ -277,29 +274,42 @@ def done(files: dict[str, Any] | None = None) -> CodeResult:
 
 @pytest.fixture
 async def in_delivery(
-    decomposing: tuple[PlanningFlow, Any, Any, Any], pool: Pool, gh: Any, repo: Path
+    decomposing: tuple[Planner, Any, Any], pool: Pool
 ) -> tuple[DeliveryFlow, TaskRepo, StubCoder]:
-    """The plan from test_plan_flow merged: T1 (#100) ready, T2 (#101) blocked."""
-    flow, _, agent, _ = decomposing
-    fake = TaskRepo(repo)
-    assert flow.repos is not None
-    fake.__dict__.update({k: v for k, v in vars(flow.repos(REPO)).items()
-                          if k not in fake.__dict__})  # fmt: skip
+    """The plan from test_plan_flow approved and committed: F-3/T1 ready, F-3/T2 blocked."""
+    planner, agent, _ = decomposing
+    flow = planner.flow
+    fake = TaskRepo()
+    shared = ("main", "branch", "merges")
+    fake.__dict__.update({k: v for k, v in vars(planner.fake).items()
+                          if k not in fake.__dict__ or k in shared})  # fmt: skip
+    fake.task_merges = []
     flow.repos = lambda r: cast(Repo, fake)
-    flow.approvals.repos = flow.repos  # type: ignore[union-attr]
+    assert flow.gatekeeper is not None
+    flow.gatekeeper.repos = flow.repos
+    planner.fake = fake
     agent.plans.append(GOOD)
-    await run_planning_jobs(flow, pool, "plan.draft")
-    await run_planning_jobs(flow, pool, "plan.pr")
-    fake.submit(9, "APPROVED")
-    fake.state, fake.merged = "closed", True
-    await flow.pr_closed(closed(21))
-    await run_planning_jobs(flow, pool, "plan.apply")
+    await planner.run("plan.draft")
+    await planner.decide_plan("approve")
+    await planner.run("gate.check")
+    await planner.run("plan.apply")
     coder = StubCoder()
     delivery = DeliveryFlow(
         flow.store, TaskStore(pool), TaskRunStore(pool), JobQueue(pool),
-        flow.issues, flow.repos, planning=flow, coder=cast(Coder, coder), max_parallel=2,
+        flow.notes, flow.repos, planning=flow, gatekeeper=flow.gatekeeper,
+        threads=ThreadStore(pool), snapshots=SnapshotStore(pool),
+        coder=cast(Coder, coder), max_parallel=2,
     )  # fmt: skip
     return delivery, fake, coder
+
+
+T1_ITEM = Item(repo=REPO, gate="code", feature=3, task_key="T1")
+
+
+async def decide(pool: Pool, sha: str, verdict: str = "approve", body: str = "") -> None:
+    """What the task screen does: record the decision on the head commit."""
+    await ApprovalStore(pool).record(T1_ITEM, subject=sha, username="alexander",
+                                     verdict=verdict, body=body)  # type: ignore[arg-type]  # fmt: skip
 
 
 async def run_delivery(d: DeliveryFlow, pool: Pool, kind: str) -> list[dict[str, Any]]:
@@ -314,57 +324,68 @@ async def run_delivery(d: DeliveryFlow, pool: Pool, kind: str) -> list[dict[str,
 
 
 def merged_job(pr: int) -> Any:
-    return closed(pr)
+    return job("pr.closed", pr).model_copy(
+        update={"payload": {"repo": REPO, "number": pr, "merged": True}}
+    )
+
+
+def task_job(kind: str, key: str, jid: int = 1) -> Any:
+    return job(kind, 3).model_copy(update={
+        "id": jid, "key": f"{kind}-{jid}", "payload": {"repo": REPO, "feature": 3, "key": key},
+    })  # fmt: skip
+
+
+async def notes_of(pool: Pool, key: str | None = None) -> list[Note]:
+    return [n for n in await NoteStore(pool).for_feature(REPO, 3) if key in (None, n.task_key)]
 
 
 async def test_task_goes_from_ready_to_merged_and_unblocks_its_dependent(
-    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool, gh: Any
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
 ) -> None:
     delivery, fake, coder = in_delivery
     tasks = TaskStore(pool)
-    assert "Ready tasks start automatically" in gh.comments[3][-1]["body"]
+    assert "Ready tasks start automatically" in (await notes_of(pool))[-1].body
 
     # The plan's apply queued a schedule: T1 starts, T2 waits for it.
     [scheduled] = await run_delivery(delivery, pool, "task.schedule")
-    assert scheduled == {"started": [100], "waiting": {}}
-    t1 = await tasks.by_issue(REPO, 100)
+    assert scheduled == {"started": ["F-3/T1"], "waiting": {}}
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.IN_PROGRESS and t1.attempts == 1
-    assert gh.labels_of(100) == ["sf:state/in_progress", "sf:task"]
 
-    # The coder's change becomes an API commit on sf/task-100 and a PR.
+    # The coder's change becomes an API commit on sf/task-3-t1 and a PR.
     coder.results.append(done())
     [coded] = await run_delivery(delivery, pool, "task.code")
     assert coded["state"] == "in_review" and coded["pr"] == 30
     [(branch, files)] = fake.commits
-    assert branch == "sf/task-100" and list(files) == ["packages/notes-core/src/core.py"]
+    assert branch == "sf/task-3-t1" and list(files) == ["packages/notes-core/src/core.py"]
     message = fake.messages[coded["commit"]]
     assert (
         message.startswith("Filter by all tags\n\nAdds the filter.")
-        and f"{JOB_TRAILER}:" in message
+        and f"Task F-3/T1\n{JOB_TRAILER}:" in message
     )
-    pr = fake.pulls["sf/task-100"]
-    assert pr["body"].startswith("Closes #100 · Part of #3 · Plan key T1")
-    assert pr["title"] == "Filter by all tags in the core (#3 T1)"
+    pr = fake.pulls["sf/task-3-t1"]
+    assert pr["body"].startswith("Task F-3/T1: Filter by all tags in the core")
+    assert "Closes #" not in pr["body"]
+    assert pr["title"] == "Filter by all tags in the core (F-3/T1)"
     assert coder.calls[0]["task"].key == "T1" and "### AC-1" in coder.calls[0]["spec_text"]
-    t1 = await tasks.by_issue(REPO, 100)
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.pr == 30 and t1.cost_usd == Decimal("0.5")
-    assert "**PR:** #30" in gh.issues[100]["body"]
-    assert any("Implemented in #30" in c["body"] for c in gh.comments[100])
-    assert "in review: #100" in gh.issues[3]["body"]
+    [implemented] = await notes_of(pool, "T1")
+    assert implemented.body.startswith("T1 is implemented in [PR #30]")
 
     # Merged: T1 done, T2 ready and scheduled next.
     result = await delivery.pr_closed(merged_job(30))
-    assert result == {"state": "merged", "unblocked": [101], "deploy_targets": []}
-    assert gh.labels_of(101) == ["sf:state/ready", "sf:task"]
+    assert result == {"state": "merged", "unblocked": ["T2"], "deploy_targets": []}
+    t2 = await tasks.get(REPO, 3, "T2")
+    assert t2 and t2.state == T.READY
     [scheduled] = await run_delivery(delivery, pool, "task.schedule")
-    assert scheduled["started"] == [101]
+    assert scheduled["started"] == ["F-3/T2"]
 
     coder.results.append(done({"apps/notes-cli/src/cli.py": FileChange(b"y\n")}))
     [coded] = await run_delivery(delivery, pool, "task.code")
     assert (await delivery.pr_closed(merged_job(coded["pr"])))["state"] == "merged"
     feature = await FeatureStore(pool).get(REPO, 3)
     assert feature and feature.state == FeatureState.VERIFYING  # every task merged
-    assert "2/2 done" in gh.issues[3]["body"]
 
 
 async def test_a_retried_job_reuses_its_commit(
@@ -375,7 +396,7 @@ async def test_a_retried_job_reuses_its_commit(
     claimed = await JobQueue(pool).claim("w", kinds=["task.code"])
     assert claimed is not None
     # The first attempt committed, then died before opening the PR.
-    fake.branches["sf/task-100"] = "c" * 40
+    fake.branches["sf/task-3-t1"] = "c" * 40
     fake.messages["c" * 40] = f"Filter\n\n{JOB_TRAILER}: {claimed.id}"
     async with pool.connection() as conn:
         await conn.execute(
@@ -385,59 +406,66 @@ async def test_a_retried_job_reuses_its_commit(
         )
     result = await delivery.code(claimed)
     assert result["commit"] == "c" * 40 and coder.calls == [] and fake.commits == []
-    assert "> Did it." in fake.pulls["sf/task-100"]["body"]
+    assert "> Did it." in fake.pulls["sf/task-3-t1"]["body"]
 
 
 async def test_path_locks_and_blocked_tasks(
-    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool, gh: Any
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
 ) -> None:
     delivery, _, coder = in_delivery
     tasks = TaskStore(pool)
-    t2 = await tasks.by_issue(REPO, 101)
+    t2 = await tasks.get(REPO, 3, "T2")
     assert t2 is not None
     await tasks.move(t2, T.READY)  # pretend T2 didn't depend on T1
     await delivery._planned(t2)  # pyright: ignore[reportPrivateUsage]
     delivery._plans[(REPO, 3, "1")].tasks[1].touches = ["packages/notes-core/src/**"]
     [scheduled] = await run_delivery(delivery, pool, "task.schedule")
-    assert scheduled == {"started": [100], "waiting": {"T2": "paths locked by T1"}}
+    assert scheduled == {"started": ["F-3/T1"], "waiting": {"T2": "paths locked by T1"}}
 
-    # The coder gives up: the task waits for a human, and /sf retry brings it back.
+    # The coder gives up: the task waits for a human, and Retry brings it back.
     coder.results.append(done().model_copy(update={"status": "failed", "files": {},
                                                    "problems": ["the tests failed"]}))  # fmt: skip
     [result] = await run_delivery(delivery, pool, "task.code")
     assert result["state"] == "blocked_human"
-    assert gh.labels_of(100) == ["sf:human", "sf:state/blocked_human", "sf:task"]
-    assert "comment `/sf retry`" in gh.comments[100][-1]["body"]
-    retried = await delivery.retry(job("feature.retry", 100))
+    asked = (await notes_of(pool, "T1"))[-1]
+    assert asked.kind == "question" and "press **Retry**" in asked.body
+    assert "the tests failed" in asked.body
+    retried = await delivery.retry(task_job("feature.retry", "T1"))
     assert retried == {"state": "ready"}
 
 
-async def test_task_prs_merge_on_approval(
+async def test_sf_merges_a_task_once_the_gate_passes_and_ci_is_green(
     in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
 ) -> None:
     delivery, fake, coder = in_delivery
     await run_delivery(delivery, pool, "task.schedule")
     coder.results.append(done())
     [coded] = await run_delivery(delivery, pool, "task.code")
-    assert fake.auto_merge_enabled >= 1  # armed when the PR opened
-    t1 = await TaskStore(pool).by_issue(REPO, 100)
-    assert t1 and t1.data["auto_merge"] == "enabled"
+    review, head = job("pr.review", coded["pr"]), coded["commit"]
+    assert "Review this change on the task's screen" in fake.pulls["sf/task-3-t1"]["body"]
 
-    # Closed and reopened: GitHub turned auto-merge off, and the PR is already mergeable.
-    fake.disabled_by = "orgmeliohin-software-factory[bot]"
-    fake.enable_error = "Pull request Pull request is in clean status"
-    review = job("pr.review", coded["pr"])
-    head = coded["commit"]
-    # No reviewer agent configured here: the code gate is the humans' alone.
-    assert await delivery.pr_review(review) == {
-        "gate": "Approved", "waiting": "no approval of the head commit yet"
-    }  # fmt: skip
-    fake.reviews_.append({"id": 5, "user": {"login": "ameliohin"}, "state": "APPROVED",
-                          "commit_id": head})  # fmt: skip
-    assert await delivery.pr_review(review) == {
-        "gate": "Approved", "merged": True, "approvers": ["ameliohin"]
-    }  # fmt: skip
-    assert fake.merged_via_api == [head]
+    # No reviewer agent configured here: the code gate is the people's alone.
+    waiting = await delivery.pr_review(review)
+    assert waiting == {"gate": "Waiting for 1 of 1 approvals"}
+    assert fake.named_checks[("sf/gate", head)]["conclusion"] is None  # pending, not failed
+    snapshot = await SnapshotStore(pool).get(REPO, coded["pr"], head)
+    assert snapshot and snapshot.files[0]["filename"] == CORE
+
+    await decide(pool, head)
+    fake.ci[head] = [{"id": 1, "name": "ci", "status": "in_progress", "conclusion": None}]
+    assert await delivery.pr_review(review) == {"gate": "Approved", "waiting": "CI pending"}
+    assert fake.task_merges == []
+    fake.ci[head] = [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]
+    merged = await delivery.pr_review(review)
+    assert merged["merged"] is True and merged["approvers"] == ["alexander"]
+    assert merged["unblocked"] == ["T2"] and fake.task_merges == [head]
+    assert fake.named_checks[("sf/gate", head)]["conclusion"] == "success"
+    t1 = await TaskStore(pool).get(REPO, 3, "T1")
+    assert t1 and t1.state == T.MERGED and t1.data["merge_sha"].startswith("t1")
+    logged = await MergeLog(pool).by_merge_sha(REPO, t1.data["merge_sha"])
+    assert logged and logged.kind == "task" and logged.task_key == "T1"
+    # The close event that follows finds the task already merged.
+    assert await delivery.pr_closed(merged_job(coded["pr"])) == {"ignored": "task is merged"}
 
 
 # ---- the review loop ---------------------------------------------------------------------
@@ -470,7 +498,7 @@ def as_job(kind: str, number: int, jid: int) -> Any:
 
 
 async def test_findings_and_failed_ci_go_back_to_the_coder_until_the_gate_passes(
-    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool, gh: Any
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
 ) -> None:
     delivery, fake, coder = in_delivery
     reviewer = StubReviewer()
@@ -481,18 +509,23 @@ async def test_findings_and_failed_ci_go_back_to_the_coder_until_the_gate_passes
     [coded] = await run_delivery(delivery, pool, "task.code")
     c1 = coded["commit"]
 
-    # The reviewer finds a bug: a review with the finding on its line, and sf/review fails.
+    # The reviewer finds a bug: threads on the lines in the task screen, sf/review fails,
+    # and the agent's "changes requested" goes into the approvals log.
     reviewer.results.append(verdict(
         Finding(path=CORE, line=2, severity="blocking", body="y is never used"),
         Finding(path=CORE, line=40, severity="suggestion", body="Name it better"),
     ))  # fmt: skip
     [reviewed] = await run_delivery(delivery, pool, "task.review")
     assert reviewed["verdict"] == "request_changes" and reviewer.calls[0]["head_sha"] == c1
-    [posted] = fake.posted
-    assert posted["commit_id"] == c1 and "1 blocking issue**" in posted["body"]
-    assert "`packages/notes-core/src/core.py:40`: Name it better" in posted["body"]
-    assert posted["comments"] == [{"path": CORE, "line": 2, "side": "RIGHT",
-                                   "body": "**blocking**: y is never used"}]  # fmt: skip
+    threads = await ThreadStore(pool).threads(T1_ITEM)
+    assert [(t.root.anchor, t.root.body, t.root.author) for t in threads] == [
+        (f"{CORE}:2", "**blocking**: y is never used", None),
+        (f"{CORE}:40", "**suggestion**: Name it better", None),
+    ]
+    [agent_said] = await ApprovalStore(pool).for_item(T1_ITEM)
+    assert (agent_said.username, agent_said.verdict, agent_said.subject) == (
+        "sf:code_reviewer", "request_changes", c1,
+    )  # fmt: skip
     assert fake.named_checks[("sf/review", c1)]["conclusion"] == "failure"
 
     # The follow-up pr.review sends it back: round 1, with the findings as feedback.
@@ -500,16 +533,18 @@ async def test_findings_and_failed_ci_go_back_to_the_coder_until_the_gate_passes
     [back] = [r for r in results if "round" in r]  # the other queued checks find it moved
     assert all("ignored" in r for r in results if r is not back)
     assert back["round"] == 1 and back["because"] == [f"agent:{c1}"]
-    t1 = await tasks.by_issue(REPO, 100)
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.IN_PROGRESS and "y is never used" in t1.data["feedback"]
-    assert "Back to the coder (the code reviewer), round 1 of 3" in gh.comments[30][-1]["body"]
+    assert "T1 goes back to the coder (the code reviewer), round 1 of 2." in [
+        n.body for n in await notes_of(pool, "T1")
+    ]
 
     coder.results.append(done())
     [fixed] = await run_delivery(delivery, pool, "task.code")
     c2 = fixed["commit"]
-    assert coder.calls[-1]["ref"] == "refs/heads/sf/task-100"
+    assert coder.calls[-1]["ref"] == "refs/heads/sf/task-3-t1"
     assert "y is never used" in coder.calls[-1]["feedback"]
-    assert gh.comments[30][-1]["body"].startswith(f"🛠️ Pushed {c2[:7]}: Adds the filter.")
+    assert (await notes_of(pool, "T1"))[-1].body == f"Pushed `{c2[:7]}` to T1: Adds the filter."
 
     # The reviewer is happy with c2, but CI fails on it: round 2, with the CI output.
     fake.ci[c2] = [{"id": 7, "name": "ci", "status": "completed", "conclusion": "failure"},
@@ -520,69 +555,75 @@ async def test_findings_and_failed_ci_go_back_to_the_coder_until_the_gate_passes
     assert fake.named_checks[("sf/review", c2)]["conclusion"] == "success"
     results = await run_delivery(delivery, pool, "pr.review")
     assert [r.get("round") for r in results if "round" in r] == [2]
-    t1 = await tasks.by_issue(REPO, 100)
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.IN_PROGRESS
     feedback = t1.data["feedback"]
     assert f"CI failed on commit {c2[:12]}" in feedback and "### ci (failure)" in feedback
     assert "a.py:3: E501 Line too long" in feedback and "Found 1 error." in feedback
     assert "##[group]" not in feedback and "2026-12-06T" not in feedback
 
-    # c3 passes CI and review: the gate passes, with no human needed for this change.
+    # c3 passes CI and review: the gate passes with no human needed, and SF merges.
     coder.results.append(done())
     [fixed] = await run_delivery(delivery, pool, "task.code")
     c3 = fixed["commit"]
     fake.ci[c3] = [{"id": 9, "name": "ci", "status": "completed", "conclusion": "success"}]
     reviewer.results.append(verdict())
     await run_delivery(delivery, pool, "task.review")
-    final = (await run_delivery(delivery, pool, "pr.review"))[-1]
-    assert final["gate"] == "Approved"
-    assert fake.named_checks[("sf/approvals", c3)]["conclusion"] == "success"
-    t1 = await tasks.by_issue(REPO, 100)
-    assert t1 and t1.state == T.IN_REVIEW and t1.data["rounds"] == 2
+    [final] = [r for r in await run_delivery(delivery, pool, "pr.review") if "gate" in r]
+    assert final["gate"] == "Approved" and final["merged"] and final["approvers"] == []
+    assert fake.named_checks[("sf/gate", c3)]["conclusion"] == "success"
+    assert fake.task_merges == [c3]
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1 and t1.state == T.MERGED and t1.data["rounds"] == 2
     assert t1.cost_usd == Decimal("1.5") + Decimal("0.6")  # three coder runs, three reviews
 
 
 async def test_human_change_requests_are_answered_and_the_round_limit_stops_the_loop(
-    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool, gh: Any
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
 ) -> None:
-    delivery, fake, coder = in_delivery
+    delivery, _, coder = in_delivery
     tasks = TaskStore(pool)
     await run_delivery(delivery, pool, "task.schedule")
     coder.results.append(done())
     [coded] = await run_delivery(delivery, pool, "task.code")
     pr = coded["pr"]
 
-    fake.head = coded["commit"]
-    fake.submit(6, "CHANGES_REQUESTED", "Please use a constant.",
-                [{"id": 77, "path": CORE, "line": 2, "body": "Magic number"}])  # fmt: skip
+    c1 = coded["commit"]
+    root = await ThreadStore(pool).comment(T1_ITEM, "Magic number", subject=c1,
+                                           author="alexander", anchor=f"{CORE}:2")  # fmt: skip
+    await decide(pool, c1, "request_changes", "Please use a constant.")
     back = await delivery.pr_review(as_job("pr.review", pr, 501))
-    assert back["because"] == ["human:6"]
-    t1 = await tasks.by_issue(REPO, 100)
-    assert t1 and "@ameliohin requested changes:\nPlease use a constant." in t1.data["feedback"]
-    assert f"- {CORE}:2: Magic number" in t1.data["feedback"]
+    [request] = await ApprovalStore(pool).for_item(T1_ITEM)
+    assert back["because"] == [f"human:{request.id}"]
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1 and "alexander requested changes:\nPlease use a constant." in t1.data["feedback"]
+    assert f"- {CORE}:2: alexander: Magic number" in t1.data["feedback"]
 
     coder.results.append(done())
     [fixed] = await run_delivery(delivery, pool, "task.code")
-    assert fake.replies[-1] == (77, f"Addressed in {fixed['commit'][:7]}.")
+    [thread] = await ThreadStore(pool).threads(T1_ITEM)
+    assert thread.root.id == root.id
+    assert [r.body for r in thread.replies] == [f"Addressed in `{fixed['commit'][:7]}`."]
     assert await delivery.pr_review(as_job("pr.review", pr, 502)) != back  # handled: no repeat
-    t1 = await tasks.by_issue(REPO, 100)
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.IN_REVIEW
 
     # The limit is reached: the factory stops and asks a human, keeping the feedback.
-    await tasks.update(t1, data={"rounds": 3})
-    fake.head = fixed["commit"]
-    fake.submit(7, "CHANGES_REQUESTED", "Still wrong.")
+    await tasks.update(t1, data={"rounds": 2})  # the test policy's limit
+    await decide(pool, fixed["commit"], "request_changes", "Still wrong.")
     stalled = await delivery.pr_review(as_job("pr.review", pr, 503))
-    assert stalled == {"stalled": True, "rounds": 3}
-    t1 = await tasks.by_issue(REPO, 100)
+    assert stalled == {"stalled": True, "rounds": 2}
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.IN_REVIEW and t1.data["stalled"]
-    assert "Still not passing after 3 rounds" in gh.comments[pr][-1]["body"]
-    assert "sf:human" in gh.labels_of(100)
+    stopped = (await notes_of(pool, "T1"))[-1]
+    assert stopped.kind == "question" and "press **Retry** on F-3/T1" in stopped.body
+    assert "is still not passing after 2 rounds" in stopped.body
+    assert stopped.details and "Still wrong." in stopped.details
 
-    # /sf retry gives it more rounds and resends the open feedback.
-    retried = await delivery.retry(as_job("feature.retry", 100, 504))
+    # Retry gives it more rounds and resends the open feedback.
+    retried = await delivery.retry(task_job("feature.retry", "T1", 504))
     assert retried["round"] == 1
-    t1 = await tasks.by_issue(REPO, 100)
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.IN_PROGRESS and "Still wrong." in t1.data["feedback"]
     assert not t1.data["stalled"]
 
@@ -662,7 +703,7 @@ def deployment(dep_id: int, sha: str, at: str, *statuses: dict[str, Any]) -> dic
 
 
 async def test_merged_task_is_deployed_when_its_environments_have_it(
-    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool, gh: Any
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
 ) -> None:
     delivery, fake, coder = in_delivery
     delivery.deploys = StubDeploys()
@@ -685,12 +726,11 @@ async def test_merged_task_is_deployed_when_its_environments_have_it(
     await run_delivery(delivery, pool, "task.schedule")
     coder.results.append(done())
     [coded] = await run_delivery(delivery, pool, "task.code")
-    fake.pulls["sf/task-100"].update(merge_commit_sha="m1", merged_at="2026-12-06T12:00:00Z")
+    fake.pulls["sf/task-3-t1"].update(merge_commit_sha="m1", merged_at="2026-12-06T12:00:00Z")
 
     result = await delivery.pr_closed(merged_job(coded["pr"]))
     assert result["state"] == "merged" and result["deploy_targets"] == ["staging"]
-    assert result["unblocked"] == [101]  # dependents start on merge, not on deploy
-    assert "**Deploys:** `staging` ⏳" in gh.issues[100]["body"]
+    assert result["unblocked"] == ["T2"]  # dependents start on merge, not on deploy
     [checked] = await run_delivery(delivery, pool, "task.deployments")
     assert checked == {"tasks": {"T1": {"staging": "waiting"}}}
 
@@ -700,8 +740,9 @@ async def test_merged_task_is_deployed_when_its_environments_have_it(
     for jid in (1, 2):
         checked = await delivery.deployments(as_job("task.deployments", 0, jid))
         assert checked == {"tasks": {"T1": {"staging": "failure"}}}
-    assert sum("❌ The deployment" in c["body"] for c in gh.comments[100]) == 1
-    assert "**Deploys:** `staging` ❌" in gh.issues[100]["body"]
+    [failed] = [n for n in await notes_of(pool, "T1")
+                if n.kind == "warning" and "deployment" in n.body]  # once  # fmt: skip
+    assert "The deployment of T1 to `staging` failed" in failed.body
 
     # The next deploy succeeds: it carries the merge, so the task is deployed.
     url = "https://staging.example.test"
@@ -709,9 +750,8 @@ async def test_merged_task_is_deployed_when_its_environments_have_it(
     deps.insert(0, deployment(3, "m3", "2026-12-06T12:10:00Z", {"state": "inactive"}, success))
     checked = await delivery.deployments(as_job("task.deployments", 0, 3))
     assert checked == {"tasks": {"T1": {"staging": "success"}}}
-    t1 = await tasks.by_issue(REPO, 100)
+    t1 = await tasks.get(REPO, 3, "T1")
     assert t1 and t1.state == T.DEPLOYED and delivered(t1)
-    assert gh.comments[100][-1]["body"] == f"🚀 Deployed to [staging]({url})."
-    assert gh.labels_of(100) == ["sf:state/deployed", "sf:task"]
-    assert f"**Deploys:** [staging]({url}) ✅" in gh.issues[100]["body"]
+    deployed = (await notes_of(pool, "T1"))[-1]
+    assert (deployed.kind, deployed.body) == ("success", f"T1 is deployed to [staging]({url}).")
     assert await delivery.deployments(as_job("task.deployments", 0, 4)) == {"tasks": {}}

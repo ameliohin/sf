@@ -14,7 +14,7 @@ from pathlib import Path
 import psycopg
 from psycopg_pool import PoolTimeout
 
-from sf.accounts import AccountError, SessionStore, TeamStore, UserStore
+from sf.accounts import AccountError, TeamStore, UserStore
 from sf.agents.base import AgentError
 from sf.db import migrate, open_pool
 from sf.db.stores import PgEventLog
@@ -176,6 +176,105 @@ async def serve_cmd(repo: str | None, branch: str, workers: int | None) -> int:
     return 0
 
 
+async def backup_cmd(args: argparse.Namespace) -> int:
+    """`sf backup [run|list|verify]` and `sf restore` (§8.6)."""
+    from sf.backup import (
+        BackupError,
+        BackupLog,
+        Backups,
+        PgTools,
+        find_backup,
+        list_backups,
+        restore,
+        verify,
+    )
+
+    settings = load_settings()
+    tools = PgTools(settings.pg_tools, settings.pg_image)
+    where = settings.backup_dir.expanduser()
+    try:
+        if args.command == "backup" and args.action == "list":
+            for b in list_backups(where):
+                print(f"{b.path.name}  {b.size / 1e6:8.2f} MB  {b.created_at:%Y-%m-%d %H:%M}")
+            return 0
+        if args.command == "backup" and args.action == "verify":
+            backup = find_backup(where, args.name)
+            result = await verify(tools, settings.database_url, backup)
+            print(f"{backup.path.name}: restores (schema {result.migration}): {result.counts}")
+            return 0
+        if args.command == "backup":
+            pool = await open_pool(settings.database_url)
+            try:
+                done = await Backups(tools, settings.database_url, where, settings.backup_keep,
+                                     BackupLog(pool)).run()  # fmt: skip
+            finally:
+                await pool.close()
+            print(f"{where / done['file']}: {done['size'] / 1e6:.2f} MB, verified by a "
+                  f"restore: {done['counts']}")  # fmt: skip
+            return 0
+        backup = find_backup(where, args.name)
+        target = args.into or settings.database_url
+        if not args.yes:
+            print(f"This replaces everything in {target.split('@')[-1]} with {backup.path.name}."
+                  "\nStop `sf serve` first, then run again with --yes.")  # fmt: skip
+            return 2
+        result = await restore(tools, target, backup)
+        print(f"restored {backup.path.name} (schema {result.migration}): {result.counts}")
+        print("run `sf db migrate` if the code is newer than the dump, then start `sf serve`")
+        return 0
+    except (BackupError, OSError, psycopg.Error) as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+
+
+async def doctor_cmd(repo_name: str | None) -> int:
+    """Check that the factory is set up to run safely (§6.6, §8.1)."""
+    from sf.doctor import (
+        Check,
+        app_permissions,
+        database_checks,
+        permission_checks,
+        repo_checks,
+        summary,
+    )
+    from sf.gate.store import MergeLog
+    from sf.gate.watch import ForeignCommitStore, MainWatch
+    from sf.github.repo import Repo
+
+    settings = load_settings()
+    checks: list[Check] = []
+    try:
+        pool = await open_pool(settings.database_url)
+    except (psycopg.OperationalError, PoolTimeout) as exc:
+        print(f"✗ can't connect to the database: {exc}\n  → start it with `docker compose up -d`")
+        return 1
+    auth = _auth(settings)
+    try:
+        checks += await database_checks(pool)
+        migrated = all(c.status == "ok" for c in checks)
+        if auth is None or settings.github_installation_id is None:
+            checks.append(Check(status="fail", text="GitHub App credentials are missing",
+                                fix="set SF_GITHUB_APP_ID, SF_GITHUB_PRIVATE_KEY_PATH and "
+                                "SF_GITHUB_INSTALLATION_ID (see `sf github check`)"))  # fmt: skip
+        else:
+            checks += permission_checks(app_permissions(await auth.get_app()))
+            name = await _resolve_repo(auth, settings.github_installation_id, repo_name)
+            if name is None:
+                return 1
+            gh = GitHubClient(auth, settings.github_installation_id)
+            watch = MainWatch(lambda r: Repo(gh, r), MergeLog(pool), ForeignCommitStore(pool))
+            checks += await repo_checks(pool, Repo(gh, name), watch, migrated=migrated)
+    except GitHubError as exc:
+        checks.append(Check(status="fail", text=f"GitHub: {exc}"))
+    finally:
+        await pool.close()
+        if auth is not None:
+            await auth.aclose()
+    text, code = summary(checks)
+    print(text)
+    return code
+
+
 async def db_cmd(action: str) -> int:
     settings = load_settings()
     try:
@@ -203,11 +302,10 @@ async def db_cmd(action: str) -> int:
     return 0
 
 
-async def web_cmd(host: str | None, port: int | None) -> int:
+async def web_cmd(host: str | None, port: int | None, repo: str | None) -> int:
     """The factory UI alone, without GitHub, the poller or the agents."""
-    from datetime import timedelta
-
-    from sf.web import bind, create_app, run_web
+    from sf.server import web
+    from sf.web import bind
 
     settings = load_settings_without_github()
     try:
@@ -218,11 +316,11 @@ async def web_cmd(host: str | None, port: int | None) -> int:
     try:
         await migrate(pool)
         sock = bind(host or settings.web_host, port or settings.web_port)
-        ttl = timedelta(days=settings.session_days)
-        app = create_app(pool, secure_cookies=settings.web_secure_cookies, session_ttl=ttl)
         bound_host, bound_port = sock.getsockname()[:2]
         print(f"✓ factory UI on http://{bound_host}:{bound_port}  (Ctrl-C to stop)", flush=True)
-        await run_web(app, sock, stop=_stop_on_signals(), sessions=SessionStore(pool, ttl=ttl))
+        if repo is None:
+            print("  no --repo: features can be viewed but not created", flush=True)
+        await web(settings, pool, sock, _stop_on_signals(), repo=repo)
     except OSError as exc:
         print(f"✗ {exc}")
         return 1
@@ -271,6 +369,18 @@ async def accounts_cmd(args: argparse.Namespace) -> int:
                     args.name, password, display_name=args.display_name, is_admin=args.admin
                 )
                 print(f"✓ created {user.username}{' (admin)' if user.is_admin else ''}")
+                if args.github:
+                    await users.set_github(user.username, args.github)
+                    print(f"✓ linked to GitHub user {args.github.removeprefix('@')}")
+            elif action == "github":
+                if await users.get(args.name) is None:
+                    raise AccountError(f"no user {args.name!r}")
+                await users.set_github(args.name, args.login)
+                print(
+                    f"✓ {args.name} is linked to GitHub user {args.login.removeprefix('@')}"
+                    if args.login
+                    else f"✓ {args.name} is not linked to GitHub any more"
+                )
             elif action == "passwd":
                 if await users.get(args.name) is None:
                     raise AccountError(f"no user {args.name!r}")
@@ -284,7 +394,8 @@ async def accounts_cmd(args: argparse.Namespace) -> int:
                     flags = ", ".join(
                         f for f, on in (("admin", u.is_admin), ("disabled", u.disabled)) if on
                     )
-                    print(f"{u.username:<20} {u.display_name:<24} {flags}")
+                    github = f"@{u.github_login}" if u.github_login else "-"
+                    print(f"{u.username:<20} {u.display_name:<24} {github:<20} {flags}")
         else:
             action = args.team_command
             if action == "create":
@@ -340,8 +451,17 @@ def main(argv: list[str] | None = None) -> int:
     srv.add_argument("--repo", help="owner/name (default: the installation's only repo)")
     srv.add_argument("--branch", default="main")
     srv.add_argument("--workers", type=int, help="number of workers (default: SF_WORKERS or 2)")
+    dr = sub.add_parser("doctor", help="check that the factory is set up to run safely")
+    dr.add_argument("--repo", help="owner/name (default: the installation's only repo)")
     db = sub.add_parser("db", help="database commands")
     db.add_argument("action", choices=["migrate"])
+    bk = sub.add_parser("backup", help="dump the database and verify the dump by a restore")
+    bk.add_argument("action", nargs="?", choices=["run", "list", "verify"], default="run")
+    bk.add_argument("name", nargs="?", help="with verify: a dump's file name (default: newest)")
+    rs = sub.add_parser("restore", help="replace the database with a dump (stop sf serve first)")
+    rs.add_argument("name", nargs="?", help="a dump's file name or path (default: newest)")
+    rs.add_argument("--yes", action="store_true", help="really replace the database")
+    rs.add_argument("--into", metavar="URL", help="another database (default: SF_DATABASE_URL)")
     rp = sub.add_parser("repo", help="repo structure commands")
     rp_sub = rp.add_subparsers(dest="repo_command", required=True)
     rg = rp_sub.add_parser("graph", help="show the packages of a checkout")
@@ -353,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     wb = sub.add_parser("web", help="run only the factory UI (no GitHub, no agents)")
     wb.add_argument("--host", help="address to listen on (default: SF_WEB_HOST or 127.0.0.1)")
     wb.add_argument("--port", type=int, help="port (default: SF_WEB_PORT or 8780)")
+    wb.add_argument("--repo", help="owner/name that new features belong to")
     us = sub.add_parser("user", help="factory accounts")
     us_sub = us.add_subparsers(dest="user_command", required=True)
     uc = us_sub.add_parser("create", help="create an account (asks for the password)")
@@ -360,6 +481,14 @@ def main(argv: list[str] | None = None) -> int:
     uc.add_argument("--admin", action="store_true", help="can manage users and settings")
     uc.add_argument("--display-name", help="name shown in the UI (default: the username)")
     uc.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    uc.add_argument("--github", metavar="LOGIN", help="their GitHub login (see `sf user github`)")
+    ug = us_sub.add_parser(
+        "github",
+        help="link an account to its GitHub login (a PR they open is theirs: they can't "
+        "approve it; policies may name `@login`); omit LOGIN to unlink",
+    )
+    ug.add_argument("name")
+    ug.add_argument("login", nargs="?")
     up = us_sub.add_parser("passwd", help="set a new password and end the user's sessions")
     up.add_argument("name")
     up.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
@@ -391,11 +520,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         return asyncio.run(serve_cmd(args.repo, args.branch, args.workers))
     if args.command == "web":
-        return asyncio.run(web_cmd(args.host, args.port))
+        return asyncio.run(web_cmd(args.host, args.port, args.repo))
     if args.command in ("user", "team"):
         return asyncio.run(accounts_cmd(args))
     if args.command == "db":
         return asyncio.run(db_cmd(args.action))
+    if args.command == "doctor":
+        return asyncio.run(doctor_cmd(args.repo))
+    if args.command in ("backup", "restore"):
+        return asyncio.run(backup_cmd(args))
     if args.command == "repo":
         return repo_graph_cmd(args.path, args.json, args.affected)
     if args.command in ("jobs", "events"):

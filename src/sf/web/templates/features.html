@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Features · Software Factory{% endblock %}
 {% block content %}
-<h1>Features</h1>
+<div class="heading">
+  <h1>Features</h1>
+  {% if can_create %}<a class="button" href="/features/new">New feature</a>{% endif %}
+</div>
 {% if features %}
 <table class="list">
   <thead>
@@ -10,7 +13,7 @@
   <tbody>
     {% for f in features %}
     <tr>
-      <td><span class="id">F-{{ f.number }}</span> {{ f.title }}</td>
+      <td><a href="/features/{{ f.number }}"><span class="id">F-{{ f.number }}</span> {{ f.title }}</a></td>
       <td><span class="state state-{{ f.state.value }}">{{ f.state.display }}</span></td>
       <td class="muted">{{ f.repo }}</td>
       <td class="num">${{ "%.2f"|format(f.cost_usd) }}</td>
@@ -20,6 +23,6 @@
   </tbody>
 </table>
 {% else %}
-<p class="empty">No features yet.</p>
+<p class="empty">No features yet.{% if can_create %} <a href="/features/new">Describe the first one.</a>{% endif %}</p>
 {% endif %}
 {% endblock %}

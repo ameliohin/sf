@@ -1,0 +1,6 @@
+{# How main is protected (§6.6), when it isn't as required. Needs: protection. #}
+{% if protection and protection.mode == "unprotected" %}
+<p class="notice small" role="note">This repo runs <strong>unprotected</strong>: GitHub doesn't stop direct pushes to main. SF detects foreign commits and stops merging until an admin acknowledges them.</p>
+{% elif protection and protection.problems %}
+<p class="error small" role="alert">SF isn't merging: main isn't protected as required ({{ protection.problems|join("; ") }}). Checked {{ protection.checked_at|when }}.</p>
+{% endif %}

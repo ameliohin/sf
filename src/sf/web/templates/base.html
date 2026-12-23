@@ -34,6 +34,9 @@
     {% endif %}
   </header>
   <main id="main">
+    {% for h in budget_holds or [] %}
+    <p class="notice" role="status">Daily budget used up{% if multi %} in <strong>{{ h.repo }}</strong>{% endif %}: ${{ "%.2f"|format(h.spent_usd) }} of ${{ "%.2f"|format(h.limit_usd) }} today. No new drafting or coding starts there until tomorrow; work already running finishes.</p>
+    {% endfor %}
     {% block content %}{% endblock %}
   </main>
   </div>

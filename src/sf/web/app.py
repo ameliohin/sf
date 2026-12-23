@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import logging
 import socket
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any
@@ -37,6 +37,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup
 
 from sf.accounts import Session, SessionStore, User, UserStore
+from sf.agents.ledger import Ledger
 from sf.backup import BackupLog
 from sf.db import Pool
 from sf.gate.store import (
@@ -53,7 +54,7 @@ from sf.live import Changes
 from sf.models.plan import TaskPlan
 from sf.models.spec import Spec, SpecParseError, parse_spec
 from sf.orchestrator.feature import TERMINAL, Feature, FeatureState, FeatureStore
-from sf.orchestrator.inbox import Inbox
+from sf.orchestrator.inbox import Inbox, pull_url
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.notify import NotificationStore
 from sf.orchestrator.pulls import Pull, PullStore
@@ -197,7 +198,7 @@ def _parse_spec_or_none(markdown: str) -> Spec | None:
 def create_app(
     pool: Pool,
     *,
-    repo: str | None = None,
+    repos: Callable[[], list[str]] | Sequence[str] = (),
     secure_cookies: bool = False,
     session_ttl: timedelta = timedelta(days=30),
     throttle: LoginThrottle | None = None,
@@ -205,7 +206,11 @@ def create_app(
     heartbeat_s: float = 25,
     public_url: str | None = None,
 ) -> FastAPI:
+    """The factory UI. `repos` are the repos new features can be created in: the ones
+    `sf serve` serves now (a callable, since the set changes while it runs)."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    fixed = list(repos) if not callable(repos) else []
+    served: Callable[[], list[str]] = repos if callable(repos) else (lambda: fixed)
     notifications = NotificationStore(pool)
     passkey_store = PasskeyStore(pool)
     passkeys = Passkeys(passkey_store, UserStore(pool))
@@ -219,7 +224,7 @@ def create_app(
     snapshots = SnapshotStore(pool)
     spec_drafts, plan_drafts = SpecDraftStore(pool), PlanDraftStore(pool)
     pulls, foreign, statuses = PullStore(pool), ForeignCommitStore(pool), StatusStore(pool)
-    merges, backups = MergeLog(pool), BackupLog(pool)
+    merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
     inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
                   statuses=statuses, backups=backups)  # fmt: skip
     throttle = throttle or LoginThrottle()
@@ -269,10 +274,25 @@ def create_app(
         request: Request, session: Session, name: str, context: dict[str, Any]
     ) -> HTMLResponse:
         """A logged-in page: adds the inbox and notification badges to the navigation."""
+        known = await known_repos()
         badges = {"inbox_count": await inbox.count(session.user),
                   "unread": await notifications.unread(session.user.username),
-                  "live": changes is not None}  # fmt: skip
+                  "live": changes is not None, "repos": known, "multi": len(known) > 1,
+                  "repo_filter": shown_repo(request, known), "path": request.url.path,
+                  "can_create": bool(served()), "budget_holds": await ledger.holds()}  # fmt: skip
         return page(request, name, {**badges, **context})
+
+    async def known_repos() -> list[str]:
+        """The repos served now, and those with features from before (§8.6)."""
+        return sorted(set(served()) | await features.repo_names())
+
+    def shown_repo(request: Request, known: list[str]) -> str | None:
+        """`?repo=owner/name` narrows a list to one repo; anything else shows them all."""
+        wanted = request.query_params.get("repo")
+        return wanted if wanted in known else None
+
+    async def repo_query(request: Request) -> str | None:
+        return shown_repo(request, await known_repos())
 
     def anon_csrf(request: Request) -> str:
         return request.cookies.get(CSRF_COOKIE) or new_csrf_token()
@@ -443,7 +463,9 @@ def create_app(
     async def home(request: Request) -> Response:
         session = await require(request)
         items = await inbox.for_user(session.user)
-        context = {"items": items, "can_create": repo is not None,
+        if wanted := await repo_query(request):
+            items = [i for i in items if i.repo in (wanted, "")]
+        context = {"items": items,
                    "digest": await notifications.latest_digest(session.user.username)}  # fmt: skip
         return await page_for(request, session, "inbox.html", context)
 
@@ -499,19 +521,23 @@ def create_app(
     @app.get("/board", response_class=HTMLResponse)
     async def board_page(request: Request) -> Response:
         session = await require(request)
-        context = {"columns": board(await features.recent()), "can_create": repo is not None}
+        shown = await features.recent(repo=await repo_query(request))
+        context = {"columns": board(shown)}
         return await page_for(request, session, "board.html", context)
 
     @app.get("/features", response_class=HTMLResponse)
     async def features_page(request: Request) -> Response:
         session = await require(request)
-        context = {"features": await features.recent(), "can_create": repo is not None}
+        context = {"features": await features.recent(repo=await repo_query(request))}
         return await page_for(request, session, "features.html", context)
 
     @app.get("/features/new", response_class=HTMLResponse)
     async def new_feature_form(request: Request) -> Response:
         session = await require(request)
-        context = {"repo": repo, "title": "", "description": ""}
+        names = served()
+        wanted = request.query_params.get("repo")
+        chosen = wanted if wanted in names else (names[0] if len(names) == 1 else "")
+        context = {"choices": names, "chosen": chosen, "title": "", "description": ""}
         return await page_for(request, session, "feature_new.html", context)
 
     @app.post("/features")
@@ -520,18 +546,25 @@ def create_app(
         title: Annotated[str, Form()] = "",
         description: Annotated[str, Form()] = "",
         then: Annotated[str, Form()] = "save",
+        repo: Annotated[str, Form()] = "",
         csrf_token: Annotated[str, Form()] = "",
     ) -> Response:
         session = await require(request)
         check_csrf(request, session.csrf_token, csrf_token)
-        if repo is None:
+        names = served()
+        if not names:
             raise HTTPException(409, "this UI isn't connected to a repository")
-        if not title.strip():
+        if not repo and len(names) == 1:
+            repo = names[0]
+        error = ("Give the feature a title." if not title.strip() else
+                 "Choose the repo it belongs to." if repo not in names else None)  # fmt: skip
+        if error:
             context = {
-                "repo": repo,
+                "choices": names,
+                "chosen": repo if repo in names else "",
                 "title": title,
                 "description": description,
-                "error": "Give the feature a title.",
+                "error": error,
             }
             response = await page_for(request, session, "feature_new.html", context)
             response.status_code = 400
@@ -983,18 +1016,28 @@ def create_app(
     @app.get("/pulls", response_class=HTMLResponse)
     async def pulls_page(request: Request) -> Response:
         session = await require(request)
-        return await page_for(request, session, "pulls.html", {"pulls": await pulls.recent()})
+        shown = await pulls.recent(repo=await repo_query(request))
+        return await page_for(request, session, "pulls.html", {"pulls": shown})
 
-    async def load_pull(number: int) -> Pull:
-        pull = await pulls.by_number(number)
+    async def load_pull(owner: str, name: str, number: int) -> Pull:
+        pull = await pulls.get(f"{owner}/{name}", number)
         if pull is None:
-            raise HTTPException(404, f"the factory hasn't seen pull request #{number}")
+            raise HTTPException(404, f"the factory hasn't seen {owner}/{name}#{number}")
         return pull
 
-    @app.get("/pulls/{number}", response_class=HTMLResponse)
-    async def pull_page(request: Request, number: int) -> Response:
+    @app.get("/pulls/{number}")
+    async def old_pull_link(request: Request, number: int) -> Response:
+        """Links from before 3.11 had no repo: follow one if only one repo has the number."""
+        await require(request)
+        found = await pulls.with_number(number)
+        if len(found) != 1:
+            raise HTTPException(404, f"#{number} is ambiguous or unknown: see Pull requests")
+        return RedirectResponse(pull_url(found[0].repo, number), status_code=308)
+
+    @app.get("/pulls/{owner}/{name}/{number}", response_class=HTMLResponse)
+    async def pull_page(request: Request, owner: str, name: str, number: int) -> Response:
         session = await require(request)
-        pull = await load_pull(number)
+        pull = await load_pull(owner, name, number)
         gate = pull.data.get("gate") or {}
         context = await code_context(pull.item, pull.repo, pull.number, pull.head_sha)
         context |= {
@@ -1004,17 +1047,17 @@ def create_app(
         }  # fmt: skip
         return await page_for(request, session, "pull.html", context)
 
-    @app.post("/pulls/{number}/{op}")
+    @app.post("/pulls/{owner}/{name}/{number}/{op}")
     async def pull_post(
-        request: Request, number: int, op: str,
+        request: Request, owner: str, name: str, number: int, op: str,
         form: Annotated[CodeForm, Depends(code_form)], csrf_token: Annotated[str, Form()] = "",
     ) -> Response:  # fmt: skip
         session = await require(request)
         check_csrf(request, session.csrf_token, csrf_token)
-        pull = await load_pull(number)
+        pull = await load_pull(owner, name, number)
         return await code_post(
             session, pull.item, op, head=pull.head_sha, reviewing=pull.state == "open",
-            pr=pull.number, back=f"/pulls/{number}", form=form,
+            pr=pull.number, back=pull_url(pull.repo, number), form=form,
         )  # fmt: skip
 
     def require_admin(session: Session) -> None:
@@ -1025,12 +1068,14 @@ def create_app(
     async def admin_page(request: Request) -> Response:
         session = await require(request)
         require_admin(session)
+        protections = await statuses.all()
         context = {
-            "protection": await statuses.get(repo),
+            "protections": [(r, protections.get(r)) for r in await known_repos()],
             "foreign": await foreign.recent(),
-            "merges": await merges.recent(repo) if repo else [],
+            "merges": await merges.recent(),
             "users": await users.list(),
             "backups": await backups.recent(),
+            "spending": await ledger.days(),
         }
         return await page_for(request, session, "admin.html", context)
 

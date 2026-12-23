@@ -34,7 +34,7 @@
     </form>
     {% else %}{{ feature.owner or "—" }}{% endif %}
   </dd></div>
-  <div><dt>Repo</dt><dd>{{ feature.repo }}</dd></div>
+  <div><dt>Repo</dt><dd><a href="/features?repo={{ feature.repo|urlencode }}">{{ feature.repo }}</a></dd></div>
   <div><dt>Cost</dt><dd>${{ "%.2f"|format(feature.cost_usd) }}</dd></div>
   {% if feature.data.get("spec_draft") %}<div><dt>Spec</dt><dd><a href="/features/{{ feature.number }}/spec">{% if feature.state.value == "spec_approval" %}Review{% else %}Open{% endif %}</a>{% if feature.spec_version %} · v{{ feature.spec_version }} approved{% endif %}</dd></div>{% endif %}
   {% if feature.data.get("plan_draft") %}<div><dt>Plan</dt><dd><a href="/features/{{ feature.number }}/plan">{% if feature.state.value == "plan_approval" %}Review{% else %}Open{% endif %}</a>{% if feature.plan_revision %} · rev {{ feature.plan_revision }} approved{% endif %}</dd></div>{% endif %}

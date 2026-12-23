@@ -334,6 +334,8 @@ class Decomposer:
                 result = await self.agent.run(
                     AgentRequest(
                         role=AgentRole.DECOMPOSER,
+                        repo=repo,
+                        feature=number,
                         prompt=text,
                         workdir=ws.path,
                         mounts=ws.mounts(),

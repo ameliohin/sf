@@ -20,6 +20,9 @@ class Settings(BaseModel):
     github_app_id: int
     github_private_key_path: Path = DEFAULT_KEY_PATH
     github_installation_id: int | None = None
+    # The repos this factory serves (§8.6), comma-separated owner/name. Empty: every repo
+    # the App's installation covers, re-read every 10 minutes.
+    repos: str = ""
     event_source: Literal["poll", "webhook", "both"] = "poll"
     poll_active_interval_s: int = Field(default=20, gt=0)
     poll_idle_interval_s: int = Field(default=180, gt=0)

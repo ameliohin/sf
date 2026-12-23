@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 
+from sf.agents.ledger import Ledger
 from sf.gate.evaluator import Verdict
 from sf.gate.keeper import Gatekeeper
 from sf.gate.store import Item, ThreadStore, content_hash
@@ -96,6 +97,7 @@ class PlanningFlow:
         decomposer: Decomposer | None = None,
         plan_drafts: PlanDraftStore | None = None,
         tasks: TaskStore | None = None,
+        ledger: Ledger | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
@@ -109,6 +111,7 @@ class PlanningFlow:
         self.decomposer = decomposer
         self.plan_drafts = plan_drafts
         self.tasks = tasks
+        self.ledger = ledger
 
     # ---- job handlers ----------------------------------------------------------------
 
@@ -766,6 +769,13 @@ class PlanningFlow:
             feature = await self.store.transition(
                 feature, S.SPEC_DRAFTING, reason="triage skipped (not built yet)"
             )
+        if feature.state in (S.SPEC_DRAFTING, S.DECOMPOSING) and (
+            held := await self.daily_hold(feature.repo)
+        ):
+            # The job is keyed by the state's entry, so a later advance (the reconciler's,
+            # tomorrow) still queues it.
+            log.info("feature #%s waits: %s", feature.number, held)
+            return feature
         if feature.state == S.SPEC_DRAFTING:
             key = f"spec.draft:{feature.repo}#{feature.number}:{feature.updated_at.isoformat()}"
             job_id = await self.queue.enqueue(
@@ -855,6 +865,13 @@ class PlanningFlow:
             {"repo": repo, "number": pr, "head_sha": sha},
             key=f"pr.validate:{repo}#{pr}:{sha}",
         )
+
+    async def daily_hold(self, repo: str) -> str | None:
+        """Why the repo may start no new agent work today (its daily budget), or None."""
+        if self.ledger is None:
+            return None
+        policy = await self.policy(repo)
+        return await self.ledger.over_daily_budget(repo, policy.limits.budget_usd_per_day)
 
     async def policy(self, repo_name: str) -> Any:
         assert self.repos is not None

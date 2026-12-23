@@ -144,6 +144,16 @@ class StatusStore:
                 (repo, status.mode, Jsonb(status.problems)),
             )
 
+    async def all(self) -> dict[str, Protected]:
+        """Every repo's latest status, by repo."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT repo, protection AS mode, problems, checked_at FROM repo_status"
+                " ORDER BY repo"
+            )
+            rows = await cur.fetchall()
+        return {r["repo"]: Protected.model_validate(r) for r in rows}
+
     async def get(self, repo: str | None = None) -> Protected | None:
         async with self.pool.connection() as conn:
             cur = await conn.execute(

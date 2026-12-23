@@ -92,7 +92,7 @@ async def test_a_paused_feature_starts_no_tasks(pool: Pool) -> None:
         NoteStore(pool), lambda r: None, planning=planning,  # type: ignore[arg-type,return-value]
     )  # fmt: skip
     result = await delivery.schedule(act("task.schedule", 0))
-    assert result == {"started": [], "waiting": {"T1": "feature paused"}}
+    assert result == {"started": [], "waiting": {"F-3/T1": "feature paused"}}
 
 
 async def test_an_answer_resumes_a_blocked_feature(flow: PlanningFlow, pool: Pool) -> None:
@@ -214,7 +214,7 @@ async def test_inbox_shows_what_waits_on_each_person(pool: Pool) -> None:
 
 @pytest.fixture
 async def client(pool: Pool) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(pool, repo=REPO)
+    app = create_app(pool, repos=[REPO])
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
         yield c

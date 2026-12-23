@@ -34,10 +34,22 @@ uv run sf jobs           # recent jobs
 uv run sf poll --once    # poller alone, file-backed, prints events
 ```
 
+One factory serves several repos: by default every repo the App's installation covers,
+re-read every 10 minutes, so adding a repo to the installation is enough. To serve only
+some, pass `--repo owner/name` (repeatable) or set `SF_REPOS=owner/a,owner/b`. Each repo
+has its own poller and `.factory/` policy; accounts, the inbox and the workers are shared,
+and `SF_MAX_PARALLEL_TASKS` limits coder runs across all repos, taking turns between them.
+Every agent run is recorded with its tokens and cost, failed runs included (Admin →
+Agent spending). A repo can cap a day's spending with `limits.budget_usd_per_day` in its
+`.factory/policy.yaml`: once it's used up, no new drafting or coding starts there until
+the next day. Claude's cost is its estimate at API prices; Codex reports only tokens.
+The App can only be installed on repos of the account that owns it.
+
 ### Factory UI
 
 `sf serve` also serves the factory's web UI on <http://127.0.0.1:8780> (`SF_WEB_HOST`,
-`SF_WEB_PORT`; `SF_WEB_ENABLED=false` turns it off). `sf web --repo owner/name` runs the
+`SF_WEB_PORT`; `SF_WEB_ENABLED=false` turns it off). With several repos, New feature asks
+which one, and the lists filter by repo. `sf web --repo owner/name` runs the
 UI alone, without GitHub or agents (features started there wait for `sf serve`). Create
 the first account on the factory's machine:
 

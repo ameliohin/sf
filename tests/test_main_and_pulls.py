@@ -298,30 +298,34 @@ async def test_pull_request_screens(pool: Pool, client: httpx.AsyncClient) -> No
     csrf = await as_user(pool, client, "alexander")
     await seen_pull(pool, waiting=["alexander"])
     listing = (await client.get("/pulls")).text
-    assert 'href="/pulls/20"' in listing and "Waiting for 1 of 1 approvals" in listing
-    page = (await client.get("/pulls/20")).text
+    assert 'href="/pulls/o/r/20"' in listing and "Waiting for 1 of 1 approvals" in listing
+    page = (await client.get("/pulls/o/r/20")).text
     assert "Fix the header" in page and "const x = 1" in page
-    assert 'action="/pulls/20/decide"' in page and 'value="c5"' in page
+    assert 'action="/pulls/o/r/20/decide"' in page and 'value="c5"' in page
+    assert (await client.get("/pulls/o/r/21")).status_code == 404
+    # A link from before 3.11, with no repo, still finds the only #20.
+    old = await client.get("/pulls/20")
+    assert old.status_code == 308 and old.headers["location"] == "/pulls/o/r/20"
     assert (await client.get("/pulls/21")).status_code == 404
 
-    stale = await client.post("/pulls/20/decide", data={"csrf_token": csrf,
+    stale = await client.post("/pulls/o/r/20/decide", data={"csrf_token": csrf,
                               "verdict": "approve", "subject": "old"})  # fmt: skip
     assert stale.status_code == 409
-    ok = await client.post("/pulls/20/decide", data={"csrf_token": csrf, "verdict": "approve",
+    ok = await client.post("/pulls/o/r/20/decide", data={"csrf_token": csrf, "verdict": "approve",
                                                      "subject": "c5"})  # fmt: skip
-    assert ok.status_code == 303 and ok.headers["location"] == "/pulls/20?queued=approve"
+    assert ok.status_code == 303 and ok.headers["location"] == "/pulls/o/r/20?queued=approve"
     assert await jobs(pool) == [("pr.review", {"repo": REPO, "number": 20})]
     [said] = await ApprovalStore(pool).for_item(
         (await PullStore(pool).get(REPO, 20)).item  # type: ignore[union-attr]
     )
     assert said.username == "alexander" and said.subject == "c5"
-    comment = await client.post("/pulls/20/comment", data={"csrf_token": csrf,
+    comment = await client.post("/pulls/o/r/20/comment", data={"csrf_token": csrf,
                                 "body": "nit", "anchor": "apps/web/x.ts:1"})  # fmt: skip
     assert comment.status_code == 303
-    assert "nit" in (await client.get("/pulls/20")).text
+    assert "nit" in (await client.get("/pulls/o/r/20")).text
 
     inbox = (await client.get("/")).text
-    assert "#20 waits for review" in inbox and 'href="/pulls/20"' in inbox
+    assert "#20 waits for review" in inbox and 'href="/pulls/o/r/20"' in inbox
 
 
 async def test_the_admin_page_and_foreign_commits(pool: Pool, client: httpx.AsyncClient) -> None:

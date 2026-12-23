@@ -16,6 +16,7 @@ Settled while building Phase 3 (2026-12-23):
 - Live updates come from Postgres `NOTIFY` triggers. Notifications record what entered someone's inbox, and the daily digest is a notification too (§8.7).
 - Backups are verified by a restore into a scratch database every day (§8.6).
 - One SF instance serves every repo its GitHub App installation covers (§8.6). A feature belongs to one repo.
+- Every agent run goes into a cost ledger, failed runs included; a repo can have a daily budget. Going over a budget makes work wait instead of blocking it (§11).
 
 Changes in v0.4:
 - New §8.5: event sources. Webhooks, polling or both, including exactly what the poller requests.
@@ -586,6 +587,7 @@ limits:
   max_task_attempts: 3
   max_tasks_per_feature: 15
   budget_usd_per_feature: 40
+  budget_usd_per_day: 20          # optional: this repo's agent runs per local day
 
 reminders:
   remind_after: 24h
@@ -791,7 +793,8 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 **Several repos.** One instance serves every repo its App installation covers (roadmap 3.11), not one instance per repo:
 - Accounts, teams, the inbox, notifications, backups and the worker pool belong to the factory. Each repo has its own poller, working copy, `.factory/` policy and config, protection status and guard: a foreign commit on one repo's `main` stops merging only there.
 - Feature numbers come from one sequence, so `F-<n>` is unique across repos.
-- The coder limit is global (it protects the agents' quota), with fair turns between repos. Path locks and dependencies stay within a repo. Daily budgets are per repo.
+- The coder limit is global (it protects the agents' quota). The repo with the fewest busy tasks starts next; between equals, the one that started a task longest ago. Path locks and dependencies stay within a repo. Daily budgets are per repo (§11).
+- Which repos: every repo the App's installation covers, re-read every 10 minutes, unless `--repo` or `SF_REPOS` names them. A repo that leaves the installation stops being polled; its features stay in the database.
 - A feature belongs to exactly one repo. Work that spans two repos is two features: a merge can't be atomic across repos, and the spec, plan and gate each assume one repo.
 - Run `sf serve` from a release or a separate checkout, never from a working copy the factory itself is changing.
 
@@ -910,8 +913,14 @@ SF checks after each run that the agent changed only the paths its role allows.
 
 ## 11. Observability and cost
 
-- **Runs table:** role, backend, feature, task, tokens, cost, duration, result and a link to the transcript. Shown on the Runs screen.
-- **Budgets:** per run, per task, per feature and per repo per day. Going over a budget sends the feature or task to `blocked_human`.
+- **Cost ledger** (`agent_runs`): one row per agent run, failed runs included: repo, feature, task, role, backend, tokens, cost, duration, error and the transcript path. The router writes it, so no flow can skip it. The admin page shows it per day and repo for the last 14 days.
+- **What a cost is:** what the backend reports. Claude reports an estimate at API prices, which a subscription doesn't bill per run (there the real limit is the plan's quota, so tokens are recorded too). Codex reports tokens only, so its runs cost $0. A run that timed out reported nothing, so it costs $0 too.
+- **Feature and task totals** come from successful runs through the flows; the ledger adds a failed run's cost to its feature and task, since the flow never sees it.
+- **Budgets:**
+  - Per run: the role's budget (`SF_CODER_BUDGET_USD`, `SF_REVIEWER_BUDGET_USD`), passed to the agent, which stops itself.
+  - Per feature: `limits.budget_usd_per_feature`. A feature over it starts no new task.
+  - Per repo per day: `limits.budget_usd_per_day` (optional), over the server's local day. A repo over it starts no spec draft, plan draft or task until the next day; reviews of work in flight and runs already going finish, so a day can end a little over. Every page shows a notice while a repo is held.
+  - Nothing moves to `blocked_human` for a budget: the work waits, and the reconciler starts it once the budget allows.
 
 **Product metrics** (these show whether planning is working):
 

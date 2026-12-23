@@ -241,6 +241,9 @@ form.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
 .item .what { margin-top: 2px; }
 .item .detail { margin-top: 6px; }
 .tag.kind { font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; }
+.tag.repo { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; }
+.repo-filter { margin: -4px 0 12px; color: var(--muted); }
+.repo-filter a[aria-current="page"] { color: var(--text); font-weight: 600; text-decoration: none; }
 
 .board { display: grid; grid-template-columns: repeat(6, minmax(150px, 1fr)); gap: 12px; overflow-x: auto; }
 .column h2 { font-size: 14px; margin: 0 0 8px; }

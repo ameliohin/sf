@@ -132,12 +132,13 @@ class TaskStore:
     async def by_pr(self, repo: str, pr: int) -> Task | None:
         return await self._one("SELECT * FROM tasks WHERE repo = %s AND pr = %s", (repo, pr))
 
-    async def in_states(self, repo: str, states: set[TaskState]) -> list[Task]:
+    async def in_states(self, repo: str | None, states: set[TaskState]) -> list[Task]:
+        """Tasks in `states`, oldest first: of one repo, or of every repo (None)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT * FROM tasks WHERE repo = %s AND state = ANY(%s)"
+                "SELECT * FROM tasks WHERE (%s::text IS NULL OR repo = %s) AND state = ANY(%s)"
                 " ORDER BY created_at, feature, substring(key from 2)::int",
-                (repo, [s.value for s in states]),
+                (repo, repo, [s.value for s in states]),
             )
             rows = await cur.fetchall()
         return [Task.model_validate(r) for r in rows]

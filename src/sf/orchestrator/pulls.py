@@ -22,6 +22,7 @@ from sf.gate.keeper import Gatekeeper
 from sf.gate.store import AccountDirectory, Item, SnapshotStore
 from sf.github.repo import Repo
 from sf.jobs.queue import Job
+from sf.orchestrator.inbox import pull_url
 
 log = logging.getLogger(__name__)
 
@@ -74,22 +75,22 @@ class PullStore:
             row = await cur.fetchone()
         return Pull.model_validate(row) if row else None
 
-    async def by_number(self, number: int) -> Pull | None:
-        """The factory serves one repo (§3.1): its PR by number."""
+    async def with_number(self, number: int) -> list[Pull]:
+        """Every repo's pull request with this number (old links had no repo in them)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT * FROM pulls WHERE number = %s ORDER BY updated_at DESC LIMIT 1",
-                (number,),
+                "SELECT * FROM pulls WHERE number = %s ORDER BY repo", (number,)
             )
-            row = await cur.fetchone()
-        return Pull.model_validate(row) if row else None
+            rows = await cur.fetchall()
+        return [Pull.model_validate(r) for r in rows]
 
-    async def recent(self, *, limit: int = 50) -> list[Pull]:
-        """Open pulls first, then the latest merged or closed ones."""
+    async def recent(self, *, repo: str | None = None, limit: int = 50) -> list[Pull]:
+        """Open pulls first, then the latest merged or closed ones; of one repo or all."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT * FROM pulls ORDER BY (state = 'open') DESC, updated_at DESC LIMIT %s",
-                (limit,),
+                "SELECT * FROM pulls WHERE %s::text IS NULL OR repo = %s"
+                " ORDER BY (state = 'open') DESC, updated_at DESC LIMIT %s",
+                (repo, repo, limit),
             )
             rows = await cur.fetchall()
         return [Pull.model_validate(r) for r in rows]
@@ -144,8 +145,8 @@ class PullFlow:
         self.directory = directory
         self.ui_url = ui_url
 
-    def page_url(self, number: int) -> str | None:
-        return f"{self.ui_url.rstrip('/')}/pulls/{number}" if self.ui_url else None
+    def page_url(self, repo: str, number: int) -> str | None:
+        return f"{self.ui_url.rstrip('/')}{pull_url(repo, number)}" if self.ui_url else None
 
     async def author(self, login: str | None) -> str | None:
         """The factory user behind a GitHub login: they never approve their own change."""
@@ -182,11 +183,13 @@ class PullFlow:
         ci_done = all(r.get("status") == "completed" for r in theirs)
         ci_ok = ci_done and all(r.get("conclusion") in CI_OK for r in theirs)
         if not (verdict.approved and ci_ok):
-            await self.gatekeeper.report(pull.repo, head, verdict, url=self.page_url(pull.number))
+            await self.gatekeeper.report(
+                pull.repo, head, verdict, url=self.page_url(pull.repo, pull.number)
+            )
             waiting = None if not verdict.approved else ("CI failed" if ci_done else "CI pending")
             return {"gate": verdict.title()} | ({"waiting": waiting} if waiting else {})
-        outcome = await self.gatekeeper.merge(pull.repo, pr, verdict, kind="pull",
-                                              url=self.page_url(pull.number))  # fmt: skip
+        url = self.page_url(pull.repo, pull.number)
+        outcome = await self.gatekeeper.merge(pull.repo, pr, verdict, kind="pull", url=url)
         if not outcome.merged:
             await self.pulls.update(pull, merge=outcome.blocked or outcome.error)
             return {"gate": verdict.title(), "waiting": outcome.blocked or outcome.error}

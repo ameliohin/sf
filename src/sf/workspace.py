@@ -135,3 +135,16 @@ class RepoMirror:
             yield Workspace(path=path, sha=sha, mirror=self.path)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Mirrors(dict[str, "RepoMirror"]):
+    """One mirror per repo, made on first use: the factory serves every repo its App's
+    installation covers (§8.6), and a repo can join while it runs."""
+
+    def __init__(self, root: Path, *, token: Callable[[], Awaitable[str | None]] | None = None):
+        super().__init__()
+        self.root, self.token = root, token
+
+    def __missing__(self, repo: str) -> RepoMirror:
+        mirror = self[repo] = RepoMirror(self.root, repo, token=self.token)
+        return mirror

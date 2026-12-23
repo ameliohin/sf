@@ -10,6 +10,7 @@ import logging
 import signal
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import psycopg
 from psycopg_pool import PoolTimeout
@@ -27,6 +28,9 @@ from sf.github.errors import GitHubError
 from sf.jobs.queue import JobQueue
 from sf.server import serve
 from sf.settings import Settings, load_settings
+
+if TYPE_CHECKING:
+    from sf.repos import Repos
 
 
 def _auth(settings: Settings) -> GitHubAppAuth | None:
@@ -73,6 +77,17 @@ async def _resolve_repo(auth: GitHubAppAuth, installation_id: int, repo: str | N
         print("✗ the installation has several repos: pass --repo owner/name")
         return None
     return repos[0]["full_name"]
+
+
+def _served(auth: GitHubAppAuth, installation_id: int, flags: list[str] | None,
+            setting: str) -> Repos:  # fmt: skip
+    """`--repo` flags, else SF_REPOS, else every repo the installation covers (§8.6)."""
+    from sf.repos import Repos
+
+    async def lister() -> list[str]:
+        return [r["full_name"] for r in await auth.installation_repositories(installation_id)]
+
+    return Repos(fixed=flags or ([setting] if setting else []), lister=lister)
 
 
 async def poll(repo: str | None, branch: str, once: bool) -> int:
@@ -141,8 +156,8 @@ def _stop_on_signals() -> asyncio.Event:
     return stop
 
 
-async def serve_cmd(repo: str | None, branch: str, workers: int | None) -> int:
-    """Run the factory: poller, router and workers backed by Postgres."""
+async def serve_cmd(repo: list[str] | None, branch: str, workers: int | None) -> int:
+    """Run the factory for its repos: pollers, router and workers backed by Postgres."""
     settings = load_settings()
     if settings.github_installation_id is None:
         print("✗ SF_GITHUB_INSTALLATION_ID is not set (see `sf github check`)")
@@ -151,9 +166,7 @@ async def serve_cmd(repo: str | None, branch: str, workers: int | None) -> int:
     if auth is None:
         return 1
     try:
-        repo = await _resolve_repo(auth, settings.github_installation_id, repo)
-        if repo is None:
-            return 1
+        repos = _served(auth, settings.github_installation_id, repo, settings.repos)
         pool = await open_pool(settings.database_url)
         try:
             gh = GitHubClient(auth, settings.github_installation_id)
@@ -161,14 +174,15 @@ async def serve_cmd(repo: str | None, branch: str, workers: int | None) -> int:
                 settings,
                 pool,
                 gh,
-                repo,
+                repos,
                 branch=branch,
                 workers=workers or settings.workers,
                 stop=_stop_on_signals(),
             )
         finally:
             await pool.close()
-    except (GitHubError, AgentError, OSError, psycopg.OperationalError, PoolTimeout) as exc:
+    except (GitHubError, AgentError, OSError, ValueError, psycopg.OperationalError,
+            PoolTimeout) as exc:  # fmt: skip
         print(f"✗ {exc}")
         return 1
     finally:
@@ -227,7 +241,7 @@ async def backup_cmd(args: argparse.Namespace) -> int:
         return 1
 
 
-async def doctor_cmd(repo_name: str | None) -> int:
+async def doctor_cmd(repo_name: list[str] | None) -> int:
     """Check that the factory is set up to run safely (§6.6, §8.1)."""
     from sf.doctor import (
         Check,
@@ -258,13 +272,20 @@ async def doctor_cmd(repo_name: str | None) -> int:
                                 "SF_GITHUB_INSTALLATION_ID (see `sf github check`)"))  # fmt: skip
         else:
             checks += permission_checks(app_permissions(await auth.get_app()))
-            name = await _resolve_repo(auth, settings.github_installation_id, repo_name)
-            if name is None:
-                return 1
+            repos = _served(auth, settings.github_installation_id, repo_name, settings.repos)
+            await repos.refresh()
+            if not repos():
+                checks.append(Check(status="fail", text="the installation covers no repo",
+                                    fix="add one in the App's installation settings"))  # fmt: skip
             gh = GitHubClient(auth, settings.github_installation_id)
             watch = MainWatch(lambda r: Repo(gh, r), MergeLog(pool), ForeignCommitStore(pool))
-            checks += await repo_checks(pool, Repo(gh, name), watch, migrated=migrated)
-    except GitHubError as exc:
+            for name in repos():  # each repo on its own: one repo's problem blocks only it
+                found = await repo_checks(pool, Repo(gh, name), watch, migrated=migrated)
+                for c in found:
+                    if len(repos()) > 1 and not c.text.startswith(name):
+                        c.text = f"{name}: {c.text}"
+                checks += found
+    except (GitHubError, ValueError) as exc:
         checks.append(Check(status="fail", text=f"GitHub: {exc}"))
     finally:
         await pool.close()
@@ -302,8 +323,9 @@ async def db_cmd(action: str) -> int:
     return 0
 
 
-async def web_cmd(host: str | None, port: int | None, repo: str | None) -> int:
+async def web_cmd(host: str | None, port: int | None, repo: list[str] | None) -> int:
     """The factory UI alone, without GitHub, the poller or the agents."""
+    from sf.repos import parse_repos
     from sf.server import web
     from sf.web import bind
 
@@ -318,10 +340,11 @@ async def web_cmd(host: str | None, port: int | None, repo: str | None) -> int:
         sock = bind(host or settings.web_host, port or settings.web_port)
         bound_host, bound_port = sock.getsockname()[:2]
         print(f"✓ factory UI on http://{bound_host}:{bound_port}  (Ctrl-C to stop)", flush=True)
-        if repo is None:
+        names = parse_repos(repo or ([settings.repos] if settings.repos else []))
+        if not names:
             print("  no --repo: features can be viewed but not created", flush=True)
-        await web(settings, pool, sock, _stop_on_signals(), repo=repo)
-    except OSError as exc:
+        await web(settings, pool, sock, _stop_on_signals(), repos=lambda: names)
+    except (OSError, ValueError) as exc:
         print(f"✗ {exc}")
         return 1
     finally:
@@ -448,11 +471,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--branch", default="main")
     p.add_argument("--once", action="store_true", help="run one cycle and exit")
     srv = sub.add_parser("serve", help="run the factory (poller, router, workers)")
-    srv.add_argument("--repo", help="owner/name (default: the installation's only repo)")
+    srv.add_argument("--repo", action="append", help="owner/name, repeatable (default: "
+                     "SF_REPOS, else every repo the App's installation covers)")  # fmt: skip
     srv.add_argument("--branch", default="main")
     srv.add_argument("--workers", type=int, help="number of workers (default: SF_WORKERS or 2)")
     dr = sub.add_parser("doctor", help="check that the factory is set up to run safely")
-    dr.add_argument("--repo", help="owner/name (default: the installation's only repo)")
+    dr.add_argument("--repo", action="append", help="owner/name, repeatable (default: "
+                    "the repos sf serve would serve)")  # fmt: skip
     db = sub.add_parser("db", help="database commands")
     db.add_argument("action", choices=["migrate"])
     bk = sub.add_parser("backup", help="dump the database and verify the dump by a restore")
@@ -473,7 +498,8 @@ def main(argv: list[str] | None = None) -> int:
     wb = sub.add_parser("web", help="run only the factory UI (no GitHub, no agents)")
     wb.add_argument("--host", help="address to listen on (default: SF_WEB_HOST or 127.0.0.1)")
     wb.add_argument("--port", type=int, help="port (default: SF_WEB_PORT or 8780)")
-    wb.add_argument("--repo", help="owner/name that new features belong to")
+    wb.add_argument("--repo", action="append",
+                    help="owner/name new features can belong to, repeatable")  # fmt: skip
     us = sub.add_parser("user", help="factory accounts")
     us_sub = us.add_subparsers(dest="user_command", required=True)
     uc = us_sub.add_parser("create", help="create an account (asks for the password)")

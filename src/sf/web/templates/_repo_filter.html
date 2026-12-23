@@ -1,0 +1,6 @@
+{% if multi %}
+<nav class="repo-filter small" aria-label="Repo">
+  <a href="{{ path }}"{% if not repo_filter %} aria-current="page"{% endif %}>All repos</a>
+  {% for r in repos %} · <a href="{{ path }}?repo={{ r|urlencode }}"{% if repo_filter == r %} aria-current="page"{% endif %}>{{ r }}</a>{% endfor %}
+</nav>
+{% endif %}

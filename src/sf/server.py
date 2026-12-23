@@ -6,6 +6,7 @@ import asyncio
 import logging
 import socket
 import time
+from collections.abc import Callable
 from datetime import timedelta
 
 import psycopg
@@ -15,6 +16,7 @@ from sf.accounts import SessionStore, TeamStore, UserStore
 from sf.agents.base import AgentBackend, AgentUnavailable
 from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.agents.codex import CodexBackend, codex_auth
+from sf.agents.ledger import Ledger
 from sf.agents.router import RoutingBackend, parse_routes
 from sf.backup import BackupLog, Backups, PgTools
 from sf.checks.validate import Validator
@@ -53,17 +55,18 @@ from sf.pipelines.delivery.deploys import DeployTracker
 from sf.pipelines.delivery.reviewer import Reviewer
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
+from sf.repos import Repos, supervise
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
 from sf.web import bind, create_app, run_web
-from sf.workspace import RepoMirror
+from sf.workspace import Mirrors
 
 log = logging.getLogger(__name__)
 
 STATUS_EVERY_S = 300
 
 
-def build_agent(settings: Settings) -> RoutingBackend:
+def build_agent(settings: Settings, *, ledger: Ledger | None = None) -> RoutingBackend:
     """The agent backends in the configured sandbox, routed per role. Fails early without
     Claude credentials; Codex without credentials is left out (its roles fall back)."""
     sandbox: Sandbox
@@ -100,7 +103,9 @@ def build_agent(settings: Settings) -> RoutingBackend:
             model=settings.codex_model,
             auth=lambda: codex_auth(settings.codex_home),
         )
-    agent = RoutingBackend(backends, sandbox=sandbox, routes=routes, fallback=fallback)
+    agent = RoutingBackend(
+        backends, sandbox=sandbox, routes=routes, fallback=fallback, ledger=ledger
+    )
     for role in AgentRole:
         if (order := agent.order(role)) and order[0] != Backend.CLAUDE:
             log.info("%s runs on %s", role, " → ".join(order))
@@ -125,12 +130,14 @@ async def serve(
     settings: Settings,
     pool: Pool,
     gh: GitHubClient,
-    repo: str,
+    repos: Repos,
     *,
     branch: str = "main",
     workers: int = 2,
     stop: asyncio.Event,
 ) -> None:
+    """The factory for every repo in `repos` (§8.6): one poller per repo, one worker
+    pool, one reconciler and one UI for all of them."""
     for name in await migrate(pool):
         log.info("applied migration %s", name)
     # Bound before anything else starts, so a port in use fails `sf serve` right away.
@@ -138,10 +145,9 @@ async def serve(
     event_log = PgEventLog(pool)
     states = PgPollStateStore(pool)
     queue = JobQueue(pool)
-    state = await states.load(repo, branch)
-    poller = RepoPoller(gh, state)
-    if state.baseline_at is None:
-        log.info("%s: first run, recording a baseline", repo)
+    await repos.refresh()  # a GitHub error here fails `sf serve` at once
+    if not repos():
+        log.warning("the App's installation covers no repo yet: waiting for one")
 
     async def on_polled(events: list[Event]) -> None:
         await dispatch(events, queue)
@@ -150,32 +156,56 @@ async def serve(
         for event in events:
             log.info("event %s", event.summary())
 
-    agent = build_agent(settings)
+    ledger = Ledger(pool)
+    agent = build_agent(settings, ledger=ledger)
 
     async def token() -> str:
         return await gh.token()
 
-    mirrors = {repo: RepoMirror(settings.state_dir, repo, token=token)}
+    mirrors = Mirrors(settings.state_dir, token=token)
     cycles = 0
     last_status = time.monotonic()
 
-    # State is saved after events are stored and routed, so a crash in between
-    # re-polls the same changes and the idempotent log and queue drop the repeats.
-    async def after_cycle() -> None:
+    async def status() -> None:
         nonlocal cycles, last_status
-        await states.save(poller.state)
         cycles += 1
         if time.monotonic() - last_status >= STATUS_EVERY_S:
             last_status = time.monotonic()
             rate = gh.rate_limit
             log.info(
-                "status: %d cycles, %d counted calls, %d not modified, rate limit %s, jobs %s",
+                "status: %d repo(s), %d cycles, %d counted calls, %d not modified, "
+                "rate limit %s, jobs %s",
+                len(repos()),
                 cycles,
                 gh.stats.counted,
                 gh.stats.not_modified,
                 f"{rate.remaining}/{rate.limit}" if rate else "?",
                 await queue.counts() or "{}",
             )
+
+    async def poll_repo(repo: str) -> None:
+        state = await states.load(repo, branch)
+        poller = RepoPoller(gh, state)
+        if state.baseline_at is None:
+            log.info("%s: first run, recording a baseline", repo)
+
+        # State is saved after events are stored and routed, so a crash in between
+        # re-polls the same changes and the idempotent log and queue drop the repeats.
+        async def after_cycle() -> None:
+            await states.save(poller.state)
+            await status()
+
+        await run_poller(
+            poller,
+            event_log,
+            active_interval_s=settings.poll_active_interval_s,
+            idle_interval_s=settings.poll_idle_interval_s,
+            on_polled=on_polled,
+            on_events=on_events,
+            after_cycle=after_cycle,
+            stop=stop,
+            transient=(psycopg.OperationalError, PoolTimeout),
+        )
 
     writer = SpecWriter(agent, mirrors, SpecDraftStore(pool))
     decomposer = Decomposer(agent, mirrors, PlanDraftStore(pool))
@@ -207,6 +237,7 @@ async def serve(
         decomposer=decomposer,
         plan_drafts=decomposer.drafts,
         tasks=TaskStore(pool),
+        ledger=ledger,
     )
     validator = Validator(lambda r: Repo(gh, r), mirrors)
     delivery: DeliveryFlow | None = None
@@ -237,25 +268,12 @@ async def serve(
     )  # fmt: skip
     changes = Changes()
     tasks = [
-        asyncio.create_task(
-            run_poller(
-                poller,
-                event_log,
-                active_interval_s=settings.poll_active_interval_s,
-                idle_interval_s=settings.poll_idle_interval_s,
-                on_polled=on_polled,
-                on_events=on_events,
-                after_cycle=after_cycle,
-                stop=stop,
-                transient=(psycopg.OperationalError, PoolTimeout),
-            ),
-            name="poller",
-        ),
+        asyncio.create_task(supervise(repos, poll_repo, stop), name="repos"),
         asyncio.create_task(
             run_reconciler(
                 features,
                 queue,
-                repo,
+                repos,
                 stop=stop,
                 digest_hour=settings.digest_hour,
                 backup_hour=settings.backup_hour if settings.backup_hour >= 0 else None,
@@ -274,12 +292,12 @@ async def serve(
     if web_sock is not None:
         tasks.append(
             asyncio.create_task(
-                web(settings, pool, web_sock, stop, repo=repo, changes=changes), name="web"
+                web(settings, pool, web_sock, stop, repos=repos, changes=changes), name="web"
             )
         )
     log.info(
         "serving %s with %d workers, agent %s in %s sandbox",
-        repo,
+        ", ".join(repos()) or "(no repo yet)",
         workers,
         settings.claude_model,
         settings.sandbox,
@@ -293,17 +311,17 @@ async def web(
     sock: socket.socket,
     stop: asyncio.Event,
     *,
-    repo: str | None,
+    repos: Callable[[], list[str]],
     changes: Changes | None = None,
 ) -> None:
     """The factory UI (§8.7) on an already bound socket, until `stop` is set. New features
-    are created in `repo`. Alone (`sf web`), it listens for live updates itself."""
+    are created in one of `repos()`. Alone (`sf web`), it listens for live updates itself."""
     ttl = timedelta(days=settings.session_days)
     helper = None
     if changes is None:
         changes = Changes()
         helper = asyncio.create_task(listen(settings.database_url, changes, stop), name="web-live")
-    app = create_app(pool, repo=repo, secure_cookies=settings.web_secure_cookies,
+    app = create_app(pool, repos=repos, secure_cookies=settings.web_secure_cookies,
                      session_ttl=ttl, changes=changes,
                      public_url=settings.web_public_url)  # fmt: skip
     try:

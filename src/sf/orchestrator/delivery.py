@@ -15,6 +15,7 @@ PR only carries the change, and GitHub runs CI on it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -176,53 +177,91 @@ class DeliveryFlow:
         self.max_parallel = max_parallel
         self.max_task_attempts = max_task_attempts
         self._plans: dict[tuple[str, int, str], TaskPlan] = {}
+        self._scheduling = asyncio.Lock()  # one scheduler pass at a time: no double-booked slot
+        self._turns: dict[str, int] = {}  # repo → when it last started a task (a counter)
 
     # ---- scheduling --------------------------------------------------------------------
 
     async def schedule(self, job: Job) -> dict[str, Any]:
-        """`task.schedule`: start ready tasks while path locks and limits allow."""
+        """`task.schedule`: start ready tasks while path locks and limits allow.
+
+        The parallel limit is for the whole factory (§8.6): it protects the agents' quota,
+        so every repo's ready tasks compete for it. The repo with the fewest busy tasks
+        goes first; between equals, the one that started a task longest ago. Within a
+        repo, the oldest ready task. So one busy repo can't starve another.
+        Path locks hold within a repo only. The job's own repo also gets its PRs under
+        review and its deployments re-checked."""
         repo = job.payload["repo"]
-        busy = await self.tasks.in_states(repo, set(BUSY))
-        for t in busy:  # re-check PRs under review, in case an event was missed
-            if t.state == T.IN_REVIEW and t.pr:
+        reason = str(job.key or job.id)
+        for t in await self.tasks.in_states(repo, {T.IN_REVIEW}):  # in case an event was missed
+            if t.pr:
                 await self.queue.enqueue(
                     "pr.review", {"repo": repo, "number": t.pr},
-                    key=f"pr.review:{repo}#{t.pr}:{job.key or job.id}",
+                    key=f"pr.review:{repo}#{t.pr}:{reason}",
                 )  # fmt: skip
         if any(not delivered(t) for t in await self.tasks.in_states(repo, {T.MERGED})):
-            await self.enqueue_deployments(repo, reason=str(job.key or job.id))
+            await self.enqueue_deployments(repo, reason=reason)
+        async with self._scheduling:
+            return await self._start_ready()
+
+    async def _start_ready(self) -> dict[str, Any]:
+        busy = await self.tasks.in_states(None, set(BUSY))
         locks = [(t, await self._planned(t)) for t in busy]
-        started, waiting = [], {}
-        for task in await self.tasks.in_states(repo, {T.READY}):
+        load: dict[str, int] = {}
+        for t in busy:
+            load[t.repo] = load.get(t.repo, 0) + 1
+        queues: dict[str, list[Task]] = {}
+        for t in await self.tasks.in_states(None, {T.READY}):
+            queues.setdefault(t.repo, []).append(t)
+        started: list[str] = []
+        waiting: dict[str, str] = {}
+        while queues:
+            repo = min(queues, key=lambda r: (load.get(r, 0), self._turns.get(r, -1), r))
+            task = queues[repo].pop(0)
+            if not queues[repo]:
+                del queues[repo]
             if len(locks) >= self.max_parallel:
-                waiting[task.key] = "parallel limit"
+                waiting[task.ref] = "parallel limit"
                 continue
-            feature = await self.features.get(task.repo, task.feature)
-            if feature is None or feature.state != FeatureState.IN_DELIVERY:
-                continue
-            if feature.paused_at:
-                waiting[task.key] = "feature paused"
-                continue
-            policy = await self.planning.policy(repo)
-            if feature.cost_usd >= Decimal(str(policy.limits.budget_usd_per_feature)):
-                waiting[task.key] = "feature budget used up"
-                continue
-            planned = await self._planned(task)
-            held = [t.key for t, p in locks if overlap(p.touches, planned.touches)]
-            if held:
-                waiting[task.key] = f"paths locked by {', '.join(held)}"
+            why = await self._why_not(task, locks)
+            if why:
+                if why != "-":
+                    waiting[task.ref] = why
                 continue
             task = await self.tasks.move(task, T.IN_PROGRESS, attempts=task.attempts + 1)
             await self.queue.enqueue(
                 "task.code",
                 task.job_payload,
-                key=f"task.code:{repo}:{task.ref}:{task.attempts}",
+                key=f"task.code:{task.repo}:{task.ref}:{task.attempts}",
                 max_attempts=2,
             )
-            log.info("task %s started", task.ref)
-            locks.append((task, planned))
+            log.info("task %s of %s started", task.ref, task.repo)
+            locks.append((task, await self._planned(task)))
+            load[repo] = load.get(repo, 0) + 1
+            self._turns[repo] = max(self._turns.values(), default=0) + 1
             started.append(task.ref)
         return {"started": started, "waiting": waiting}
+
+    async def _why_not(self, task: Task, locks: list[tuple[Task, PlannedTask]]) -> str | None:
+        """Why a ready task can't start now; "-" when its feature isn't delivering at all."""
+        feature = await self.features.get(task.repo, task.feature)
+        if feature is None or feature.state != FeatureState.IN_DELIVERY:
+            return "-"
+        if feature.paused_at:
+            return "feature paused"
+        policy = await self.planning.policy(task.repo)
+        if feature.cost_usd >= Decimal(str(policy.limits.budget_usd_per_feature)):
+            return "feature budget used up"
+        if self.planning.ledger is not None and (
+            held := await self.planning.ledger.over_daily_budget(
+                task.repo, policy.limits.budget_usd_per_day
+            )
+        ):
+            return held
+        planned = await self._planned(task)
+        held = [t.ref for t, p in locks
+                if t.repo == task.repo and overlap(p.touches, planned.touches)]  # fmt: skip
+        return f"paths locked by {', '.join(held)}" if held else None
 
     async def enqueue_schedule(self, repo: str, *, reason: str) -> None:
         await self.queue.enqueue(

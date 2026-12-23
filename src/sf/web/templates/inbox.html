@@ -3,8 +3,9 @@
 {% block content %}
 <div class="heading">
   <h1>Inbox</h1>
-  {% if can_create %}<a class="button" href="/features/new">New feature</a>{% endif %}
+  {% if can_create %}<a class="button" href="/features/new{% if repo_filter %}?repo={{ repo_filter|urlencode }}{% endif %}">New feature</a>{% endif %}
 </div>
+{% include "_repo_filter.html" %}
 {% if digest %}
 <section class="card digest" aria-labelledby="digest-h">
   <h2 id="digest-h">{{ digest.title }}</h2>
@@ -19,6 +20,7 @@
   <li class="item item-{{ i.kind }}">
     <div class="item-head">
       <span class="tag kind">{{ kinds[i.kind] }}</span>
+      {% if multi and i.repo %}<span class="tag repo" title="{{ i.repo }}">{{ i.repo.split("/")[-1] }}</span>{% endif %}
       <a href="{{ i.url }}"><span class="id">{{ i.ref }}</span> {{ i.title }}</a>
       <span class="muted since">{{ i.since|when }}</span>
     </div>

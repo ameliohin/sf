@@ -96,12 +96,21 @@ class GitHubAppAuth:
         return await self._app_request("GET", "/app/installations")
 
     async def installation_repositories(self, installation_id: int) -> list[dict[str, Any]]:
+        """Every repo the installation covers (all pages)."""
         token = await self.installation_token(installation_id)
-        response = await self._client.get(
-            "/installation/repositories", headers={"Authorization": f"Bearer {token}"}
-        )
-        raise_for_status(response, GitHubAuthError)
-        return response.json()["repositories"]
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = await self._client.get(
+                "/installation/repositories", params={"per_page": 100, "page": page},
+                headers={"Authorization": f"Bearer {token}"},
+            )  # fmt: skip
+            raise_for_status(response, GitHubAuthError)
+            body = response.json()
+            out += body["repositories"]
+            if len(out) >= body.get("total_count", 0) or not body["repositories"]:
+                return out
+            page += 1
 
     async def aclose(self) -> None:
         await self._client.aclose()

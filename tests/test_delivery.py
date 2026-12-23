@@ -420,7 +420,7 @@ async def test_path_locks_and_blocked_tasks(
     await delivery._planned(t2)  # pyright: ignore[reportPrivateUsage]
     delivery._plans[(REPO, 3, "1")].tasks[1].touches = ["packages/notes-core/src/**"]
     [scheduled] = await run_delivery(delivery, pool, "task.schedule")
-    assert scheduled == {"started": ["F-3/T1"], "waiting": {"T2": "paths locked by T1"}}
+    assert scheduled == {"started": ["F-3/T1"], "waiting": {"F-3/T2": "paths locked by F-3/T1"}}
 
     # The coder gives up: the task waits for a human, and Retry brings it back.
     coder.results.append(done().model_copy(update={"status": "failed", "files": {},

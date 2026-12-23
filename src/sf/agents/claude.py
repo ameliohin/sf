@@ -105,29 +105,39 @@ class ClaudeBackend:
         )
         transcript = self._save(run_id, result.stdout, result.stderr)
         if result.timed_out:
-            raise AgentError(f"run {run_id} timed out after {request.timeout_s}s")
+            raise AgentError(
+                f"run {run_id} timed out after {request.timeout_s}s", transcript=transcript
+            )
         final = _final_result(result.stdout)
         if final is None:
             stderr = result.stderr.decode(errors="replace").strip()[-500:]
             raise AgentError(
-                f"run {run_id} ended without a result (exit {result.returncode}): {stderr}"
+                f"run {run_id} ended without a result (exit {result.returncode}): {stderr}",
+                transcript=transcript,
             )
+        usage = _usage(final)
         if final.get("is_error") or final.get("subtype") != "success":
             reason = final.get("api_error") or final.get("result") or final.get("subtype")
-            raise AgentError(f"run {run_id} failed ({final.get('subtype')}): {reason}")
+            raise AgentError(
+                f"run {run_id} failed ({final.get('subtype')}): {reason}",
+                usage=usage, transcript=transcript,
+            )  # fmt: skip
 
         output: Any = final.get("result", "")
         if request.output_schema is not None:
             try:
                 output = request.output_schema.model_validate(final.get("structured_output"))
             except ValidationError as exc:
-                raise AgentError(f"run {run_id}: invalid structured output: {exc}") from exc
+                raise AgentError(
+                    f"run {run_id}: invalid structured output: {exc}",
+                    usage=usage, transcript=transcript,
+                ) from exc  # fmt: skip
 
         return AgentResult(
             backend=self.name,
             output=output,
             changed_files=await _changed_files(request.workdir),
-            usage=_usage(final),
+            usage=usage,
             transcript_path=transcript,
         )
 

@@ -321,14 +321,24 @@ class FeatureStore:
             rows = await cur.fetchall()
         return [Feature.model_validate(row) for row in rows]
 
-    async def recent(self, *, limit: int = 200) -> list[Feature]:
-        """Every tracked feature in every repo, most recently changed first."""
+    async def recent(self, *, repo: str | None = None, limit: int = 200) -> list[Feature]:
+        """The tracked features of one repo, or of every repo (None), most recently changed
+        first."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT * FROM features ORDER BY updated_at DESC LIMIT %s", (limit,)
+                "SELECT * FROM features WHERE %s::text IS NULL OR repo = %s"
+                " ORDER BY updated_at DESC LIMIT %s",
+                (repo, repo, limit),
             )
             rows = await cur.fetchall()
         return [Feature.model_validate(row) for row in rows]
+
+    async def repo_names(self) -> set[str]:
+        """Every repo with a feature, served now or not."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT DISTINCT repo FROM features")
+            rows = await cur.fetchall()
+        return {r["repo"] for r in rows}
 
     async def _move(
         self,

@@ -40,6 +40,10 @@ class AgentRequest(BaseModel):
     """Extra read-only mounts, e.g. the repo mirror a shared clone borrows objects from."""
     timeout_s: int = Field(default=1800, gt=0)
     budget_usd: float = Field(default=5.0, gt=0)
+    # Who the run is for, for the cost ledger: the repo, and the feature and task if any.
+    repo: str = ""
+    feature: int | None = None
+    task: str | None = None
 
 
 class Usage(BaseModel):
@@ -60,7 +64,16 @@ class AgentResult(BaseModel):
 
 
 class AgentError(RuntimeError):
-    """The run failed: timeout, crash, budget exceeded, or invalid structured output."""
+    """The run failed: timeout, crash, budget exceeded, or invalid structured output.
+
+    `usage` is what the failed run used, when the backend reported it: it was spent."""
+
+    def __init__(
+        self, message: str, *, usage: Usage | None = None, transcript: Path | None = None
+    ) -> None:
+        super().__init__(message)
+        self.usage = usage
+        self.transcript = transcript
 
 
 class AgentUnavailable(AgentError):

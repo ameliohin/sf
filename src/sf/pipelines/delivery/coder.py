@@ -226,6 +226,9 @@ class Coder:
                     result = await self.agent.run(
                         AgentRequest(
                             role=AgentRole.CODER,
+                            repo=repo,
+                            feature=feature,
+                            task=task.key,
                             prompt=text,
                             workdir=ws.path,
                             mounts=ws.mounts(),

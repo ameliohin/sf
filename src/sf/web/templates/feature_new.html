@@ -2,7 +2,7 @@
 {% block title %}New feature · Software Factory{% endblock %}
 {% block content %}
 <h1>New feature</h1>
-{% if not repo %}
+{% if not choices %}
 <section class="card">
   <p>This UI isn't connected to a repository, so it can't take new features.</p>
   <p class="muted">Run the factory with <code>sf serve</code>, or the UI alone with <code>sf web --repo owner/name</code>.</p>
@@ -11,7 +11,18 @@
 <form method="post" action="/features" class="card stack wide">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-  <p class="muted">For <strong>{{ repo }}</strong>. Describe what people should be able to do, and why. The spec writer turns this into a spec for you to review.</p>
+  {% if choices|length == 1 %}
+  <input type="hidden" name="repo" value="{{ choices[0] }}">
+  <p class="muted">For <strong>{{ choices[0] }}</strong>. Describe what people should be able to do, and why. The spec writer turns this into a spec for you to review.</p>
+  {% else %}
+  <label>Repo
+    <select name="repo" required>
+      <option value=""{% if not chosen %} selected{% endif %} disabled>Choose the repo it belongs to</option>
+      {% for r in choices %}<option value="{{ r }}"{% if r == chosen %} selected{% endif %}>{{ r }}</option>{% endfor %}
+    </select>
+  </label>
+  <p class="muted">Describe what people should be able to do, and why. The spec writer turns this into a spec for you to review. Work that spans two repos is two features.</p>
+  {% endif %}
   <label>Title
     <input name="title" value="{{ title }}" maxlength="200" required autofocus>
   </label>

@@ -220,10 +220,13 @@ class MergeLog:
             row = await cur.fetchone()
         return Merge.model_validate(row) if row else None
 
-    async def recent(self, repo: str, *, limit: int = 50) -> list[Merge]:
+    async def recent(self, repo: str | None = None, *, limit: int = 50) -> list[Merge]:
+        """The latest merges of one repo, or of every repo (None)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT * FROM merges WHERE repo = %s ORDER BY id DESC LIMIT %s", (repo, limit)
+                "SELECT * FROM merges WHERE %s::text IS NULL OR repo = %s"
+                " ORDER BY id DESC LIMIT %s",
+                (repo, repo, limit),
             )
             rows = await cur.fetchall()
         return [Merge.model_validate(r) for r in rows]

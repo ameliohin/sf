@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime
 
 from sf.jobs.queue import JobQueue
@@ -34,27 +35,30 @@ def tick(now: float | None = None, every_s: int = RECONCILE_EVERY_S) -> str:
 async def reconcile_once(
     store: FeatureStore,
     queue: JobQueue,
-    repo: str,
+    repos: list[str],
     *,
     window: str,
     digest_hour: int | None = None,
     backup_hour: int | None = None,
     now: datetime | None = None,
 ) -> int:
+    """One pass over every served repo; the digest and the backup are for the whole
+    factory."""
     queued = 0
-    for feature in await store.active(repo):
-        job_id = await queue.enqueue(
-            "feature.advance",
-            {"repo": repo, "number": feature.number, "tick": window},
-            key=f"feature.advance:{repo}#{feature.number}:{window}",
-            priority=-1,  # behind work triggered by events
-            max_attempts=2,
-        )
-        queued += job_id is not None
-    await queue.enqueue(
-        "main.protection", {"repo": repo}, key=f"main.protection:{repo}:{window}",
-        priority=-1, max_attempts=2,
-    )  # fmt: skip
+    for repo in repos:
+        for feature in await store.active(repo):
+            job_id = await queue.enqueue(
+                "feature.advance",
+                {"repo": repo, "number": feature.number, "tick": window},
+                key=f"feature.advance:{repo}#{feature.number}:{window}",
+                priority=-1,  # behind work triggered by events
+                max_attempts=2,
+            )
+            queued += job_id is not None
+        await queue.enqueue(
+            "main.protection", {"repo": repo}, key=f"main.protection:{repo}:{window}",
+            priority=-1, max_attempts=2,
+        )  # fmt: skip
     await queue.enqueue("notify.scan", {}, key=f"notify.scan:{window}", priority=-1)
     local = (now or datetime.now()).astimezone()
     day = local.date().isoformat()
@@ -70,7 +74,7 @@ async def reconcile_once(
 async def run_reconciler(
     store: FeatureStore,
     queue: JobQueue,
-    repo: str,
+    repos: Callable[[], list[str]],
     *,
     stop: asyncio.Event,
     every_s: int = RECONCILE_EVERY_S,
@@ -81,7 +85,7 @@ async def run_reconciler(
     window = started
     while not stop.is_set():
         try:
-            queued = await reconcile_once(store, queue, repo, window=window,
+            queued = await reconcile_once(store, queue, repos(), window=window,
                                           digest_hour=digest_hour,
                                           backup_hour=backup_hour)  # fmt: skip
             if queued:

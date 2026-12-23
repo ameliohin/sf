@@ -425,6 +425,8 @@ class SpecWriter:
                 result = await self.agent.run(
                     AgentRequest(
                         role=AgentRole.SPEC_WRITER,
+                        repo=repo,
+                        feature=number,
                         prompt=text,
                         workdir=ws.path,
                         mounts=ws.mounts(),

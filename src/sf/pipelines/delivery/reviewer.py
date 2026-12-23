@@ -208,6 +208,9 @@ class Reviewer:
             result = await self.agent.run(
                 AgentRequest(
                     role=AgentRole.CODE_REVIEWER,
+                    repo=repo,
+                    feature=feature,
+                    task=task.key,
                     prompt=prompt,
                     workdir=ws.path,
                     mounts=ws.mounts(),

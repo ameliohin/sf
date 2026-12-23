@@ -3,8 +3,9 @@
 {% block content %}
 <div class="heading">
   <h1>Features</h1>
-  {% if can_create %}<a class="button" href="/features/new">New feature</a>{% endif %}
+  {% if can_create %}<a class="button" href="/features/new{% if repo_filter %}?repo={{ repo_filter|urlencode }}{% endif %}">New feature</a>{% endif %}
 </div>
+{% include "_repo_filter.html" %}
 {% if features %}
 <table class="list">
   <thead>
@@ -15,7 +16,7 @@
     <tr>
       <td><a href="/features/{{ f.number }}"><span class="id">F-{{ f.number }}</span> {{ f.title }}</a></td>
       <td><span class="state state-{{ f.state.value }}">{{ f.state.display }}</span></td>
-      <td class="muted">{{ f.repo }}</td>
+      <td class="muted"><a href="/features?repo={{ f.repo|urlencode }}">{{ f.repo }}</a></td>
       <td class="num">${{ "%.2f"|format(f.cost_usd) }}</td>
       <td class="muted">{{ f.updated_at|when }}</td>
     </tr>

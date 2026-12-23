@@ -51,6 +51,7 @@ limits:
   max_task_attempts: 3
   max_tasks_per_feature: 15
   budget_usd_per_feature: 40
+  # budget_usd_per_day: 20       # this repo's agent runs per day; new work waits for tomorrow
 
 reminders:
   remind_after: 24h

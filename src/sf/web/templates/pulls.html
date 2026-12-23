@@ -3,16 +3,18 @@
 {% block content %}
 <h1>Pull requests</h1>
 <p class="muted">Pull requests people opened on GitHub. They go through the factory's code gate like the agents' work, and always need a human approval. SF merges them when the gate passes and CI is green.</p>
+{% include "_repo_filter.html" %}
 {% if not pulls %}
 <p class="empty">None yet. The factory picks up a pull request into main as soon as it sees it.</p>
 {% else %}
 <table class="list">
-  <thead><tr><th>Pull request</th><th>Author</th><th>State</th><th>Gate</th><th>Updated</th></tr></thead>
+  <thead><tr><th>Pull request</th>{% if multi %}<th>Repo</th>{% endif %}<th>Author</th><th>State</th><th>Gate</th><th>Updated</th></tr></thead>
   <tbody>
     {% for p in pulls %}
     {% set gate = p.data.get("gate") or {} %}
     <tr>
-      <td><a href="/pulls/{{ p.number }}"><span class="id">#{{ p.number }}</span> {{ p.title }}</a></td>
+      <td><a href="/pulls/{{ p.repo }}/{{ p.number }}"><span class="id">#{{ p.number }}</span> {{ p.title }}</a></td>
+      {% if multi %}<td class="muted">{{ p.repo }}</td>{% endif %}
       <td>{{ p.author or "—" }}</td>
       <td><span class="state state-{{ p.state }}">{{ p.state }}</span></td>
       <td>{% if p.state == "open" and gate.get("sha") == p.head_sha %}{{ gate.title }}{% else %}<span class="muted">—</span>{% endif %}</td>

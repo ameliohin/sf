@@ -127,12 +127,12 @@ async def test_the_daily_digest(pool: Pool) -> None:
 async def test_the_reconciler_queues_the_scan_and_one_digest_a_day(pool: Pool) -> None:
     queue, features = JobQueue(pool), FeatureStore(pool)
     early = datetime(2026, 12, 23, 6).astimezone()
-    await reconcile_once(features, queue, REPO, window="1", digest_hour=8, now=early)
+    await reconcile_once(features, queue, [REPO], window="1", digest_hour=8, now=early)
     kinds = [j.kind for j in await queue.list()]
     assert "notify.scan" in kinds and "digest.daily" not in kinds
     later = early.replace(hour=9)
-    await reconcile_once(features, queue, REPO, window="2", digest_hour=8, now=later)
-    await reconcile_once(features, queue, REPO, window="3", digest_hour=8, now=later)
+    await reconcile_once(features, queue, [REPO], window="2", digest_hour=8, now=later)
+    await reconcile_once(features, queue, [REPO], window="3", digest_hour=8, now=later)
     digests = [j for j in await queue.list() if j.kind == "digest.daily"]
     assert [j.payload for j in digests] == [{"day": early.date().isoformat()}]
 
@@ -143,7 +143,7 @@ async def test_the_reconciler_queues_the_scan_and_one_digest_a_day(pool: Pool) -
 @pytest.fixture
 async def live(pool: Pool) -> AsyncIterator[tuple[httpx.AsyncClient, Changes]]:
     hub = Changes()
-    app = create_app(pool, repo=REPO, changes=hub, heartbeat_s=0.05)
+    app = create_app(pool, repos=[REPO], changes=hub, heartbeat_s=0.05)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
         yield c, hub
@@ -203,7 +203,7 @@ async def test_the_event_stream(pool: Pool, live: tuple[httpx.AsyncClient, Chang
 
 
 async def test_without_a_feed_the_stream_says_so(pool: Pool) -> None:
-    app = create_app(pool, repo=REPO)
+    app = create_app(pool, repos=[REPO])
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         await UserStore(pool).create("alexander", PASSWORD)

@@ -5,6 +5,9 @@
 
 <section class="card" aria-labelledby="prot-h">
   <h2 id="prot-h">Protection of main</h2>
+  {% if not protections %}<p class="muted">No repo yet: the App's installation covers none.</p>{% endif %}
+  {% for repo, protection in protections %}
+  {% if multi %}<h3>{{ repo }}</h3>{% endif %}
   {% if not protection %}
   <p class="muted">Not checked yet: <code>sf serve</code> checks at startup and every few minutes, and <code>sf doctor</code> on demand.</p>
   {% elif protection.mode == "unprotected" %}
@@ -15,18 +18,20 @@
   <p>Protected by a ruleset: pull requests with green <code>sf/gate</code> and CI.</p>
   {% endif %}
   {% if protection %}<p class="small muted">Checked {{ protection.checked_at|when }}.</p>{% endif %}
+  {% endfor %}
 </section>
 
 <section aria-labelledby="foreign-h">
   <h2 id="foreign-h">Foreign commits on main</h2>
-  <p class="muted">Commits that didn't come through the factory's merge path. While any is unacknowledged, SF doesn't merge. Look at each one: accept it, or revert it on main first, then acknowledge.</p>
+  <p class="muted">Commits that didn't come through the factory's merge path. While any is unacknowledged, SF doesn't merge in that repo. Look at each one: accept it, or revert it on main first, then acknowledge.</p>
   {% if not foreign %}<p class="empty">None.</p>{% else %}
   <table class="list">
-    <thead><tr><th>Commit</th><th>Author</th><th>Seen</th><th></th></tr></thead>
+    <thead><tr><th>Commit</th>{% if multi %}<th>Repo</th>{% endif %}<th>Author</th><th>Seen</th><th></th></tr></thead>
     <tbody>
       {% for f in foreign %}
       <tr>
         <td><a href="https://github.com/{{ f.repo }}/commit/{{ f.sha }}"><code>{{ f.sha[:10] }}</code></a> {{ f.message }}</td>
+        {% if multi %}<td class="muted">{{ f.repo }}</td>{% endif %}
         <td>{{ f.author or "—" }}</td>
         <td class="muted">{{ f.seen_at|when }}</td>
         <td>{% if f.acknowledged_at %}<span class="muted">acknowledged by {{ f.acknowledged_by }}, {{ f.acknowledged_at|when }}</span>{% else %}
@@ -34,6 +39,29 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="secondary">Acknowledge</button>
           </form>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
+<section aria-labelledby="spend-h">
+  <h2 id="spend-h">Agent spending</h2>
+  <p class="muted">Every agent run, failed ones included, over the last 14 days (the server's local days). Claude reports an estimate at API prices, which a subscription doesn't bill per run; Codex reports tokens only, so its runs show $0. A repo's cap is <code>limits.budget_usd_per_day</code> in its <code>.factory/policy.yaml</code>.</p>
+  {% if not spending %}<p class="empty">No agent run yet.</p>{% else %}
+  <table class="list">
+    <thead><tr><th>Day</th>{% if multi %}<th>Repo</th>{% endif %}<th class="num">Runs</th><th class="num">Failed</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Cost</th></tr></thead>
+    <tbody>
+      {% for d in spending %}
+      <tr>
+        <td>{{ d.day.isoformat() }}</td>
+        {% if multi %}<td class="muted">{{ d.repo }}</td>{% endif %}
+        <td class="num">{{ d.runs }}</td>
+        <td class="num">{{ d.failed or "—" }}</td>
+        <td class="num">{{ "{:,}".format(d.input_tokens) }}</td>
+        <td class="num">{{ "{:,}".format(d.output_tokens) }}</td>
+        <td class="num">${{ "%.2f"|format(d.cost_usd) }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -65,12 +93,13 @@
   <h2 id="merges-h">Merge log</h2>
   {% if not merges %}<p class="empty">Nothing merged yet.</p>{% else %}
   <table class="list">
-    <thead><tr><th>Merged</th><th>What</th><th>Pinned to</th><th>Approved by</th><th>When</th></tr></thead>
+    <thead><tr><th>Merged</th>{% if multi %}<th>Repo</th>{% endif %}<th>What</th><th>Pinned to</th><th>Approved by</th><th>When</th></tr></thead>
     <tbody>
       {% for m in merges %}
       <tr>
         <td><code>{{ m.merge_sha[:10] }}</code></td>
-        <td>{{ m.kind }} {% if m.feature %}<a href="/features/{{ m.feature }}{% if m.task_key %}/tasks/{{ m.task_key }}{% endif %}">F-{{ m.feature }}{% if m.task_key %}/{{ m.task_key }}{% endif %}</a>{% elif m.kind == "pull" %}<a href="/pulls/{{ m.pr }}">#{{ m.pr }}</a>{% endif %}</td>
+        {% if multi %}<td class="muted">{{ m.repo }}</td>{% endif %}
+        <td>{{ m.kind }} {% if m.feature %}<a href="/features/{{ m.feature }}{% if m.task_key %}/tasks/{{ m.task_key }}{% endif %}">F-{{ m.feature }}{% if m.task_key %}/{{ m.task_key }}{% endif %}</a>{% elif m.kind == "pull" %}<a href="/pulls/{{ m.repo }}/{{ m.pr }}">#{{ m.pr }}</a>{% endif %}</td>
         <td><code>{{ m.head_sha[:10] }}</code></td>
         <td>{{ m.approvers|join(", ") or "the code reviewer" }}</td>
         <td class="muted">{{ m.merged_at|when }}</td>

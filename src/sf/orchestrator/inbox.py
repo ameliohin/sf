@@ -44,11 +44,14 @@ class InboxItem(BaseModel):
     url: str
 
     pr: int | None = None
+    repo: str = ""  # "": about the whole factory (backups)
 
     @property
     def key(self) -> str:
-        """Stable while the item waits; a new key when it leaves and comes back."""
-        return f"{self.kind}:{self.ref}:{self.since.isoformat()}"
+        """Stable while the item waits; a new key when it leaves and comes back. Feature
+        numbers are unique across repos; pull request numbers and `main` aren't."""
+        where = self.ref if self.feature is not None else f"{self.repo}{self.ref}"
+        return f"{self.kind}:{where}:{self.since.isoformat()}"
 
     @property
     def ref(self) -> str:
@@ -97,24 +100,28 @@ class Inbox:
                 continue
             if user.username in gate.get("waiting_people", []):
                 out.append(InboxItem(kind="review", feature=None, pr=pull.number,
-                                     title=pull.title, what=f"#{pull.number} waits for review",
+                                     repo=pull.repo, title=pull.title,
+                                     what=f"#{pull.number} waits for review",
                                      detail=gate.get("title", ""), since=pull.updated_at,
-                                     url=f"/pulls/{pull.number}"))  # fmt: skip
+                                     url=pull_url(pull.repo, pull.number)))  # fmt: skip
         return out
 
     async def _admin_items(self) -> list[InboxItem]:
         out = []
         for f in await self.foreign.unacknowledged() if self.foreign else []:
-            out.append(InboxItem(kind="admin", feature=None, title="Foreign commit on main",
+            out.append(InboxItem(kind="admin", feature=None, repo=f.repo,
+                                 title="Foreign commit on main",
                                  what=f"{f.sha[:7]} {f.message}".strip(),
                                  detail=f"By {f.author or 'someone'}, outside the merge path. "
                                  "SF doesn't merge until an admin acknowledges it.",
                                  since=f.seen_at, url="/admin"))  # fmt: skip
-        status = await self.statuses.get() if self.statuses else None
-        if status and status.mode == "ruleset" and status.problems and status.checked_at:
-            out.append(InboxItem(kind="admin", feature=None, title="Main isn't protected",
-                                 what="SF stopped merging", detail="; ".join(status.problems),
-                                 since=status.checked_at, url="/admin"))  # fmt: skip
+        for repo, status in (await self.statuses.all()).items() if self.statuses else []:
+            if status.mode == "ruleset" and status.problems and status.checked_at:
+                out.append(InboxItem(kind="admin", feature=None, repo=repo,
+                                     title="Main isn't protected",
+                                     what="SF stopped merging in this repo",
+                                     detail="; ".join(status.problems),
+                                     since=status.checked_at, url="/admin"))  # fmt: skip
         out += await self._backup_items()
         return out
 
@@ -144,8 +151,8 @@ class Inbox:
         url = f"/features/{f.number}"
 
         def item(kind: ItemKind, what: str, **kw: object) -> InboxItem:
-            fields = {"kind": kind, "feature": f.number, "title": f.title, "what": what,
-                      "since": f.updated_at, "url": url} | kw  # fmt: skip
+            fields = {"kind": kind, "feature": f.number, "repo": f.repo, "title": f.title,
+                      "what": what, "since": f.updated_at, "url": url} | kw  # fmt: skip
             return InboxItem.model_validate(fields)
 
         out: list[InboxItem] = []
@@ -193,6 +200,11 @@ class Inbox:
             if note.kind in ("question", "warning") and note.task_key is None:
                 return note.body
         return ""
+
+
+def pull_url(repo: str, number: int) -> str:
+    """A person's pull request in the UI: numbers repeat across repos, so the repo is in it."""
+    return f"/pulls/{repo}/{number}"
 
 
 def _needs_people(gate: dict[str, object] | None) -> bool:

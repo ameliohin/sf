@@ -3,8 +3,9 @@
 {% block content %}
 <div class="heading">
   <h1>Board</h1>
-  {% if can_create %}<a class="button" href="/features/new">New feature</a>{% endif %}
+  {% if can_create %}<a class="button" href="/features/new{% if repo_filter %}?repo={{ repo_filter|urlencode }}{% endif %}">New feature</a>{% endif %}
 </div>
+{% include "_repo_filter.html" %}
 <div class="board">
   {% for name, items in columns %}
   <section class="column">
@@ -14,6 +15,7 @@
       <span class="id">F-{{ f.number }}</span> {{ f.title }}
       <span class="tile-meta">
         <span class="state state-{{ f.state.value }}">{{ f.state.display }}</span>
+        {% if multi %}<span class="tag repo" title="{{ f.repo }}">{{ f.repo.split("/")[-1] }}</span>{% endif %}
         {% if f.paused_at %}<span class="tag">paused</span>{% endif %}
         {% if f.cost_usd %}<span class="muted">${{ "%.2f"|format(f.cost_usd) }}</span>{% endif %}
       </span>

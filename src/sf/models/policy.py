@@ -161,6 +161,8 @@ class Limits(_Strict):
     max_task_attempts: int = Field(default=3, ge=1)
     max_tasks_per_feature: int = Field(default=15, ge=1)
     budget_usd_per_feature: float = Field(default=40.0, gt=0)
+    # What this repo's agent runs may cost in a day (the server's local day). None: no cap.
+    budget_usd_per_day: float | None = Field(default=None, gt=0)
 
 
 class Reminders(_Strict):

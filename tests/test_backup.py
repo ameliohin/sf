@@ -148,10 +148,10 @@ async def test_a_failed_backup_is_logged_and_reaches_the_admins(pool: Pool, tmp_
 async def test_the_reconciler_queues_one_backup_a_day(pool: Pool) -> None:
     queue = JobQueue(pool)
     early = datetime(2026, 12, 23, 2).astimezone()
-    await reconcile_once(FeatureStore(pool), queue, "o/r", window="1", backup_hour=3, now=early)
+    await reconcile_once(FeatureStore(pool), queue, ["o/r"], window="1", backup_hour=3, now=early)
     assert "backup.daily" not in [j.kind for j in await queue.list()]
     for window in ("2", "3"):
-        await reconcile_once(FeatureStore(pool), queue, "o/r", window=window, backup_hour=3,
+        await reconcile_once(FeatureStore(pool), queue, ["o/r"], window=window, backup_hour=3,
                              now=early.replace(hour=4))  # fmt: skip
     assert [j.payload for j in await queue.list() if j.kind == "backup.daily"] == [
         {"day": early.date().isoformat()}]  # fmt: skip

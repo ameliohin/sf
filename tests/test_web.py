@@ -22,7 +22,7 @@ REPO = "o/r"
 
 @pytest.fixture
 async def client(pool: Pool) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(pool, repo=REPO, throttle=LoginThrottle(per_user=3, per_ip=10))
+    app = create_app(pool, repos=[REPO], throttle=LoginThrottle(per_user=3, per_ip=10))
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
         yield c

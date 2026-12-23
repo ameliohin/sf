@@ -159,8 +159,11 @@ class CodexBackend:
         duration = time.monotonic() - started
         transcript = self._save(run_id, result.stdout, result.stderr)
         if result.timed_out:
-            raise AgentError(f"run {run_id} timed out after {request.timeout_s}s")
+            raise AgentError(
+                f"run {run_id} timed out after {request.timeout_s}s", transcript=transcript
+            )
         events = _events(result.stdout)
+        usage = _usage(events).model_copy(update={"duration_s": duration})
         failed = next((e for e in reversed(events) if e.get("type") == "turn.failed"), None)
         if failed is not None or not any(e.get("type") == "turn.completed" for e in events):
             reason = _failure(events, failed) or (
@@ -168,7 +171,7 @@ class CodexBackend:
                 + result.stderr.decode(errors="replace").strip()[-500:]
             )
             error = AgentUnavailable if _unavailable(reason) else AgentError
-            raise error(f"run {run_id} failed: {reason}")
+            raise error(f"run {run_id} failed: {reason}", usage=usage, transcript=transcript)
 
         text = next(
             (e["item"].get("text", "") for e in reversed(events)
@@ -180,14 +183,17 @@ class CodexBackend:
             try:
                 output = request.output_schema.model_validate_json(text)
             except ValidationError as exc:
-                raise AgentError(f"run {run_id}: invalid structured output: {exc}") from exc
+                raise AgentError(
+                    f"run {run_id}: invalid structured output: {exc}",
+                    usage=usage, transcript=transcript,
+                ) from exc  # fmt: skip
 
         changed = await _changed_files(request.workdir)
         return AgentResult(
             backend=self.name,
             output=output,
             changed_files=changed,
-            usage=_usage(events).model_copy(update={"duration_s": duration}),
+            usage=usage,
             transcript_path=transcript,
         )
 

@@ -200,3 +200,15 @@ async def test_mirror_checkout_and_changed_files(tmp_path: Path, repo: Path) -> 
     subprocess.run(["git", "commit", "-qam", "v2"], cwd=repo, check=True)
     async with mirror.checkout("main") as ws:  # fetches the new commit
         assert (ws.path / "README.md").read_text() == "v2\n"
+
+
+@pytest.mark.parametrize(("prompt", "cost"), [("budget", 0.0123), ("bad-structured", 0.0123),
+                                               ("crash", None)])  # fmt: skip
+async def test_a_failed_run_carries_what_it_spent(
+    fake_claude: Path, tmp_path: Path, prompt: str, cost: float | None
+) -> None:
+    with pytest.raises(AgentError) as caught:
+        await backend(fake_claude, tmp_path).run(request(prompt, tmp_path, output_schema=Overview))
+    spent = caught.value.usage
+    assert (spent.cost_usd if spent else None) == (pytest.approx(cost) if cost else None)
+    assert caught.value.transcript is not None  # the transcript is kept for every run

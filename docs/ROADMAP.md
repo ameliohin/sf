@@ -60,7 +60,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 
 | # | Deliverable | Status |
 |---|---|---|
-| 3.1 | Web server and accounts: FastAPI + HTMX in `sf serve`, users and teams, login (password or passkey), sessions, CSRF, the solo admin account | ⬜ |
+| 3.1 | Web server and accounts: FastAPI + HTMX in `sf serve`, users and teams, login (password or passkey), sessions, CSRF, the solo admin account | 🟡 UI in `sf serve` and alone as `sf web` (localhost:8780); users and teams with `sf user` / `sf team` (first admin from the CLI only); scrypt passwords, login throttling per user and address; server-side sessions (only the token's hash stored, ended on password change or disable); CSRF bound to the session, origin check; CSP and no-store headers; read-only features list as the home page. To do: passkeys, vendoring HTMX (with the first interactive screen) |
 | 3.2 | Work items owned by the factory: features created in the UI, feature numbers, tasks as `F-<n>/T<k>`, branch `sf/task-<n>-t<k>`; retire labels, status blocks, comment commands and task issues; migrate the playground's features and tasks | ⬜ |
 | 3.3 | Inbox, board, feature page; buttons for start, pause, resume, cancel, retry, re-plan, spec change; questions and answers (`needs_info`, `blocked_human`) | ⬜ |
 | 3.4 | Spec review screen: rendered spec, `sf/validate` and critic findings, diff between revisions, threads anchored to sections and ACs, edit as a new revision, request changes, approve | ⬜ |

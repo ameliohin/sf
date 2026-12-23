@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import time
+from datetime import timedelta
 
 import psycopg
 from psycopg_pool import PoolTimeout
 
+from sf.accounts import SessionStore
 from sf.agents.base import AgentBackend, AgentUnavailable
 from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.agents.codex import CodexBackend, codex_auth
@@ -39,6 +42,7 @@ from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
+from sf.web import bind, create_app, run_web
 from sf.workspace import RepoMirror
 
 log = logging.getLogger(__name__)
@@ -116,6 +120,8 @@ async def serve(
 ) -> None:
     for name in await migrate(pool):
         log.info("applied migration %s", name)
+    # Bound before anything else starts, so a port in use fails `sf serve` right away.
+    web_sock = bind(settings.web_host, settings.web_port) if settings.web_enabled else None
     event_log = PgEventLog(pool)
     states = PgPollStateStore(pool)
     queue = JobQueue(pool)
@@ -213,6 +219,8 @@ async def serve(
             for i in range(workers)
         ),
     ]
+    if web_sock is not None:
+        tasks.append(asyncio.create_task(web(settings, pool, web_sock, stop), name="web"))
     log.info(
         "serving %s with %d workers, agent %s in %s sandbox",
         repo,
@@ -221,3 +229,10 @@ async def serve(
         settings.sandbox,
     )
     await asyncio.gather(*tasks)
+
+
+async def web(settings: Settings, pool: Pool, sock: socket.socket, stop: asyncio.Event) -> None:
+    """The factory UI (§8.7) on an already bound socket, until `stop` is set."""
+    ttl = timedelta(days=settings.session_days)
+    app = create_app(pool, secure_cookies=settings.web_secure_cookies, session_ttl=ttl)
+    await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl))

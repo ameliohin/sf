@@ -5,11 +5,15 @@ description = "Autonomous software factory for GitHub monorepos: feature -> spec
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "fastapi>=0.168.4",
     "httpx>=0.28",
+    "jinja2>=3.1.6",
     "psycopg[binary,pool]>=3.2",
     "pydantic>=2.10",
     "pyjwt[crypto]>=2.10",
+    "python-multipart>=0.0.37",
     "pyyaml>=6.0",
+    "uvicorn>=0.58.0",
 ]
 
 [project.scripts]

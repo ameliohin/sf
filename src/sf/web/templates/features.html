@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Features · Software Factory{% endblock %}
+{% block content %}
+<h1>Features</h1>
+{% if features %}
+<table class="list">
+  <thead>
+    <tr><th>Feature</th><th>State</th><th>Repo</th><th class="num">Cost</th><th>Updated</th></tr>
+  </thead>
+  <tbody>
+    {% for f in features %}
+    <tr>
+      <td><span class="id">F-{{ f.number }}</span> {{ f.title }}</td>
+      <td><span class="state state-{{ f.state.value }}">{{ f.state.display }}</span></td>
+      <td class="muted">{{ f.repo }}</td>
+      <td class="num">${{ "%.2f"|format(f.cost_usd) }}</td>
+      <td class="muted">{{ f.updated_at|when }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="empty">No features yet.</p>
+{% endif %}
+{% endblock %}

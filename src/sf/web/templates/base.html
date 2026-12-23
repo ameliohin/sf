@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Software Factory{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body{% if csrf_token %} hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'{% endif %}>
+  <header class="top">
+    <a class="brand" href="/">Software Factory</a>
+    {% if session %}
+    <nav>
+      <a href="/">Features</a>
+    </nav>
+    <div class="me">
+      <span>{{ session.user.display_name }}{% if session.user.is_admin %} <span class="tag">admin</span>{% endif %}</span>
+      <form method="post" action="/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="link" type="submit">Log out</button>
+      </form>
+    </div>
+    {% endif %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

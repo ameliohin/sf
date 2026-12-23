@@ -237,6 +237,15 @@ class FeatureStore:
             rows = await cur.fetchall()
         return [Feature.model_validate(row) for row in rows]
 
+    async def recent(self, *, limit: int = 200) -> list[Feature]:
+        """Every tracked feature in every repo, most recently changed first."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features ORDER BY updated_at DESC LIMIT %s", (limit,)
+            )
+            rows = await cur.fetchall()
+        return [Feature.model_validate(row) for row in rows]
+
     async def _move(
         self,
         feature: Feature,

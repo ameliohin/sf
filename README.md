@@ -31,6 +31,21 @@ uv run sf jobs           # recent jobs
 uv run sf poll --once    # poller alone, file-backed, prints events
 ```
 
+### Factory UI
+
+`sf serve` also serves the factory's web UI on <http://127.0.0.1:8780> (`SF_WEB_HOST`,
+`SF_WEB_PORT`; `SF_WEB_ENABLED=false` turns it off). `sf web` runs the UI alone, without
+GitHub or agents. Create the first account on the factory's machine:
+
+```bash
+uv run sf user create <name> --admin   # asks for a password (10+ characters)
+uv run sf user list | passwd | disable | enable
+uv run sf team create <team> && uv run sf team add <team> <user>
+```
+
+The UI listens on localhost only. Before exposing it, put it behind HTTPS (Tailscale,
+Cloudflare Tunnel or a reverse proxy) and set `SF_WEB_SECURE_COOKIES=true`.
+
 Comment `/sf ping [question]` on an issue (as a repo owner, member or collaborator)
 and a read-only Claude agent answers from a fresh checkout.
 

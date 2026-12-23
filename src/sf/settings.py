@@ -41,6 +41,13 @@ class Settings(BaseModel):
     # A different Claude model for the reviewer when it runs on Claude. None: claude_model.
     reviewer_model: str | None = None
     reviewer_budget_usd: float = Field(default=2.0, gt=0)  # per review
+    # The factory UI (§8.7). Listens on localhost by default: put it behind HTTPS (a tunnel
+    # or a reverse proxy) before exposing it, and then set web_secure_cookies.
+    web_enabled: bool = True
+    web_host: str = "127.0.0.1"
+    web_port: int = Field(default=8780, gt=0, lt=65536)
+    web_secure_cookies: bool = False  # True: cookies only over HTTPS
+    session_days: int = Field(default=30, gt=0)
 
 
 def read_env_file(path: Path) -> dict[str, str]:

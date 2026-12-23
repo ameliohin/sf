@@ -17,6 +17,7 @@ Settled while building Phase 3 (2026-12-23):
 - Backups are verified by a restore into a scratch database every day (§8.6).
 - One SF instance serves every repo its GitHub App installation covers (§8.6). A feature belongs to one repo.
 - Every agent run goes into a cost ledger, failed runs included; a repo can have a daily budget. Going over a budget makes work wait instead of blocking it (§11).
+- Verification runs an AC's marked tests on `main` and has the agent judge ACs without tests; a failure waits for a person, who verifies again or plans follow-up tasks (§5.6).
 
 Changes in v0.4:
 - New §8.5: event sources. Webhooks, polling or both, including exactly what the poller requests.
@@ -405,13 +406,14 @@ It returns a new `TaskPlan`. SF labels each task `keep | modify | cancel | add` 
 
 ### 5.6 Feature verification
 
-When all tasks are deployed, the verifier agent checks each AC:
+When all tasks are delivered, SF checks each AC of the approved spec on `main`:
 
-1. It finds tests that cover the AC. Tests tag ACs with a marker comment: `# covers: 123/AC-2`.
-2. It confirms those tests ran green in CI on the merged commits.
-3. Optionally, it runs post-deploy smoke checks that the spec defines.
+1. **Find its tests.** Tests name the ACs they check in a marker comment on the line above the test function: `# covers: F-14/AC-2` (several: `# covers: F-14/AC-1, F-14/AC-3`). The coder is told to write them, and the reviewer treats a missing marker for an AC the task implements as blocking. A marker belongs to the next test function within a few lines, else to the function around it, else to its whole file.
+2. **Run them.** SF runs an AC's tests in the sandbox at `main` (`uv run pytest <node IDs>`). All green: the AC **passed**. Any red: it **failed**. CI can't be asked instead: it reports jobs, not single tests.
+3. **Judge the rest.** The ACs no test covers go to the verifier agent (read only), which reads the code and says for each whether it's met, with evidence. Met: **judged**. Otherwise: **not met**. A judged AC counts as met, but the report says no test backs it.
+4. Later: post-deploy smoke checks that the spec defines.
 
-The result is shown as an AC table on the feature page. If any AC isn't covered or is failing, SF proposes a **plan revision** that adds follow-up tasks. When every AC passes, the feature is done.
+The result is an AC table on the feature page and a note in the conversation. Every AC passed or judged: the feature is **done**. Otherwise it goes to `blocked_human` and a person decides: **Retry** verifies again (after a fix on `main`), and **Plan follow-ups** starts a plan-only revision (§5.5) whose reason is drafted from the failing ACs. Its new tasks are delivered, and the feature is verified again. A retried verifier job reuses its stored result instead of running again.
 
 ## 6. Approvals and risk policy
 
@@ -1000,5 +1002,5 @@ Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves w
 3. ~~**Migration:**~~ decided: start fresh. The playground's GitHub-based features and tasks were dropped; feature numbers continue from the highest one used.
 4. **Agy permissions:** check how `--mode` values map to `ToolPolicy`. Headless mode and structured output are confirmed (`agy -p --output-format json --json-schema`).
 5. ~~**Hosting:**~~ decided: one SF instance per organization, serving every repo its App installation covers (§8.6, roadmap 3.11).
-6. **Where to keep the AC coverage marker:** a test comment convention (`# covers: 123/AC-2`), or a mapping file in the spec folder?
+6. ~~**Where to keep the AC coverage marker:**~~ decided: a comment above the test, `# covers: F-<n>/AC-<k>` (§5.6).
 7. **Product approvers:** once other people join, who should own product sign-off on specs?

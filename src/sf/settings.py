@@ -44,6 +44,7 @@ class Settings(BaseModel):
     # A different Claude model for the reviewer when it runs on Claude. None: claude_model.
     reviewer_model: str | None = None
     reviewer_budget_usd: float = Field(default=2.0, gt=0)  # per review
+    verifier_budget_usd: float = Field(default=2.0, gt=0)  # per verification
     # The factory UI (§8.7). Listens on localhost by default: put it behind HTTPS (a tunnel
     # or a reverse proxy) before exposing it, and then set web_secure_cookies.
     web_enabled: bool = True

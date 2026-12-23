@@ -60,6 +60,9 @@ Review it as a careful senior engineer would:
 - Is it correct? Look for bugs, unhandled edge cases, broken error handling.
 - Does it meet every acceptance criterion of the task, as the spec defines the behaviour?
 - Do the tests check that behaviour, and would they fail without the change?
+- Does each test of an acceptance criterion carry a marker comment naming it, such as
+  `# covers: F-{feature}/AC-2`? The verifier finds the criteria's tests by these markers, so
+  a missing or wrong marker for an AC this task implements is `blocking`.
 - Is it safe (input handling, secrets, injection) and within the task's scope?
 
 Each finding has a `severity`:

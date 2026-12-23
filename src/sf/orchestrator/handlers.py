@@ -60,6 +60,8 @@ def make_handlers(
             handlers["plan.edit"] = planning.edit
         if planning.tasks is not None:
             handlers["plan.apply"] = planning.apply_plan
+        if planning.verifier is not None:
+            handlers["feature.verify"] = planning.verify
         handlers["feature.advance"] = planning.advance_job
     if validator is not None:
         handlers["pr.validate"] = validator.handle

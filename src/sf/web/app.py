@@ -60,6 +60,7 @@ from sf.orchestrator.notify import NotificationStore
 from sf.orchestrator.pulls import Pull, PullStore
 from sf.orchestrator.tasks import TaskState, TaskStore
 from sf.passkeys import PasskeyError, Passkeys, PasskeyStore, parse_credential
+from sf.pipelines.delivery.verifier import VerificationStore, followups
 from sf.pipelines.planning.decomposer import PlanDraftStore
 from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
 from sf.pipelines.planning.spec_writer import SpecDraftStore
@@ -122,7 +123,7 @@ def actions(feature: Feature) -> list[str]:
         out.append("resume" if feature.paused_at else "pause")
     if state == S.BLOCKED_HUMAN:
         out.append("retry")
-    if state in (S.IN_DELIVERY, S.VERIFYING):
+    if state in (S.IN_DELIVERY, S.VERIFYING) or feature.blocked_from == S.VERIFYING:
         out.append("replan")
     if state == S.IN_DELIVERY:
         out.append("spec_change")
@@ -225,6 +226,7 @@ def create_app(
     spec_drafts, plan_drafts = SpecDraftStore(pool), PlanDraftStore(pool)
     pulls, foreign, statuses = PullStore(pool), ForeignCommitStore(pool), StatusStore(pool)
     merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
+    verifications = VerificationStore(pool)
     inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
                   statuses=statuses, backups=backups)  # fmt: skip
     throttle = throttle or LoginThrottle()
@@ -632,6 +634,7 @@ def create_app(
         session = await require(request)
         feature = await load(number)
         allowed = await may_act(session.user, feature)
+        verification = await verifications.latest(feature.repo, feature.number)
         context = {
             "feature": feature,
             "actions": actions(feature) if allowed else [],
@@ -642,6 +645,11 @@ def create_app(
             "tasks": await tasks.for_feature(feature.repo, feature.number),
             "users": await active_users(),
             "pending": request.query_params.get("queued"),
+            "verification": verification,
+            # After a failed verification, Re-plan is "Plan follow-ups", its reason drafted.
+            "followups": followups(verification)
+            if verification and feature.blocked_from == S.VERIFYING
+            else None,
         }
         return await page_for(request, session, "feature.html", context)
 

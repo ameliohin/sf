@@ -34,6 +34,7 @@ from sf.orchestrator.feature import (
 )
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.tasks import PlanApplier, TaskStore
+from sf.pipelines.delivery.verifier import Verifier, render_report
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraft, PlanDraftStore
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.pipelines.planning.spec_writer import (
@@ -98,6 +99,7 @@ class PlanningFlow:
         plan_drafts: PlanDraftStore | None = None,
         tasks: TaskStore | None = None,
         ledger: Ledger | None = None,
+        verifier: Verifier | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
@@ -112,6 +114,7 @@ class PlanningFlow:
         self.plan_drafts = plan_drafts
         self.tasks = tasks
         self.ledger = ledger
+        self.verifier = verifier
 
     # ---- job handlers ----------------------------------------------------------------
 
@@ -201,6 +204,10 @@ class PlanningFlow:
         the decomposer gets the reason and the current plan."""
         p = job.payload
         feature = await self.store.by_number(p["number"])
+        if feature is not None and feature.blocked_from == S.VERIFYING:
+            # Plan follow-ups after a failed verification: back to verifying, then on.
+            feature = await self.store.resume(feature, actor=p.get("actor"),
+                                              reason="follow-up tasks requested")  # fmt: skip
         if feature is None or feature.state not in (S.IN_DELIVERY, S.VERIFYING):
             return {"ignored": f"not in delivery ({feature.state if feature else 'untracked'})"}
         actor, reason = p.get("actor"), (p.get("reason") or "").strip()
@@ -331,6 +338,55 @@ class PlanningFlow:
             "valid": draft.valid,
             "cost_usd": float(draft.cost_usd),
         }
+
+    async def verify(self, job: Job) -> dict[str, Any]:
+        """`feature.verify`: check every AC on main (§5.6). All met: done. Otherwise a
+        person decides: verify again (Retry), or plan follow-up tasks."""
+        assert self.verifier is not None and self.repos is not None, "no verifier configured"
+        p = job.payload
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != S.VERIFYING:
+            return {"ignored": f"not verifying ({feature.state if feature else 'untracked'})"}
+
+        # A retried job finds the verification its earlier attempt stored (and paid for).
+        v = await self.verifier.store.for_job(job.id)
+        if v is None:
+            spec_path = feature.data["spec_draft"]["path"]
+            found = await self.repos(feature.repo).file(spec_path, "main")
+            if found is None:
+                raise LookupError(f"F-{feature.number}: {spec_path} is not on main")
+            v = await self.verifier.verify(
+                job.id, feature.repo, feature=feature.number, spec_path=spec_path,
+                spec_text=found[0],
+            )  # fmt: skip
+            feature = await self.store.add_cost(feature, v.cost_usd)
+
+        info = {"id": v.id, "sha": v.sha, "passed": v.passed}
+        if v.passed:
+            await self.notes.post(feature.repo, feature.number, render_report(v), kind="success")
+            judged = sum(r.status == "judged" for r in v.report)
+            feature = await self.store.transition(
+                feature, S.DONE,
+                reason=f"verified: all {len(v.report)} acceptance criteria met"
+                + (f" ({judged} judged without tests)" if judged else ""),
+                data={"verification": info},
+            )  # fmt: skip
+        else:
+            await self.notes.post(
+                feature.repo, feature.number,
+                render_report(v) + "\n\nPress **Retry** to verify again (after a fix on "
+                "main), or **Plan follow-ups** to add tasks for what is missing.",
+                kind="warning",
+            )  # fmt: skip
+            feature = await self.store.transition(
+                feature, S.BLOCKED_HUMAN,
+                reason="verification: " + ", ".join(
+                    f"{r.id} {'tests fail' if r.status == 'failed' else 'not met'}"
+                    for r in v.failing
+                ),
+                data={"blocked_from": S.VERIFYING.value, "verification": info},
+            )  # fmt: skip
+        return {"state": feature.state.value, "verification": v.id, "passed": v.passed}
 
     # ---- review in the factory (§5.2, §6.1, §6.5) -------------------------------------
 
@@ -769,7 +825,7 @@ class PlanningFlow:
             feature = await self.store.transition(
                 feature, S.SPEC_DRAFTING, reason="triage skipped (not built yet)"
             )
-        if feature.state in (S.SPEC_DRAFTING, S.DECOMPOSING) and (
+        if feature.state in (S.SPEC_DRAFTING, S.DECOMPOSING, S.VERIFYING) and (
             held := await self.daily_hold(feature.repo)
         ):
             # The job is keyed by the state's entry, so a later advance (the reconciler's,
@@ -800,6 +856,8 @@ class PlanningFlow:
                 )  # fmt: skip
         if feature.state == S.DECOMPOSING and self.decomposer is not None:
             await self._enqueue("plan.draft", feature, max_attempts=SPEC_DRAFT_ATTEMPTS)
+        if feature.state == S.VERIFYING and self.verifier is not None:
+            await self._enqueue("feature.verify", feature, max_attempts=3)
         if (
             feature.state == S.IN_DELIVERY
             and self.tasks is not None

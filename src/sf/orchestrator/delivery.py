@@ -911,10 +911,11 @@ class DeliveryFlow:
             live = [t for t in await self.tasks.for_feature(task.repo, task.feature)
                     if t.state != T.CANCELLED]  # fmt: skip
             if live and all(delivered(t) for t in live):
-                await self.features.transition(
+                feature = await self.features.transition(
                     feature, FeatureState.VERIFYING,
-                    reason=f"all {len(live)} tasks delivered (the verifier isn't built yet)",
+                    reason=f"all {len(live)} tasks delivered",
                 )  # fmt: skip
+                await self.planning.advance(feature)  # the verifier's job
 
     async def _planned(self, task: Task) -> PlannedTask:
         """The task as the approved plan describes it."""

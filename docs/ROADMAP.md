@@ -78,7 +78,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 spec writer found deletion already in the code and specified it with the missing tests; spec
 and plan approved in the factory and committed by SF; three task PRs reviewed by the agent,
 merged by SF on green CI and deployed to `staging`; no foreign commits. About 17 minutes,
-$0.28 of planning and review. The feature stays in `verifying` until the verifier (4.3).
+$0.28 of planning and review. The feature stayed in `verifying` until the verifier (4.3) existed.
 3.11 (multi-repo) comes before dogfooding on the `sf` repo, which then moves into the org.
 
 ## Phase 4: Closed loop
@@ -87,7 +87,7 @@ $0.28 of planning and review. The feature stays in `verifying` until the verifie
 |---|---|---|
 | 4.1 | Spec amendment → plan revision with task changes, affected tasks paused | ⬜ |
 | 4.2 | Re-plan, keep/modify/cancel/add applied to tasks | ⬜ |
-| 4.3 | Verifier, AC coverage markers, follow-up plan revisions | ⬜ |
+| 4.3 | Verifier, AC coverage markers, follow-up plan revisions | 🟡 The coder marks tests with `# covers: F-<n>/AC-<k>` and the reviewer insists on them. Once every task is delivered, SF runs each AC's marked tests on `main` in the sandbox, and the verifier agent judges ACs no test covers. All met: `done`. Otherwise `blocked_human` with the AC table on the feature page: Retry verifies again, Plan follow-ups starts a plan revision with the failing ACs as its reason. To do: follow-ups planned without a person once re-planning applies keep/modify/cancel/add (4.2); post-deploy smoke checks; runners other than pytest |
 | 4.4 | `pipeline` tasks, `.factory/cd.md`, opt-in `workflows` permission | ⬜ |
 | 4.5 | Combined mode, reminders | ⬜ |
 | 4.6 | Metrics and cost reporting | ⬜ The cost ledger (3.11) records every agent run with tokens and cost; to do: the product metrics (§11) and reports over them |

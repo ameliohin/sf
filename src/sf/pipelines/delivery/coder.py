@@ -67,6 +67,10 @@ Rules:
   If the task can't be done within them, stop and say so (status `blocked`).
 - Write or update the tests listed above, and make them pass. Run them with:
   `{test_command}`. Leave `main` green: don't break other tests.
+- Mark every test that checks an acceptance criterion with a comment naming it, on the
+  line above the test function: `# covers: F-{feature}/AC-<n>` (several:
+  `# covers: F-{feature}/AC-1, F-{feature}/AC-3`). The verifier finds each criterion's
+  tests by these markers once the feature is delivered.
 - Your change must also pass the repo's lint and format checks, which CI runs:
   {checks}.
 - Follow the style and patterns of the surrounding code. No unrelated refactoring.
@@ -326,14 +330,19 @@ class Coder:
         return await self._exec(ws, command)
 
     async def _exec(self, ws: Workspace, command: list[str]) -> TestResult:
-        result = await self.sandbox.exec(
-            command, workdir=ws.path, mounts=ws.mounts(), timeout_s=self.test_timeout_s
-        )
-        output = (result.stdout + b"\n" + result.stderr).decode(errors="replace").strip()
-        if result.timed_out:
-            output += f"\n(timed out after {self.test_timeout_s}s)"
-        return TestResult(
-            command=command,
-            exit_code=None if result.timed_out else result.returncode,
-            output=output[-OUTPUT_TAIL:],
-        )
+        return await run_command(self.sandbox, ws, command, timeout_s=self.test_timeout_s)
+
+
+async def run_command(
+    sandbox: Sandbox, ws: Workspace, command: list[str], *, timeout_s: int
+) -> TestResult:
+    """Run a test or check command in the sandbox; the output's tail is kept."""
+    result = await sandbox.exec(command, workdir=ws.path, mounts=ws.mounts(), timeout_s=timeout_s)
+    output = (result.stdout + b"\n" + result.stderr).decode(errors="replace").strip()
+    if result.timed_out:
+        output += f"\n(timed out after {timeout_s}s)"
+    return TestResult(
+        command=command,
+        exit_code=None if result.timed_out else result.returncode,
+        output=output[-OUTPUT_TAIL:],
+    )

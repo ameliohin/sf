@@ -46,6 +46,7 @@ class RepoGraph(Protocol):
     def affected(self, changed: Iterable[str]) -> set[str]: ...
     def deploy_targets(self, changed: Iterable[str]) -> list[str]: ...
     def test_command(self, pkgs: set[str]) -> list[str]: ...
+    def node_test_command(self, nodes: list[str]) -> list[str]: ...
     def check_commands(self, files: list[str] | None = None) -> list[list[str]]: ...
     def describe(self) -> str: ...
 
@@ -131,6 +132,10 @@ class BaseGraph:
 
     def test_command(self, pkgs: set[str]) -> list[str]:
         raise NotImplementedError
+
+    def node_test_command(self, nodes: list[str]) -> list[str]:
+        """A command that runs exactly these tests (`path::name` node IDs)."""
+        raise GraphError(f"single tests can't be run in a repo of {self.kind} yet")
 
     def check_commands(self, files: list[str] | None = None) -> list[list[str]]:
         """The repo's lint and format checks that CI runs besides the tests: over
@@ -257,6 +262,9 @@ class UvWorkspaceGraph(BaseGraph):
         if unknown:
             raise GraphError(f"unknown packages: {', '.join(sorted(unknown))}")
         return ["uv", "run", "pytest", *sorted(pkgs)] if pkgs else ["uv", "run", "pytest"]
+
+    def node_test_command(self, nodes: list[str]) -> list[str]:
+        return ["uv", "run", "pytest", *nodes]
 
     def check_commands(self, files: list[str] | None = None) -> list[list[str]]:
         """`[tool.sf] checks` in the root pyproject.toml (commands run over the whole

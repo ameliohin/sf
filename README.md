@@ -4,6 +4,9 @@ An autonomous software factory for GitHub monorepos. It runs two flows:
 
 - **Planning:** feature (in the factory UI) → spec PR → plan PR → tasks
 - **Delivery:** task → code PR → review → merge → standard CD
+- **Verification:** once every task is delivered, each acceptance criterion's tests
+  (marked `# covers: F-<n>/AC-<k>`) run on `main`; the feature is done, or a person
+  plans follow-up tasks
 
 Features, tasks, reviews and approvals live in the factory's own UI; GitHub holds only the
 code, CI and CD. SF merges every change itself, pinned to the commit its gate approved. See

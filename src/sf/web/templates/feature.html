@@ -41,13 +41,14 @@
 </dl>
 
 {% for action in actions if action in needs_reason %}
-<details class="action-form">
-  <summary>{{ action_labels[action] }}…</summary>
+{% set label = "Plan follow-ups" if action == "replan" and followups else action_labels[action] %}
+<details class="action-form"{% if action == "replan" and followups %} open{% endif %}>
+  <summary>{{ label }}…</summary>
   <form method="post" action="/features/{{ feature.number }}/{{ action }}" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>Why? <textarea name="reason" rows="4" required placeholder="{% if action == 'replan' %}What should change in the plan: tasks to add, split or drop{% else %}What is wrong with the spec, and what it should say instead{% endif %}"></textarea></label>
+    <label>Why? <textarea name="reason" rows="{{ 8 if action == 'replan' and followups else 4 }}" required placeholder="{% if action == 'replan' %}What should change in the plan: tasks to add, split or drop{% else %}What is wrong with the spec, and what it should say instead{% endif %}">{% if action == "replan" and followups %}{{ followups }}{% endif %}</textarea></label>
     <p class="muted">{% if action == "replan" %}The decomposer writes a new plan revision from the current plan and your reason. Merged tasks stay; new tasks don't start until the new plan is approved.{% else %}The spec writer drafts a new spec version from the committed one and your reason; a new plan follows it. New tasks don't start meanwhile.{% endif %}</p>
-    <div class="row"><button type="submit">{{ action_labels[action] }}</button></div>
+    <div class="row"><button type="submit">{{ label }}</button></div>
   </form>
 </details>
 {% endfor %}
@@ -64,6 +65,26 @@
     <p class="muted">The agent reads your answer with the feature's description and goes on. If nothing needs saying, press <strong>Retry</strong> above instead.</p>
     <div class="row"><button type="submit">Answer and continue</button></div>
   </form>
+</section>
+{% endif %}
+
+{% if verification %}
+<section class="card" aria-labelledby="verify-h">
+  <h2 id="verify-h">Verification</h2>
+  <p class="muted">Every acceptance criterion checked on <code>main</code> at <code>{{ verification.sha[:12] }}</code>, {{ verification.created_at|when }}: its tests (found by <code># covers: F-{{ feature.number }}/AC-n</code> markers) run in the sandbox, or, with no test, the verifier agent's judgement of the code.</p>
+  <table class="list">
+    <thead><tr><th>AC</th><th>Result</th><th>Tests or evidence</th></tr></thead>
+    <tbody>
+      {% for r in verification.report %}
+      <tr>
+        <td><strong>{{ r.id }}</strong> {{ r.title }}</td>
+        <td>{% if r.status == "passed" %}<span class="state state-done">tests pass</span>{% elif r.status == "judged" %}<span class="state state-done">judged met</span> <span class="muted small">no test</span>{% elif r.status == "failed" %}<span class="state state-blocked_human">tests fail</span>{% else %}<span class="state state-blocked_human">not met</span>{% endif %}</td>
+        <td>{% for t in r.tests %}<code>{{ t }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}{% if r.evidence %}<span class="small">{{ r.evidence }}</span>{% endif %}
+          {% if r.output %}<details><summary class="small">Output</summary><pre class="small">{{ r.output }}</pre></details>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
 </section>
 {% endif %}
 

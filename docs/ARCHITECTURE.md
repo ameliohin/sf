@@ -986,7 +986,9 @@ specs/
 | **1. Planning** | Triage, spec, plan, `sf/validate`, policy, plan → tasks. Humans implement the tasks | A real feature gets an approved spec and plan and becomes a valid task graph with no manual editing |
 | **2. Delivery** | Scheduler, path locks, coder, task PR, reviewer, CI loop, merge, deployment tracking. Codex and Agy adapters | An `S` task goes from the factory to a merged PR on its own |
 | **3. Factory UI** | Web UI and login, work items owned by the factory, review screens, gate evaluator and merge path, GitHub reduced to code | A feature goes through planning and delivery without opening GitHub's web UI |
-| **4. Closed loop** | Spec and plan amendments, re-planning diffs, feature verification, `pipeline` tasks, metrics (combined mode dropped) | A spec amended during delivery re-plans only the affected tasks |
+| **4. Closed loop** | Spec and plan amendments, re-planning diffs, feature verification, `pipeline` tasks, metrics (combined mode dropped) | A spec change or re-plan during delivery keeps shipped work, changes only tasks not in flight, and a delivered feature is verified against its ACs |
+| **5. Interface and improvements** | Board task lines, fingerprinted static files, agent transcripts in the UI, notification channels, dependencies between features across repos | A day's work needs no logs, terminal or GitHub page |
+| **6. One factory per client** | Webhook receiver, a deployable cell, `sf setup` (App from a manifest), `sf init`, sandbox hardening, API keys only, off-machine backups, `sf fleet`, operator access and offboarding (§15) | A second organization runs features in its own cell on its own keys, and both cells upgrade with one command |
 
 Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves what they built into the factory; see `docs/ROADMAP.md`.
 
@@ -999,3 +1001,47 @@ Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves w
 5. ~~**Hosting:**~~ decided: one SF instance per organization, serving every repo its App installation covers (§8.6, roadmap 3.11).
 6. ~~**Where to keep the AC coverage marker:**~~ decided: a comment above the test, `# covers: F-<n>/AC-<k>` (§5.6).
 7. **Product approvers:** once other people join, who should own product sign-off on specs?
+8. **Model costs for clients (§15):** the client's own API keys (recommended to start), or the operator's keys resold with metering?
+9. **Where cells run (§15):** the operator's cloud account, or the client's own (stronger for security-minded clients, harder upgrades)?
+10. **Operator access (§15):** can the operator see a client's code by default, or only when the client grants it?
+
+## 15. One factory per client
+
+sf as a managed service for clients, without multi-tenancy: each client gets a **cell**, a whole
+factory of its own. Nothing that runs is shared between clients; the operator keeps only the
+cells' settings and a way to deploy and watch them (roadmap Phase 6).
+
+```
+  Operator: fleet/<client>/.env (settings, version, domain)
+            sf fleet deploy | upgrade | status | backup
+                  │ SSH / deploy           │ /healthz, spend
+  ┌───────────────▼──────────────────────┐
+  │ Cell "acme": its own VM              │
+  │  Caddy (TLS) ← acme.sf.<domain>      │
+  │  sf serve: UI, orchestrator, workers │ ← webhooks: GitHub App "sf-acme" on acme's org
+  │  Postgres (acme only)                │ → model APIs: acme's own keys
+  │  Docker → agent sandboxes            │
+  │  backups → object storage (acme/)    │
+  └──────────────────────────────────────┘
+```
+
+- **One VM per client.** Sandboxes run through the host's Docker daemon; on a shared host an
+  escape would reach every client. A VM per client contains it and keeps billing, backup and
+  teardown one-to-one.
+- **A GitHub App per client**, created by the client from a manifest (`sf setup`), not one
+  public App: one App's key can mint tokens for every installation, so a leak from any cell
+  would expose every client, and its webhooks would need a router. The client's org owns its
+  App and can revoke it alone.
+- **API keys, not logins.** The client's own keys by default (they pay the providers and their
+  own data terms apply); or the operator's keys in a per-client provider workspace with a spend
+  limit, billed from the ledger (§11). Subscription logins are for the operator's own factory
+  only.
+- **Webhooks first**, polling as the safety net (`event_source: both`); the router already
+  drops an event that arrives twice (§8.5).
+- **One image version for the fleet.** Upgrades go to the operator's own cell first, then the
+  others one by one; each cell runs its migrations on start.
+- **Offboarding:** export the client's data, the client removes the App, the VM is destroyed,
+  backups are deleted after the agreed retention.
+
+Multi-tenancy (many clients in one factory) is worth building only when running separate cells
+costs more than that rebuild.

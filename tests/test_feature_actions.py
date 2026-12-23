@@ -405,3 +405,50 @@ async def test_inbox_board_and_navigation(pool: Pool, client: httpx.AsyncClient)
     board_page = (await client.get("/board")).text
     assert "tile-blocked" in board_page and "F-3" in board_page
     assert (await client.get("/static/vendor/htmx.min.js")).status_code == 200
+
+
+async def test_the_board_shows_each_features_tasks_as_coloured_lines(
+    pool: Pool, client: httpx.AsyncClient
+) -> None:
+    """Delivered and in-flight tasks in their state, a plan in review's new tasks as
+    planned, cancelled ones left out; the full title and state on hover."""
+    from sf.models.plan import PlannedTask, TaskPlan
+    from sf.pipelines.planning.decomposer import PlanDraftStore
+    from sf.pipelines.planning.plan_md import render_plan
+
+    await as_user(pool, client, "alexander")
+    tasks = TaskStore(pool)
+    await put(pool, await new_feature(pool, 3, "Tags"), S.IN_DELIVERY)
+    await tasks.record(REPO, 3, "T1", title="Core filter", state=T.DEPLOYED, plan_revision=1)
+    await tasks.record(REPO, 3, "T2", title="Accept repeated --tag flags in the CLI",
+                       state=T.IN_REVIEW, plan_revision=1)  # fmt: skip
+    await tasks.record(REPO, 3, "T3", title="Dropped", state=T.CANCELLED, plan_revision=2)
+
+    def planned(key: str, title: str) -> PlannedTask:
+        return PlannedTask.model_validate({
+            "key": key, "title": title, "kind": "code", "package": "apps/notes-cli",
+            "touches": ["apps/notes-cli/**"], "implements": ["AC-1"], "size": "S",
+        })  # fmt: skip
+
+    plan = TaskPlan(feature=4, title="Export", spec_version=1, spec_sha="abcdef123456",
+                    revision=1, tasks=[planned("T1", "Export as CSV"),
+                                       planned("T2", "Export button")])  # fmt: skip
+    export = await new_feature(pool, 4, "Export")
+    draft = await PlanDraftStore(pool).save(
+        repo=REPO, number=4, job_id=1, revision=1, path="specs/4-export/plan.md",
+        spec_sha="abcdef123456", base_sha="b", markdown=render_plan(plan, ["AC-1"]),
+        summary="", valid=True, issues=[], attempts=1, cost_usd=0, transcripts=[],
+    )  # fmt: skip
+    await put(pool, export, S.PLAN_APPROVAL,
+              plan_draft={"id": draft.id})  # fmt: skip
+    await new_feature(pool, 5, "Not planned yet")
+
+    page = (await client.get("/board")).text
+    assert '<span class="task-swatch task-in_review"></span> in review' in page  # the legend
+    assert ('class="task-line task-deployed" title="T1 Core filter — deployed"><span '
+            'class="id">T1</span> Core filter') in page  # fmt: skip
+    assert 'title="T2 Accept repeated --tag flags in the CLI — in review"' in page
+    assert "Dropped" not in page
+    assert 'class="task-line task-planned" title="T1 Export as CSV — planned"' in page
+    assert 'title="T2 Export button — planned"' in page
+    assert page.count('class="task-lines"') == 2  # F-5 has no tasks yet

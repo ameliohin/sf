@@ -335,3 +335,57 @@ textarea.mono { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; 
 .share { display: inline-block; height: 8px; min-width: 2px; border-radius: 4px; background: var(--accent); vertical-align: middle; }
 .share.repeat { background: var(--muted); }
 .periods a[aria-current] { font-weight: 600; text-decoration: none; }
+
+/* Task lines in board tiles: one per task, coloured by state */
+:root {
+  --task-blocked: #a3a39c;
+  --task-ready: #6f97e8;
+  --task-coding: #2f5fd0;
+  --task-review: #b7791f;
+  --task-stuck: #b42318;
+  --task-merged: #5cb87f;
+  --task-deployed: #1f7a45;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --task-blocked: #6e6e68;
+    --task-ready: #5f7fc4;
+    --task-coding: #7c9cf0;
+    --task-review: #e0a84a;
+    --task-stuck: #f97066;
+    --task-merged: #3f9a64;
+    --task-deployed: #4cc283;
+  }
+}
+.task-lines { display: flex; flex-direction: column; gap: 3px; margin-top: 8px; }
+.task-line {
+  --c: var(--task-blocked);
+  display: block;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0 6px;
+  border-left: 4px solid var(--c);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--c) 14%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-line .id { margin-right: 2px; }
+.task-swatch {
+  --c: var(--task-blocked);
+  display: inline-block; width: 12px; height: 10px; border-radius: 2px;
+  background: var(--c); vertical-align: baseline;
+}
+.task-planned { --c: var(--task-blocked); background-color: transparent; border-style: dashed; }
+.task-line.task-planned { border-left-style: dashed; color: var(--muted); }
+.task-swatch.task-planned { background: transparent; border: 1px dashed var(--muted); }
+.task-blocked { --c: var(--task-blocked); }
+.task-ready { --c: var(--task-ready); }
+.task-in_progress { --c: var(--task-coding); }
+.task-in_review { --c: var(--task-review); }
+.task-blocked_human, .task-spec_change_requested { --c: var(--task-stuck); }
+.task-line.task-blocked_human, .task-line.task-spec_change_requested { font-weight: 600; }
+.task-merged { --c: var(--task-merged); }
+.task-deployed { --c: var(--task-deployed); }
+.task-legend { margin: -4px 0 12px; }

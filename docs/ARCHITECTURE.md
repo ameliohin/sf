@@ -89,7 +89,7 @@ IDs never change and are never reused:
 | Screen | Shows | Actions |
 |---|---|---|
 | **Inbox** | Everything waiting on you: reviews, questions, blocked work. The daily digest lives here too | Open the item |
-| **Board** | Features by state: triage, spec, plan, delivery, verifying, done. Cost and blocked items at a glance | New feature, start |
+| **Board** | Features by state: triage, spec, plan, delivery, verifying, done. Cost and blocked items at a glance. Each tile lists the feature's tasks as lines coloured by state (planned while the plan is in review, then waiting, ready, coding, in review, needs you, merged, deployed), the full title and state on hover | New feature, start |
 | **Feature** | Description, state, timeline of transitions, spec and plan links, tasks, cost against budget | Start, pause, resume, cancel, re-plan, raise a spec change, retry, change the owner, raise the risk |
 | **Spec review** | The rendered spec, critic findings, `sf/validate` results, a diff from the previous revision, threaded comments anchored to sections and ACs, approval status per role | Comment, edit (creates a new revision), request changes, approve |
 | **Plan review** | Tasks as a dependency graph, AC coverage, sizes and `touches` paths, the keep/modify/cancel/add table for amendments | Comment on a task, edit tasks, request changes, approve |

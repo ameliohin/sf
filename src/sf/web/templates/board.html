@@ -6,6 +6,7 @@
   {% if can_create %}<a class="button" href="/features/new{% if repo_filter %}?repo={{ repo_filter|urlencode }}{% endif %}">New feature</a>{% endif %}
 </div>
 {% include "_repo_filter.html" %}
+<p class="task-legend small muted" aria-label="Task colours">Tasks: {% for state, label in legend %}<span class="task-swatch task-{{ state }}"></span> {{ label }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
 <div class="board">
   {% for name, items in columns %}
   <section class="column">
@@ -19,6 +20,12 @@
         {% if f.paused_at %}<span class="tag">paused</span>{% endif %}
         {% if f.cost_usd %}<span class="muted">${{ "%.2f"|format(f.cost_usd) }}</span>{% endif %}
       </span>
+      {% set lines = task_lines.get((f.repo, f.number)) %}
+      {% if lines %}
+      <span class="task-lines">
+        {% for t in lines %}<span class="task-line task-{{ t.state }}" title="{{ t.key }} {{ t.title }} — {{ t.label }}"><span class="id">{{ t.key }}</span> {{ t.title }}<span class="sr-only"> ({{ t.label }})</span></span>{% endfor %}
+      </span>
+      {% endif %}
     </a>
     {% else %}
     <p class="muted small">—</p>

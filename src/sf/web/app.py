@@ -18,7 +18,7 @@ import socket
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 from urllib.parse import quote, urlsplit
 
 import uvicorn
@@ -173,6 +173,43 @@ def splittable(task: object, feature: Feature) -> bool:
     return getattr(task, "state", None) == TaskState.BLOCKED_HUMAN and (
         feature.state == S.IN_DELIVERY
     )
+
+
+class TaskLine(NamedTuple):
+    """A task as the board shows it: one coloured line in its feature's tile."""
+
+    key: str
+    title: str
+    state: str
+    """A task state, or `planned`: in a plan that is still being reviewed."""
+
+    @property
+    def label(self) -> str:
+        return TASK_LEGEND.get(self.state, self.state.replace("_", " "))
+
+
+TASK_LEGEND = {
+    "planned": "planned", "blocked": "waiting on others", "ready": "ready",
+    "in_progress": "coding", "in_review": "in review", "blocked_human": "needs you",
+    "spec_change_requested": "needs you", "merged": "merged", "deployed": "deployed",
+}  # fmt: skip
+"""Task line colours on the board, by state, and what each means."""
+
+BOARD_LEGEND = [
+    (state, label) for state, label in TASK_LEGEND.items() if state != "spec_change_requested"
+]
+PLAN_STATES = frozenset({S.PLAN_REVIEW, S.PLAN_APPROVAL})
+
+
+def task_lines(tasks: list[Any], plan: TaskPlan | None = None) -> list[TaskLine]:
+    """A feature's tasks for its board tile, in key order: the ones delivery knows, in
+    their state, and the new ones of a plan still in review as `planned`. Cancelled tasks
+    are left out."""
+    lines = {t.key: TaskLine(t.key, t.title, t.state.value) for t in tasks
+             if t.state != TaskState.CANCELLED}  # fmt: skip
+    for p in plan.active_tasks if plan else []:
+        lines.setdefault(p.key, TaskLine(p.key, p.title, "planned"))
+    return sorted(lines.values(), key=lambda t: int(t.key.removeprefix("T")))
 
 
 def task_retryable(task: object) -> bool:
@@ -540,8 +577,21 @@ def create_app(
     @app.get("/board", response_class=HTMLResponse)
     async def board_page(request: Request) -> Response:
         session = await require(request)
-        shown = await features.recent(repo=await repo_query(request))
-        context = {"columns": board(shown)}
+        repo = await repo_query(request)
+        shown = await features.recent(repo=repo)
+        # Each tile lists its feature's tasks: delivered and in flight, or still planned.
+        by_feature: dict[tuple[str, int], list[Any]] = {}
+        for t in await tasks.in_states(repo, set(TaskState)):
+            by_feature.setdefault((t.repo, t.feature), []).append(t)
+        lines: dict[tuple[str, int], list[TaskLine]] = {}
+        for f in shown:
+            plan = None
+            draft = f.data.get("plan_draft") or {}
+            if draft.get("id") and (f.state in PLAN_STATES or f.blocked_from in PLAN_STATES):
+                plan = _parse_plan_or_none((await plan_drafts.get(draft["id"])).markdown)
+            if found := task_lines(by_feature.get((f.repo, f.number), []), plan):
+                lines[(f.repo, f.number)] = found
+        context = {"columns": board(shown), "task_lines": lines, "legend": BOARD_LEGEND}
         return await page_for(request, session, "board.html", context)
 
     @app.get("/features", response_class=HTMLResponse)

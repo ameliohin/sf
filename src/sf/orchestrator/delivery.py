@@ -34,7 +34,7 @@ from sf.github.errors import GitHubError
 from sf.github.repo import FileChange, Repo
 from sf.jobs.queue import Job, JobQueue, JobStatus
 from sf.models.plan import PlannedTask, TaskPlan
-from sf.orchestrator.feature import FeatureState, FeatureStore
+from sf.orchestrator.feature import PLANNING, FeatureState, FeatureStore
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.tasks import (
@@ -897,6 +897,10 @@ class DeliveryFlow:
             stalled or task.state in (T.BLOCKED_HUMAN, T.SPEC_CHANGE_REQUESTED)
         ):
             return {"ignored": "not a blocked task"}
+        feature = await self.features.get(task.repo, task.feature)
+        if feature is not None and feature.state in PLANNING:
+            # A re-plan is open: the task waits for the new plan, which may change it.
+            return {"ignored": f"feature is {feature.state}"}
         back = T(task.data.get("blocked_from", T.READY.value))
         if stalled:
             back = T.IN_REVIEW

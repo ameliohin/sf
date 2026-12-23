@@ -120,3 +120,22 @@ def test_keys_stable_across_revisions(good_plan: TaskPlan, spec: Spec) -> None:
 def test_duplicate_keys(spec: Spec) -> None:
     plan = make_plan(task("T1", implements=["AC-1", "AC-2", "AC-3"]), task("T1"))
     assert "plan.duplicate_key" in codes(check(plan, spec))
+
+
+def test_shipped_tasks_stay_as_they_are(good_plan: TaskPlan, spec: Spec) -> None:
+    """A merged task can't be cancelled or changed by a revision; untouched, it passes."""
+    kept = good_plan.model_copy(update={"revision": 2})
+    assert check(kept, spec, previous=good_plan, shipped={"T1"}) == []
+
+    cancelled = kept.model_copy(deep=True)
+    cancelled.tasks[0].status = "cancelled"  # type: ignore[assignment]
+    issues = check(cancelled, spec, previous=good_plan, shipped={"T1"})
+    assert ("plan.shipped", "T1") in [(i.code, i.ref) for i in issues]
+    assert "can't be cancelled" in next(i.message for i in issues if i.code == "plan.shipped")
+
+    changed = kept.model_copy(deep=True)
+    changed.tasks[0].title = "Something else"
+    changed.tasks[1].title = "Fine: T2 isn't shipped"
+    issues = check(changed, spec, previous=good_plan, shipped={"T1"})
+    assert [(i.code, i.ref) for i in issues] == [("plan.shipped", "T1")]
+    assert "can't change (title)" in issues[0].message

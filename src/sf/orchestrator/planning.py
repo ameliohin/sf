@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any, Literal, NamedTuple
 
 from sf.agents.ledger import Ledger
@@ -33,9 +34,9 @@ from sf.orchestrator.feature import (
     TransitionConflict,
 )
 from sf.orchestrator.notes import NoteStore
-from sf.orchestrator.tasks import PlanApplier, TaskStore
-from sf.pipelines.delivery.verifier import Verifier, render_report
-from sf.pipelines.planning.decomposer import Decomposer, PlanDraft, PlanDraftStore
+from sf.orchestrator.tasks import BUSY, DONE, PlanApplier, Task, TaskState, TaskStore
+from sf.pipelines.delivery.verifier import Verifier, followups, render_report
+from sf.pipelines.planning.decomposer import Decomposer, LiveTask, PlanDraft, PlanDraftStore
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.pipelines.planning.spec_writer import (
     ReviewNote,
@@ -201,9 +202,12 @@ class PlanningFlow:
 
     async def replan(self, job: Job) -> dict[str, Any]:
         """A new plan revision for a feature in delivery (§5.5). Tasks already merged stay;
-        the decomposer gets the reason and the current plan."""
+        the decomposer gets the reason, the current plan and where each task is. Only
+        while no task is in flight: a plan can't change under a coder or a review."""
         p = job.payload
         feature = await self.store.by_number(p["number"])
+        if feature is not None and (refused := await self._refuse_in_flight(feature, "re-plan")):
+            return refused
         if feature is not None and feature.blocked_from == S.VERIFYING:
             # Plan follow-ups after a failed verification: back to verifying, then on.
             feature = await self.store.resume(feature, actor=p.get("actor"),
@@ -218,6 +222,60 @@ class PlanningFlow:
         feature = await self.advance(feature)
         return {"state": feature.state.value}
 
+    async def split(self, job: Job) -> dict[str, Any]:
+        """`feature.split`: a stuck task is replaced by smaller ones in a new plan revision
+        (a re-plan with the task to split; §5.5)."""
+        assert self.tasks is not None
+        p = job.payload
+        feature = await self.store.by_number(p["number"])
+        if feature is None or feature.state != S.IN_DELIVERY:
+            return {"ignored": f"not in delivery ({feature.state if feature else 'untracked'})"}
+        task = await self.tasks.get(feature.repo, feature.number, p["key"])
+        if task is None or task.state != TaskState.BLOCKED_HUMAN:
+            return {"ignored": f"{p['key']} isn't stuck ({task.state if task else 'no such task'})"}
+        if refused := await self._refuse_in_flight(feature, f"split {task.key}"):
+            return refused
+        actor, note = p.get("actor"), (p.get("reason") or "").strip()
+        why = task.data.get("blocked") or "it stopped and needs a person"
+        reason = f"Split {task.key} ({task.title}): it got stuck. Why:\n\n{why}" + (
+            f"\n\nFrom {actor}: {note}" if note else ""
+        )
+        feature = await self.store.transition(
+            feature, S.DECOMPOSING, reason=f"split of {task.key} requested by {actor}",
+            actor=actor, data={"replan": {"by": actor, "reason": reason, "split": task.key},
+                               "revision": None},
+        )  # fmt: skip
+        feature = await self.advance(feature)
+        return {"state": feature.state.value}
+
+    async def in_flight(self, feature: Feature) -> list[Task]:
+        """The feature's tasks a coder or a review is working on now."""
+        if self.tasks is None:
+            return []
+        return [t for t in await self.tasks.for_feature(feature.repo, feature.number)
+                if t.state in BUSY]  # fmt: skip
+
+    async def _refuse_in_flight(self, feature: Feature, what: str) -> dict[str, Any] | None:
+        busy = await self.in_flight(feature)
+        if not busy:
+            return None
+        keys = ", ".join(f"{t.key} ({t.state.display})" for t in busy)
+        await self.notes.post(
+            feature.repo, feature.number,
+            f"Can't {what} while tasks are in flight: {keys}. Ask again once they are merged "
+            "or stopped.",
+            kind="warning",
+        )  # fmt: skip
+        return {"ignored": f"tasks in flight: {keys}"}
+
+    async def live_tasks(self, feature: Feature) -> list[LiveTask]:
+        if self.tasks is None:
+            return []
+        return [
+            LiveTask(key=t.key, state=t.state.value, pr=t.pr, shipped=t.state in DONE)
+            for t in await self.tasks.for_feature(feature.repo, feature.number)
+        ]
+
     async def spec_change(self, job: Job) -> dict[str, Any]:
         """A new spec version for a feature in delivery (§5.5): the writer amends the
         committed spec, then the plan follows. New tasks don't start meanwhile."""
@@ -225,6 +283,8 @@ class PlanningFlow:
         feature = await self.store.by_number(p["number"])
         if feature is None or feature.state != S.IN_DELIVERY:
             return {"ignored": f"not in delivery ({feature.state if feature else 'untracked'})"}
+        if refused := await self._refuse_in_flight(feature, "change the spec"):
+            return refused
         actor, reason = p.get("actor"), (p.get("reason") or "").strip()
         feature = await self.store.transition(
             feature, S.SPEC_DRAFTING, reason=f"spec change requested by {actor}", actor=actor,
@@ -310,6 +370,8 @@ class PlanningFlow:
                 max_tasks=policy.limits.max_tasks_per_feature,
                 revision=await self._revision(feature),
                 guidance=(feature.data.get("replan") or {}).get("reason") or None,
+                live=await self.live_tasks(feature),
+                split=(feature.data.get("replan") or {}).get("split"),
             )
             feature = await self.store.add_cost(feature, draft.cost_usd)
 
@@ -371,11 +433,32 @@ class PlanningFlow:
                 + (f" ({judged} judged without tests)" if judged else ""),
                 data={"verification": info},
             )  # fmt: skip
-        else:
+        elif why := await self._auto_followups(feature):
+            # Follow-up tasks are planned without a person; the plan still goes to its gate.
+            rounds = int(feature.data.get("followup_rounds") or 0) + 1
             await self.notes.post(
                 feature.repo, feature.number,
-                render_report(v) + "\n\nPress **Retry** to verify again (after a fix on "
-                "main), or **Plan follow-ups** to add tasks for what is missing.",
+                render_report(v) + f"\n\nPlanning follow-up tasks for what is missing ({why}). "
+                "The plan comes to review like any other.",
+                kind="warning",
+            )  # fmt: skip
+            feature = await self.store.transition(
+                feature, S.DECOMPOSING,
+                reason="verification: " + ", ".join(r.id for r in v.failing)
+                + " not met; planning follow-ups",
+                data={"verification": info, "followup_rounds": rounds, "revision": None,
+                      "replan": {"by": None, "reason": followups(v), "auto": True}},
+            )  # fmt: skip
+            feature = await self.advance(feature)
+        else:
+            rounds = int(feature.data.get("followup_rounds") or 0)
+            await self.notes.post(
+                feature.repo, feature.number,
+                render_report(v)
+                + (f"\n\nThe factory already planned {rounds} round"
+                   f"{'s' if rounds != 1 else ''} of follow-ups." if rounds else "")
+                + "\n\nPress **Retry** to verify again (after a fix on main), or **Plan "
+                "follow-ups** to add tasks for what is missing.",
                 kind="warning",
             )  # fmt: skip
             feature = await self.store.transition(
@@ -583,6 +666,7 @@ class PlanningFlow:
                 spec_path=feature.data["spec_draft"]["path"],
                 spec_sha=feature.data["spec_approved"]["merge_sha"],
                 markdown=markdown, max_tasks=policy.limits.max_tasks_per_feature,
+                live=await self.live_tasks(feature),
             )  # fmt: skip
             draft = await self.plan_drafts.save(
                 repo=feature.repo, number=feature.number, job_id=job.id,
@@ -779,6 +863,11 @@ class PlanningFlow:
             raise LookupError(f"F-{feature.number}: the merged plan is missing")
         plan = parse_plan(plan_file[0])
         tasks = await PlanApplier(self.tasks).apply(feature.repo, feature.number, plan)
+        for t in tasks:
+            if t.state is TaskState.CANCELLED and t.pr:  # closing a closed PR does nothing
+                await self.repos(feature.repo).close_pull(
+                    t.pr, f"{t.ref} was cancelled by plan rev {plan.revision}."
+                )
         feature = await self.store.merge_data(feature, {"tasks_applied": plan.revision})
         by_key = {t.key: t for t in tasks}
         rows = "\n".join(
@@ -930,6 +1019,20 @@ class PlanningFlow:
             return None
         policy = await self.policy(repo)
         return await self.ledger.over_daily_budget(repo, policy.limits.budget_usd_per_day)
+
+    async def _auto_followups(self, feature: Feature) -> str | None:
+        """Whether a failed verification plans follow-ups by itself: how many rounds it
+        has had, against `limits.max_followup_rounds`, and money left in its budget."""
+        if self.decomposer is None:
+            return None
+        policy = await self.policy(feature.repo)
+        allowed = policy.limits.max_followup_rounds
+        rounds = int(feature.data.get("followup_rounds") or 0)
+        if rounds >= allowed:
+            return None
+        if feature.cost_usd >= Decimal(str(policy.limits.budget_usd_per_feature)):
+            return None
+        return f"round {rounds + 1} of {allowed}"
 
     async def policy(self, repo_name: str) -> Any:
         assert self.repos is not None

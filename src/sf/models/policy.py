@@ -163,6 +163,8 @@ class Limits(_Strict):
     budget_usd_per_feature: float = Field(default=40.0, gt=0)
     # What this repo's agent runs may cost in a day (the server's local day). None: no cap.
     budget_usd_per_day: float | None = Field(default=None, gt=0)
+    # Rounds of follow-up tasks a failed verification plans by itself; then a person decides.
+    max_followup_rounds: int = Field(default=2, ge=0)
 
 
 class Reminders(_Strict):

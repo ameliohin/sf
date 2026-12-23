@@ -185,10 +185,13 @@ class SpecOnMain:
         return (SPEC, "sha") if (path, ref) == ("specs/3/spec.md", "main") else None
 
 
-def flow(pool: Pool, repo: Path, tests: SandboxTests, judge: Judge) -> PlanningFlow:
+def flow(
+    pool: Pool, repo: Path, tests: SandboxTests, judge: Judge, *, decomposer: Any = None
+) -> PlanningFlow:
     return PlanningFlow(FeatureStore(pool), JobQueue(pool), NoteStore(pool),
                         repos=lambda r: SpecOnMain(),  # type: ignore[arg-type,return-value]
-                        verifier=verifier(pool, repo, tests, judge))  # fmt: skip
+                        verifier=verifier(pool, repo, tests, judge),
+                        decomposer=decomposer)  # fmt: skip
 
 
 async def verifying(pool: Pool) -> Any:
@@ -239,3 +242,35 @@ async def test_a_failed_verification_waits_for_a_person_then_plans_follow_ups(
     assert replanned["state"] == "decomposing"
     feature = await FeatureStore(pool).get(REPO, 3)
     assert feature and feature.data["replan"]["reason"] == reason
+
+
+async def test_a_failed_verification_plans_follow_ups_by_itself_a_few_times(
+    pool: Pool, repo: Path
+) -> None:
+    """With a decomposer, a failed verification starts a follow-up plan revision itself
+    (it still goes to the plan gate), up to `limits.max_followup_rounds` (2 by default)."""
+    write(repo, "apps/notes-cli/tests/test_list.py", TESTS)
+    planning = flow(pool, repo, SandboxTests(failing="TestEmpty"), Judge(AC_3=False),
+                    decomposer=object())  # fmt: skip
+    await verifying(pool)
+    result = await planning.verify(act("feature.verify", 3, repo=REPO))
+    assert result["state"] == "decomposing" and not result["passed"]
+    feature = await FeatureStore(pool).get(REPO, 3)
+    assert feature and feature.data["followup_rounds"] == 1
+    replan = feature.data["replan"]
+    assert replan["auto"] and replan["by"] is None
+    assert "- AC-2 (No match): its tests fail" in replan["reason"]
+    history = await FeatureStore(pool).history(REPO, 3)
+    assert history[-1].reason == "verification: AC-2, AC-3 not met; planning follow-ups"
+    (note,) = await NoteStore(pool).for_feature(REPO, 3)
+    assert "Planning follow-up tasks for what is missing (round 1 of 2)" in note.body
+    assert [k for k, _ in await jobs(pool)] == ["plan.draft"]
+
+    # Out of rounds: a person decides, as without a decomposer.
+    await put(pool, feature, S.VERIFYING, followup_rounds=2)
+    result = await planning.verify(act("feature.verify", 3, repo=REPO))
+    assert result["state"] == "blocked_human"
+    note = (await NoteStore(pool).for_feature(REPO, 3))[-1]
+    assert (
+        "already planned 2 rounds of follow-ups" in note.body and "**Plan follow-ups**" in note.body
+    )

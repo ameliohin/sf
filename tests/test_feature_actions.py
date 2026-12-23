@@ -134,6 +134,41 @@ async def test_replan_and_spec_change_from_delivery(flow: PlanningFlow, pool: Po
     assert (await flow.store.history(REPO, 4))[-1].reason == "spec change requested by alexander"
 
 
+async def test_replan_waits_for_tasks_in_flight_and_a_stuck_task_is_split(pool: Pool) -> None:
+    flow = PlanningFlow(FeatureStore(pool), JobQueue(pool), NoteStore(pool), tasks=TaskStore(pool))
+    tasks = TaskStore(pool)
+    await put(pool, await new_feature(pool, 3), S.IN_DELIVERY)
+    await tasks.record(REPO, 3, "T1", title="Core", state=T.IN_REVIEW, plan_revision=1)
+    t2 = await tasks.record(REPO, 3, "T2", title="CLI", state=T.READY, plan_revision=1)
+
+    # A plan can't change under a review: re-plan, spec change and split are refused.
+    refused = await flow.replan(act("feature.replan", 3, reason="Drop T2."))
+    assert refused == {"ignored": "tasks in flight: T1 (in review)"}
+    assert "ignored" in await flow.spec_change(act("feature.spec_change", 3, reason="x"))
+    feature = await flow.store.by_number(3)
+    assert feature and feature.state == S.IN_DELIVERY
+    note = (await NoteStore(pool).for_feature(REPO, 3))[-1]
+    assert note.kind == "warning" and "Can't change the spec while tasks are in flight" in note.body
+
+    # T1 merged, T2 stuck: T2 is split by a re-plan that knows why it got stuck.
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1
+    await tasks.move(t1, T.MERGED)
+    assert "isn't stuck" in (await flow.split(act("feature.split", 3, key="T2")))["ignored"]
+    await tasks.move(t2, T.BLOCKED_HUMAN, data={"blocked": "- the tests time out"})
+    result = await flow.split(act("feature.split", 3, key="T2", reason="Storage first."))
+    assert result == {"state": "decomposing"}
+    feature = await flow.store.by_number(3)
+    assert feature and feature.data["replan"]["split"] == "T2"
+    reason = feature.data["replan"]["reason"]
+    assert reason.startswith("Split T2 (CLI): it got stuck.")
+    assert "- the tests time out" in reason and "From alexander: Storage first." in reason
+    assert [lt.model_dump() for lt in await flow.live_tasks(feature)] == [
+        {"key": "T1", "state": "merged", "pr": None, "shipped": True},
+        {"key": "T2", "state": "blocked_human", "pr": None, "shipped": False},
+    ]
+
+
 def test_actions_by_state() -> None:
     from datetime import UTC, datetime
 
@@ -255,6 +290,50 @@ async def test_pause_resume_and_reasoned_actions(pool: Pool, client: httpx.Async
     await FeatureStore(pool).set_paused(feature, paused=True, actor="alexander")
     page = (await client.get("/features/3")).text
     assert 'action="/features/3/resume"' in page and "Paused by alexander" in page
+
+
+async def test_split_a_stuck_task_and_replan_waits_in_the_ui(
+    pool: Pool, client: httpx.AsyncClient
+) -> None:
+    csrf = await as_user(pool, client, "alexander")
+    await put(pool, await new_feature(pool, 3), S.IN_DELIVERY)
+    tasks = TaskStore(pool)
+    await tasks.record(REPO, 3, "T1", title="Core", state=T.IN_REVIEW, plan_revision=1)
+    t2 = await tasks.record(REPO, 3, "T2", title="CLI", state=T.READY, plan_revision=1)
+    await tasks.move(t2, T.BLOCKED_HUMAN, data={"blocked_from": "ready"})
+
+    page = (await client.get("/features/3")).text
+    assert "Waits until no task is in flight" in page and 'action="/features/3/replan"' not in page
+    busy = await client.post("/features/3/replan", data={"csrf_token": csrf, "reason": "x"})
+    assert busy.status_code == 409 and "T1" in busy.text
+    task_page = (await client.get("/features/3/tasks/T2")).text
+    assert (
+        "Split this task…" in task_page and 'action="/features/3/tasks/T2/split"' not in task_page
+    )
+    split = {"csrf_token": csrf, "reason": "Storage first."}
+    assert (await client.post("/features/3/tasks/T2/split", data=split)).status_code == 409
+
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1
+    await tasks.move(t1, T.MERGED)
+    task_page = (await client.get("/features/3/tasks/T2")).text
+    assert 'action="/features/3/tasks/T2/split"' in task_page
+    assert (await client.post("/features/3/tasks/T1/split", data=split)).status_code == 409
+    ok = await client.post("/features/3/tasks/T2/split", data=split)
+    assert ok.status_code == 303 and ok.headers["location"] == "/features/3?queued=split"
+    assert [j for j in await jobs(pool) if j[0] == "feature.split"] == [("feature.split", {
+        "repo": REPO, "number": 3, "actor": "alexander", "reason": "Storage first.",
+        "feature": 3, "key": "T2",
+    })]  # fmt: skip
+    [said] = await NoteStore(pool).comments(REPO, 3)
+    assert said.body == "**Split T2:** Storage first."
+
+    # While the new plan is open, the stuck task can't be retried around it.
+    await put(pool, await FeatureStore(pool).by_number(3), S.DECOMPOSING)  # type: ignore[arg-type]
+    page = (await client.get("/features/3")).text
+    assert 'action="/features/3/tasks/T2/retry"' not in page
+    retry = await client.post("/features/3/tasks/T2/retry", data={"csrf_token": csrf})
+    assert retry.status_code == 409
 
 
 async def test_answer_and_comment(pool: Pool, client: httpx.AsyncClient) -> None:

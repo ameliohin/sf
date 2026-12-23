@@ -48,6 +48,7 @@ def make_handlers(
             "feature.resume": planning.resume,
             "feature.answer": planning.answer,
             "feature.replan": planning.replan,
+            "feature.split": planning.split,
             "feature.spec_change": planning.spec_change,
         }
         if planning.writer is not None:

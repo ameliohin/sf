@@ -145,6 +145,13 @@ class Repo:
                 return found  # opened meanwhile
             raise
 
+    async def close_pull(self, number: int, comment: str) -> None:
+        """Close a PR the factory gave up on, saying why. Already closed: nothing to do."""
+        if (await self.pull(number))["state"] != "open":
+            return
+        await self.gh.post(f"{self.base}/issues/{number}/comments", {"body": comment})
+        await self.gh.request("PATCH", f"{self.base}/pulls/{number}", json={"state": "closed"})
+
     async def pull_files(self, number: int) -> list[dict[str, Any]]:
         return await self.gh.get_all(f"{self.base}/pulls/{number}/files")
 

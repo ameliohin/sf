@@ -9,6 +9,7 @@ never writes the file), and validates it; problems go back to the agent, up to
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -107,9 +108,28 @@ A person asked for a new plan revision while the feature is in delivery. Their r
 {reason}
 </reason>
 
-Start from the current plan above. Keep the keys of tasks that stay (merged and deployed
-tasks always stay); mark tasks that are no longer needed as cancelled instead of deleting
-them; add new tasks with new keys.
+Start from the current plan above. Keep the keys of tasks that stay; mark tasks that are
+no longer needed as cancelled instead of deleting them; add new tasks with new keys.
+"""
+
+LIVE = """
+Where each task of the current plan is now:
+
+| Task | State |
+|---|---|
+{rows}
+
+What a revision may do with a task depends on its state:
+- `merged`, `deployed`: the work is on `main`. Keep the task exactly as it is (every field,
+  status `active`). To change or extend what it did, add a new task that depends on it.
+- `blocked`, `ready`, `blocked_human` (stuck): not delivered. Keep it, change it, or cancel it.
+- `cancelled`: stays cancelled; its key is never reused.
+"""
+
+SPLIT = """
+Task {key} got stuck and must be split: cancel {key}, and add smaller tasks with new keys
+that together deliver everything {key} had to. Tasks that depended on {key} depend on the new
+tasks instead.
 """
 
 REVISION = """\
@@ -130,6 +150,16 @@ keys. In `replies`, give one entry per comment id above: one or two sentences on
 changed, or why you didn't. In `summary`, say what changed.
 
 """
+
+
+class LiveTask(BaseModel):
+    """A task of the current plan as delivery sees it, for a re-plan (§5.5)."""
+
+    key: str
+    state: str
+    pr: int | None = None
+    shipped: bool = False
+    """Merged or deployed: a revision must keep it as it is."""
 
 
 class PlanDraftOutput(BaseModel):
@@ -241,8 +271,11 @@ def check_plan(
     known_packages: set[str],
     previous: TaskPlan | None,
     max_tasks: int,
+    live: Sequence[LiveTask] = (),
+    split: str | None = None,
 ) -> tuple[str, list[ValidationIssue]]:
-    """Render the plan, then run every check `sf/validate` will run on the PR."""
+    """Render the plan, then run every check `sf/validate` will run on the PR, and the
+    checks by task state that only the factory can run (`live`, `split`)."""
     markdown = render_plan(plan, [ac.id for ac in spec.active_acs])
     issues: list[ValidationIssue] = []
     try:
@@ -265,7 +298,12 @@ def check_plan(
         max_tasks=max_tasks,
         known_packages=known_packages,
         previous=previous,
+        shipped={t.key for t in live if t.shipped},
     )
+    if split and (task := plan.task(split)) is not None and task.active:
+        issues.append(
+            ValidationIssue(code="plan.split", ref=split, message="cancel and split the task")
+        )
     return markdown, issues
 
 
@@ -298,8 +336,11 @@ class Decomposer:
         max_tasks: int,
         revision: Revision | None = None,
         guidance: str | None = None,
+        live: Sequence[LiveTask] = (),
+        split: str | None = None,
     ) -> PlanDraft:
-        """`guidance` is why a person asked for a new plan revision (a re-plan)."""
+        """`guidance` is why a new plan revision was asked for (a re-plan); `live` is where
+        each task is, and `split` a stuck task to replace with smaller ones."""
         mirror = self.mirrors[repo]
         path = plan_path(spec_path)
         async with mirror.checkout(spec_sha) as ws:
@@ -315,6 +356,12 @@ class Decomposer:
                                  previous, max_tasks)  # fmt: skip
             if guidance and previous:
                 prompt += REPLAN.format(reason=guidance.strip())
+            if live and previous:
+                prompt += LIVE.format(rows="\n".join(
+                    f"| {t.key} | {t.state}{f' (PR #{t.pr})' if t.pr else ''} |" for t in live
+                ))  # fmt: skip
+            if split and previous:
+                prompt += SPLIT.format(key=split)
             if revision:
                 prompt += REVISION.format(
                     current=revision.current.strip(),
@@ -373,6 +420,8 @@ class Decomposer:
                         known_packages={p.path for p in graph.packages()},
                         previous=previous,
                         max_tasks=max_tasks,
+                        live=live,
+                        split=split,
                     )
                 log.info(
                     "plan #%s attempt %d: %s", number, attempt,
@@ -401,7 +450,7 @@ class Decomposer:
 
     async def check_edit(
         self, repo: str, *, number: int, spec_path: str, spec_sha: str, markdown: str,
-        max_tasks: int,
+        max_tasks: int, live: Sequence[LiveTask] = (),
     ) -> tuple[str, list[ValidationIssue]]:  # fmt: skip
         """Validate a person's edit of plan.md like a draft. Returns the plan rendered the
         standard way (so revisions diff cleanly) and the problems; text that doesn't parse
@@ -422,7 +471,7 @@ class Decomposer:
                                                   message=f"feature must be {number}")]  # fmt: skip
             return check_plan(
                 plan, spec, spec_sha=spec_sha, known_packages={p.path for p in graph.packages()},
-                previous=previous, max_tasks=max_tasks,
+                previous=previous, max_tasks=max_tasks, live=live,
             )  # fmt: skip
 
     @staticmethod

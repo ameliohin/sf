@@ -26,11 +26,14 @@ def validate_plan(
     allow_large: bool = False,
     known_packages: Collection[str] | None = None,
     previous: TaskPlan | None = None,
+    shipped: Collection[str] = (),
 ) -> list[ValidationIssue]:
     """Return every problem found. An empty list means the plan passes.
 
     `spec` and `spec_sha` are the merged spec the plan must be built from.
     `previous` is the last merged plan revision, used to check that keys are stable.
+    `shipped` are the keys of tasks already merged or deployed: a revision keeps them
+    exactly as they are (§5.5), and extends shipped work with new tasks instead.
     """
     issues: list[ValidationIssue] = []
 
@@ -65,6 +68,14 @@ def validate_plan(
                 )
             elif not old.active and new.active:
                 add("plan.key_reused", "a cancelled task's key can't be reused", old.key)
+            elif old.key in shipped and not new.active:
+                add("plan.shipped", "this task is merged: it can't be cancelled; add a "
+                    "follow-up task to change what it did", old.key)  # fmt: skip
+            elif old.key in shipped and new != old:
+                changed = sorted(f for f in PlannedTask.model_fields
+                                 if getattr(new, f) != getattr(old, f))  # fmt: skip
+                add("plan.shipped", f"this task is merged: it can't change ({', '.join(changed)});"
+                    " put further work in a new task", old.key)  # fmt: skip
         if plan.revision <= previous.revision:
             add("plan.revision", f"revision must go up from {previous.revision}")
 

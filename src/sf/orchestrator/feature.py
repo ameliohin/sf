@@ -59,6 +59,9 @@ _DIAGRAM: dict[FeatureState, set[FeatureState]] = {
     S.CANCELLED: set(),
 }
 TERMINAL = frozenset({S.DONE, S.CANCELLED})
+PLANNING = frozenset({S.SPEC_DRAFTING, S.SPEC_REVIEW, S.SPEC_APPROVAL, S.DECOMPOSING,
+                      S.PLAN_REVIEW, S.PLAN_APPROVAL})  # fmt: skip
+"""While a feature with tasks is here, a re-plan or spec change is open: its tasks wait."""
 ACTIVE_STATES = [s for s in FeatureState if s not in TERMINAL and s != S.DRAFT]
 """States SF works on: a draft waits for someone to start it."""
 

@@ -53,12 +53,12 @@ from sf.jobs.queue import JobQueue
 from sf.live import Changes
 from sf.models.plan import TaskPlan
 from sf.models.spec import Spec, SpecParseError, parse_spec
-from sf.orchestrator.feature import TERMINAL, Feature, FeatureState, FeatureStore
+from sf.orchestrator.feature import PLANNING, TERMINAL, Feature, FeatureState, FeatureStore
 from sf.orchestrator.inbox import Inbox, pull_url
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.notify import NotificationStore
 from sf.orchestrator.pulls import Pull, PullStore
-from sf.orchestrator.tasks import TaskState, TaskStore
+from sf.orchestrator.tasks import BUSY, TaskState, TaskStore
 from sf.passkeys import PasskeyError, Passkeys, PasskeyStore, parse_credential
 from sf.pipelines.delivery.verifier import VerificationStore, followups
 from sf.pipelines.planning.decomposer import PlanDraftStore
@@ -109,6 +109,7 @@ S = FeatureState
 ACTION_LABELS = {
     "start": "Start planning", "pause": "Pause", "resume": "Resume", "retry": "Retry",
     "replan": "Re-plan", "spec_change": "Change the spec", "cancel": "Cancel feature",
+    "split": "Split",
 }  # fmt: skip
 NEEDS_REASON = frozenset({"replan", "spec_change"})
 """Actions that ask why: the reason goes to the agent that acts on it."""
@@ -158,6 +159,17 @@ def board(features: list[Feature], *, done_limit: int = 10) -> list[tuple[str, l
     done = columns[-1][1]
     del done[done_limit:]
     return columns
+
+
+IN_FLIGHT_ACTIONS = frozenset({"replan", "spec_change"})
+"""Actions refused while a task is in flight: a plan can't change under a coder or review."""
+
+
+def splittable(task: object, feature: Feature) -> bool:
+    """A stuck task can be split into smaller ones by a re-plan (§5.5)."""
+    return getattr(task, "state", None) == TaskState.BLOCKED_HUMAN and (
+        feature.state == S.IN_DELIVERY
+    )
 
 
 def task_retryable(task: object) -> bool:
@@ -235,6 +247,8 @@ def create_app(
     templates.env.filters["markdown"] = render_markdown
     templates.env.filters["anchor_id"] = slug
     templates.env.globals["task_retryable"] = task_retryable
+    templates.env.globals["splittable"] = splittable
+    templates.env.globals["planning_states"] = PLANNING
     templates.env.globals["action_labels"] = ACTION_LABELS
     templates.env.globals["needs_reason"] = NEEDS_REASON
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -635,14 +649,17 @@ def create_app(
         feature = await load(number)
         allowed = await may_act(session.user, feature)
         verification = await verifications.latest(feature.repo, feature.number)
+        feature_tasks = await tasks.for_feature(feature.repo, feature.number)
         context = {
             "feature": feature,
+            # Re-plan and Change the spec wait for these (§5.5).
+            "in_flight": [t for t in feature_tasks if t.state in BUSY],
             "actions": actions(feature) if allowed else [],
             "may_act": allowed,
             "answering": allowed and waiting_for_answer(feature),
             "history": await features.history(feature.repo, feature.number),
             "notes": await notes.for_feature(feature.repo, feature.number),
-            "tasks": await tasks.for_feature(feature.repo, feature.number),
+            "tasks": feature_tasks,
             "users": await active_users(),
             "pending": request.query_params.get("queued"),
             "verification": verification,
@@ -738,6 +755,10 @@ def create_app(
         if action not in actions(feature):
             raise HTTPException(409, f"F-{number} is {feature.state.display}: can't {action}")
         await require_owner(session.user, feature)
+        if action in IN_FLIGHT_ACTIONS and (busy := [
+            t.key for t in await tasks.for_feature(feature.repo, number) if t.state in BUSY
+        ]):  # fmt: skip
+            raise HTTPException(409, f"wait until {', '.join(busy)} are merged or stopped")
         extra: dict[str, Any] = {}
         if action in NEEDS_REASON:
             if not reason.strip():
@@ -762,8 +783,39 @@ def create_app(
             raise HTTPException(404, f"F-{number} has no task {key}")
         if not task_retryable(task):
             raise HTTPException(409, f"{task.ref} is {task.state.display}: nothing to retry")
+        if feature.state in PLANNING:
+            raise HTTPException(409, f"F-{number} is {feature.state.display}: wait for the plan")
         await enqueue(feature, "retry", session, key=key, since=task.updated_at)
         return RedirectResponse(f"/features/{number}?queued=retry", status_code=303)
+
+    @app.post("/features/{number}/tasks/{key}/split")
+    async def split_task(
+        request: Request,
+        number: int,
+        key: str,
+        reason: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        """Replace a stuck task with smaller ones: a re-plan that cancels it (§5.5)."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        await require_owner(session.user, feature)
+        task = await tasks.get(feature.repo, feature.number, key)
+        if task is None:
+            raise HTTPException(404, f"F-{number} has no task {key}")
+        if not splittable(task, feature):
+            raise HTTPException(409, f"{task.ref} is {task.state.display}: only a stuck task "
+                                "can be split")  # fmt: skip
+        if busy := [t.key for t in await tasks.for_feature(feature.repo, number)
+                    if t.state in BUSY]:  # fmt: skip
+            raise HTTPException(409, f"wait until {', '.join(busy)} are merged or stopped")
+        if reason.strip():
+            await notes.say(feature.repo, number, f"**Split {key}:** {reason.strip()}",
+                            author=session.user.username)  # fmt: skip
+        await enqueue(feature, "split", session, key=key, since=task.updated_at,
+                      extra={"reason": reason.strip()})  # fmt: skip
+        return RedirectResponse(f"/features/{number}?queued=split", status_code=303)
 
     # ---- review screens: spec, plan (3.4, 3.5) and task (3.6) -----------------------
 
@@ -1005,6 +1057,8 @@ def create_app(
             "reviewing": task.state == TaskState.IN_REVIEW and bool(head),
             "may_act": await may_act(session.user, feature),
             "pending": request.query_params.get("queued"),
+            "in_flight": [t for t in await tasks.for_feature(feature.repo, number)
+                          if t.state in BUSY],
         }  # fmt: skip
         return await page_for(request, session, "task.html", context)
 

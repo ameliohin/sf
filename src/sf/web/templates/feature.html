@@ -44,12 +44,16 @@
 {% set label = "Plan follow-ups" if action == "replan" and followups else action_labels[action] %}
 <details class="action-form"{% if action == "replan" and followups %} open{% endif %}>
   <summary>{{ label }}…</summary>
+  {% if in_flight %}
+  <p class="muted">Waits until no task is in flight: {% for t in in_flight %}<a href="/features/{{ feature.number }}/tasks/{{ t.key }}">{{ t.key }}</a> ({{ t.state.display }}){% if not loop.last %}, {% endif %}{% endfor %}. A plan can't change under a coder or a review; once they are merged or stopped, this opens.</p>
+  {% else %}
   <form method="post" action="/features/{{ feature.number }}/{{ action }}" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>Why? <textarea name="reason" rows="{{ 8 if action == 'replan' and followups else 4 }}" required placeholder="{% if action == 'replan' %}What should change in the plan: tasks to add, split or drop{% else %}What is wrong with the spec, and what it should say instead{% endif %}">{% if action == "replan" and followups %}{{ followups }}{% endif %}</textarea></label>
     <p class="muted">{% if action == "replan" %}The decomposer writes a new plan revision from the current plan and your reason. Merged tasks stay; new tasks don't start until the new plan is approved.{% else %}The spec writer drafts a new spec version from the committed one and your reason; a new plan follows it. New tasks don't start meanwhile.{% endif %}</p>
     <div class="row"><button type="submit">{{ label }}</button></div>
   </form>
+  {% endif %}
 </details>
 {% endfor %}
 
@@ -118,11 +122,12 @@
         <td>{% if t.pr %}<a href="https://github.com/{{ t.repo }}/pull/{{ t.pr }}">#{{ t.pr }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
         <td class="num">{{ t.attempts }}</td>
         <td class="num">${{ "%.2f"|format(t.cost_usd) }}</td>
-        <td>{% if may_act and task_retryable(t) %}
+        <td>{% if may_act and task_retryable(t) and feature.state not in planning_states %}
           <form method="post" action="/features/{{ feature.number }}/tasks/{{ t.key }}/retry">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="link">Retry</button>
-          </form>{% endif %}</td>
+          </form>{% endif %}
+          {% if may_act and splittable(t, feature) %}<a href="/features/{{ feature.number }}/tasks/{{ t.key }}#split">Split…</a>{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>

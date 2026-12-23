@@ -5,7 +5,7 @@
 <p class="crumbs"><a href="/board">Board</a> / <a href="/features/{{ feature.number }}">F-{{ feature.number }}</a> / {{ task.key }}</p>
 <div class="heading">
   <h1><span class="id">{{ task.ref }}</span> {{ task.title }}</h1>
-  {% if may_act and task_retryable(task) %}
+  {% if may_act and task_retryable(task) and feature.state not in planning_states %}
   <form method="post" action="{{ base }}/retry">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit">Retry</button>
@@ -27,6 +27,22 @@
   <div><dt>Cost</dt><dd>${{ "%.2f"|format(task.cost_usd) }}</dd></div>
   {% if task.data.get("merge_sha") %}<div><dt>Merged</dt><dd><code>{{ task.data.merge_sha[:10] }}</code></dd></div>{% endif %}
 </dl>
+
+{% if may_act and splittable(task, feature) %}
+<details class="action-form" id="split">
+  <summary>Split this task…</summary>
+  {% if in_flight %}
+  <p class="muted">Waits until no task is in flight: {% for t in in_flight %}<a href="/features/{{ feature.number }}/tasks/{{ t.key }}">{{ t.key }}</a> ({{ t.state.display }}){% if not loop.last %}, {% endif %}{% endfor %}.</p>
+  {% else %}
+  <form method="post" action="{{ base }}/split" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>How to split it (optional) <textarea name="reason" rows="3" placeholder="e.g. do the storage change first, then the CLI"></textarea></label>
+    <p class="muted">The decomposer writes a new plan revision that cancels {{ task.key }} and replaces it with smaller tasks; it reads why the task got stuck. You approve the plan as usual{% if task.pr %}, and PR #{{ task.pr }} is closed when it merges{% endif %}.</p>
+    <div class="row"><button type="submit">Split {{ task.key }}</button></div>
+  </form>
+  {% endif %}
+</details>
+{% endif %}
 
 <section class="card gate{% if gate and gate.approved %} gate-ok{% endif %}" aria-labelledby="gate-h">
   <h2 id="gate-h">Gate</h2>

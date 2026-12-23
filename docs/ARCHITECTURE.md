@@ -404,6 +404,8 @@ It returns a new `TaskPlan`. SF labels each task `keep | modify | cancel | add` 
 | `in_progress` / `in_review` | Paused while the amendment is open, then `keep`, `modify` or `cancel` |
 | Not started | Any operation |
 
+**What is built (v0.6, the lean version).** An amendment opens only while no task of the feature is in flight (`in_progress` or `in_review`): Re-plan and Change the spec wait, in the UI and in their handlers, until those tasks are merged or stopped. So no task is ever paused or restarted by a plan, and the `in_progress` / `in_review` row above doesn't arise yet. Meanwhile a stuck task can't be retried around the open amendment. The decomposer is given each task's state with the rules above, and plan validation rejects a revision that cancels or changes a merged or deployed task (`plan.shipped`; it goes back to the agent like any other problem). A stuck task (`blocked_human`) can be **split**: a re-plan that must cancel it (`plan.split`) and replace it with smaller tasks, told why it got stuck. Applying a revision closes the PR of each task it cancels. A larger change in flight is a new feature.
+
 ### 5.6 Feature verification
 
 When all tasks are delivered, SF checks each AC of the approved spec on `main`:
@@ -413,7 +415,7 @@ When all tasks are delivered, SF checks each AC of the approved spec on `main`:
 3. **Judge the rest.** The ACs no test covers go to the verifier agent (read only), which reads the code and says for each whether it's met, with evidence. Met: **judged**. Otherwise: **not met**. A judged AC counts as met, but the report says no test backs it.
 4. Later: post-deploy smoke checks that the spec defines.
 
-The result is an AC table on the feature page and a note in the conversation. Every AC passed or judged: the feature is **done**. Otherwise it goes to `blocked_human` and a person decides: **Retry** verifies again (after a fix on `main`), and **Plan follow-ups** starts a plan-only revision (§5.5) whose reason is drafted from the failing ACs. Its new tasks are delivered, and the feature is verified again. A retried verifier job reuses its stored result instead of running again.
+The result is an AC table on the feature page and a note in the conversation. Every AC passed or judged: the feature is **done**. Otherwise SF starts a plan-only revision (§5.5) itself, its reason drafted from the failing ACs; the plan goes to its gate like any other, its new tasks are delivered, and the feature is verified again. It does this at most `limits.max_followup_rounds` times (2 by default) and only with money left in the feature's budget. After that the feature goes to `blocked_human` and a person decides: **Retry** verifies again (after a fix on `main`), and **Plan follow-ups** starts the same revision by hand, its reason prefilled. A retried verifier job reuses its stored result instead of running again.
 
 ## 6. Approvals and risk policy
 
@@ -590,6 +592,7 @@ limits:
   max_tasks_per_feature: 15
   budget_usd_per_feature: 40
   budget_usd_per_day: 20          # optional: this repo's agent runs per local day
+  max_followup_rounds: 2          # follow-up plans a failed verification starts by itself (0: none)
 
 reminders:
   remind_after: 24h

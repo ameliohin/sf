@@ -35,6 +35,7 @@ from sf.pipelines.planning.plan_md import parse_plan
 from sf.pipelines.planning.spec_writer import Reply, SpecDraftStore, SpecWriter
 from sf.workspace import RepoMirror, Workspace
 from tests.db_fixtures import new_feature
+from tests.test_feature_actions import act
 from tests.test_gate import Cycle, FakeRepo, Mirror
 from tests.test_planning import REPO
 from tests.test_spec_writer import ScriptedAgent, spec
@@ -359,3 +360,87 @@ async def test_follow_up_tasks_start_after_delivered_work_and_shipped_tasks_stay
         ("T3", TaskState.READY),  # its dependencies were delivered before this revision
         ("T4", TaskState.BLOCKED),  # waits for T3 as usual
     ]
+
+
+async def test_a_split_replan_knows_each_tasks_state_and_keeps_shipped_tasks(
+    decomposing: tuple[Planner, PlanAgent, PlanMirror], pool: Pool, repo: Path
+) -> None:
+    """A re-plan gives the decomposer where each task is; a plan that changes a merged task
+    or keeps the stuck task it should split goes back to the agent (§5.5)."""
+    from sf.models.plan import TaskPlan
+    from sf.models.spec import parse_spec
+    from sf.pipelines.planning.plan_md import render_plan
+    from tests.test_feature_actions import put
+
+    planner, agent, mirror = decomposing
+    spec_ = parse_spec(planner.fake.branch[SPEC_PATH])
+    first = TaskPlan(feature=3, title="Tags", spec_version=spec_.front.version,
+                     spec_sha=MERGE_SHA[:12], revision=1, tasks=GOOD)  # fmt: skip
+    (repo / PLAN_PATH).write_text(render_plan(first, [ac.id for ac in spec_.active_acs]))
+    mirror.on_main.add(PLAN_PATH)
+    tasks = TaskStore(pool)
+    await tasks.record(REPO, 3, "T1", title="Core", state=TaskState.MERGED, plan_revision=1)
+    await tasks.record(REPO, 3, "T2", title="CLI", state=TaskState.BLOCKED_HUMAN,
+                       plan_revision=1)  # fmt: skip
+    await put(
+        pool,
+        await planner.feature(),
+        S.DECOMPOSING,
+        replan={"by": "alexander", "reason": "Split T2: tests time out.", "split": "T2"},
+    )
+
+    cli = "apps/notes-cli"
+    wrong = [GOOD[0].model_copy(update={"title": "Rewritten"}), GOOD[1]]
+    right = [
+        GOOD[0], GOOD[1].model_copy(update={"status": "cancelled"}),
+        task("T3", cli, title="Parse repeated --tag flags", depends_on=["T1"]),
+        task("T4", cli, title="Filter with the parsed tags", depends_on=["T3"]),
+    ]  # fmt: skip
+    agent.plans += [wrong, right]
+    [drafted] = await planner.run("plan.draft")
+    assert drafted["valid"] and drafted["state"] == "plan_review"
+    prompt, retry = agent.requests[0].prompt, agent.requests[1].prompt
+    assert "Split T2: tests time out." in prompt
+    assert "| T1 | merged |" in prompt and "| T2 | blocked_human |" in prompt
+    assert "Task T2 got stuck and must be split" in prompt
+    assert "plan.shipped" in retry and "can't change (title)" in retry and "plan.split" in retry
+    draft = await PlanDraftStore(pool).latest(REPO, 3)
+    assert draft and parse_plan(draft.markdown).revision == 2
+
+
+async def test_applying_a_plan_closes_the_prs_of_tasks_it_cancels(pool: Pool) -> None:
+    from sf.models.plan import TaskPlan
+    from sf.pipelines.planning.plan_md import render_plan
+    from tests.test_feature_actions import put
+
+    dropped = GOOD[1].model_copy(update={"status": "cancelled"})
+    plan = TaskPlan(feature=3, title="Tags", spec_version=1, spec_sha=MERGE_SHA[:12],
+                    revision=2, tasks=[GOOD[0], dropped])  # fmt: skip
+
+    class Plans:
+        def __init__(self) -> None:
+            self.closed: list[tuple[int, str]] = []
+
+        async def file(self, path: str, ref: str) -> tuple[str, str] | None:
+            return (render_plan(plan, ["AC-1"]), "sha") if path == PLAN_PATH else None
+
+        async def close_pull(self, number: int, comment: str) -> None:
+            self.closed.append((number, comment))
+
+    fake = Plans()
+    tasks = TaskStore(pool)
+    flow = PlanningFlow(FeatureStore(pool), JobQueue(pool), NoteStore(pool),
+                        repos=lambda r: cast(Repo, fake), tasks=tasks)  # fmt: skip
+    await put(pool, await new_feature(pool, 3), S.IN_DELIVERY,
+              plan_draft={"path": PLAN_PATH}, plan_approved={"revision": 2, "merge_sha": "m2",
+                                                             "pr": 21})  # fmt: skip
+    await tasks.record(REPO, 3, "T1", title="Core", state=TaskState.MERGED, plan_revision=1)
+    t2 = await tasks.record(REPO, 3, "T2", title="CLI", state=TaskState.BLOCKED_HUMAN,
+                            plan_revision=1)  # fmt: skip
+    await tasks.update(t2, pr=17)
+
+    result = await flow.apply_plan(act("plan.apply", 3))
+    assert result["tasks"] == ["T1", "T2"]
+    assert fake.closed == [(17, "F-3/T2 was cancelled by plan rev 2.")]
+    t2 = await tasks.get(REPO, 3, "T2")
+    assert t2 and t2.state == TaskState.CANCELLED

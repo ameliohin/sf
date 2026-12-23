@@ -816,6 +816,12 @@ def create_app(
             "may_edit": await may_act(session.user, feature),
             "pending": request.query_params.get("queued"),
             "protection": await statuses.get(feature.repo),
+            # The approved revision's commit PR while it goes in, and once it is in.
+            "commit_pr": commit_pr if (commit_pr := feature.data.get(f"{kind}_pr") or {})
+            .get("subject") == subject else None,
+            "committed": committed_doc
+            if (committed_doc := feature.data.get(f"{kind}_approved") or {}).get("draft")
+            == chosen.id and feature.state != approval_state else None,
         }  # fmt: skip
         if kind == "plan":
             plan = _parse_plan_or_none(chosen.markdown)

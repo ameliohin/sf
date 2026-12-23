@@ -330,3 +330,34 @@ async def test_inbox_links_reviews_to_the_screens(pool: Pool) -> None:
     assert (item.kind, item.url, item.what) == ("review", "/features/3/tasks/T1",
                                                 "T1 waits for review")  # fmt: skip
     assert item.detail == "Waiting for 1 of 2 approvals"
+
+
+async def test_an_approved_spec_shows_its_commit_until_it_is_in_main(
+    pool: Pool, client: httpx.AsyncClient
+) -> None:
+    """After Approve the gate passes, and SF commits the spec through a PR on GitHub, which
+    takes seconds: the screen says so instead of offering Approve again, and then says
+    where the spec went."""
+    await as_user(pool, client, "alexander")
+    feature, _, second = await at_spec_approval(pool)
+    subject = content_hash(second.markdown)
+    gate = {"kind": "spec", "subject": subject, "approved": True, "title": "Approved",
+            "summary": "feature_owner ✅ alexander"}  # fmt: skip
+    feature = await put(pool, feature, S.SPEC_APPROVAL, gate=gate)
+    page = (await client.get("/features/3/spec?queued=approve")).text
+    assert "Committing it to main…" in page and "Approve v1" not in page
+    assert "this page updates by itself" not in page  # no live updates without sf serve
+
+    pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "subject": subject}
+    feature = await put(pool, feature, S.SPEC_APPROVAL, spec_pr=pr)
+    page = (await client.get("/features/3/spec")).text
+    assert 'through <a href="https://github.com/o/r/pull/7">PR #7</a>…' in page
+    await put(pool, feature, S.SPEC_APPROVAL, spec_pr=pr | {"merge": "CI is running"})
+    assert "not committed yet: CI is running" in (await client.get("/features/3/spec")).text
+
+    await put(pool, feature, S.DECOMPOSING, gate=None, spec_approved={
+        "pr": 7, "merge_sha": "6330d2b0fa8f", "approvers": ["alexander"], "draft": second.id,
+    })  # fmt: skip
+    page = (await client.get("/features/3/spec")).text
+    assert "Approved by alexander and committed to main</strong> in PR #7" in page
+    assert "<code>6330d2b</code>" in page and "isn't waiting for review" not in page

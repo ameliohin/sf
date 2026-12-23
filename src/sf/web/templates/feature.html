@@ -15,7 +15,7 @@
 </div>
 
 {% if pending %}
-<p class="notice" role="status">{{ (action_labels.get(pending) or pending)|capitalize }} requested. The factory picks it up within seconds while <code>sf serve</code> runs; reload to see the result.</p>
+<p class="notice" role="status">{{ (action_labels.get(pending) or pending)|capitalize }} requested. The factory picks it up within seconds while <code>sf serve</code> runs{% if live %}: this page updates by itself.{% else %}; reload to see the result.{% endif %}</p>
 {% endif %}
 {% if feature.paused_at %}
 <p class="notice" role="status">Paused by {{ feature.paused_by }} on {{ feature.paused_at|when }}. Nothing new starts until it is resumed; work already running finishes its current step.</p>

@@ -14,22 +14,27 @@
 
 {% include "_protection.html" %}
 {% if pending %}
-<p class="notice" role="status">{% if pending == "edit" %}Your edit is being checked. It becomes a new revision within seconds while <code>sf serve</code> runs; reload to see it.{% else %}Recorded. The gate re-checks within seconds while <code>sf serve</code> runs; reload to see the result.{% endif %}</p>
+<p class="notice" role="status">{% if pending == "edit" %}Your edit is being checked. It becomes a new revision within seconds while <code>sf serve</code> runs{% else %}Recorded. The gate checks it within seconds while <code>sf serve</code> runs{% endif %}{% if live %}: this page updates by itself.{% else %}; reload to see the result.{% endif %}</p>
 {% endif %}
 
 <section class="card gate{% if gate and gate.approved %} gate-ok{% endif %}" aria-labelledby="gate-h">
   <h2 id="gate-h">Gate</h2>
   {% if not is_current %}
   <p class="muted">An older revision. Decisions are made on <a href="?rev={{ current }}">the current one</a>.</p>
+  {% elif committed %}
+  <p><strong>Approved{% if committed.approvers %} by {{ committed.approvers|join(", ") }}{% endif %} and committed to main</strong> in PR #{{ committed.pr }}{% if committed.merge_sha %} (<code>{{ committed.merge_sha[:7] }}</code>){% endif %}.</p>
   {% elif gate %}
   <p><strong>{{ gate.title }}</strong></p>
   <div class="prose small">{{ gate.summary|markdown }}</div>
+  {% if reviewing and gate.approved %}
+  <p class="notice" role="status" aria-busy="true">{% if commit_pr and commit_pr.merge %}Approved, but not committed yet: {{ commit_pr.merge }}. SF tries again within minutes.{% elif commit_pr %}Committing it to main through <a href="{{ commit_pr.url }}">PR #{{ commit_pr.number }}</a>…{% else %}Committing it to main…{% endif %} This takes a few seconds on GitHub{% if live %}; the page follows{% endif %}.</p>
+  {% endif %}
   {% elif reviewing %}
   <p class="muted">Not checked yet: the gate runs within seconds while <code>sf serve</code> runs.</p>
   {% else %}
   <p class="muted">{{ feature.state.display }}: the {{ kind }} isn't waiting for review.</p>
   {% endif %}
-  {% if reviewing %}
+  {% if reviewing and not (gate and gate.approved) %}
   <div class="decide">
     <form method="post" action="/features/{{ feature.number }}/{{ kind }}/decide" class="inline">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

@@ -8,7 +8,7 @@
 </div>
 {% include "_protection.html" %}
 {% if pending %}
-<p class="notice" role="status">Recorded. The gate re-checks within seconds while <code>sf serve</code> runs; reload to see the result.</p>
+<p class="notice" role="status">Recorded. The gate re-checks within seconds while <code>sf serve</code> runs{% if live %}: this page updates by itself.{% else %}; reload to see the result.{% endif %}</p>
 {% endif %}
 
 <dl class="facts">

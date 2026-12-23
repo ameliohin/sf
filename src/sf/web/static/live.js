@@ -43,6 +43,14 @@
     var bar = document.getElementById("live-notice");
     if (bar) bar.remove();
     pending = false;
+    // `?queued=` only marks the page you landed on after a button: its "recorded" notice
+    // is stale once something changed, so the refreshed page goes without it.
+    var params = new URLSearchParams(location.search);
+    if (params.has("queued")) {
+      params.delete("queued");
+      var query = params.toString();
+      history.replaceState(history.state, "", location.pathname + (query ? "?" + query : "") + location.hash);
+    }
     // Header (badges) and content, without touching history or scroll position.
     window.htmx.ajax("GET", location.pathname + location.search,
                      { target: "#page", select: "#page", swap: "outerHTML show:none" });

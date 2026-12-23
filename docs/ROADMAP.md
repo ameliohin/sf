@@ -70,10 +70,16 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 | 3.8 | GitHub reduced to code: poller watches only PRs, `main`, CI and deployments; App drops the issues permission; `sf doctor` checks the new ruleset (PR required, 0 approvals, `sf/gate` + CI) or accepts opt-in `main_protection: unprotected` for private repos on GitHub Free; reconciler checks every new commit on `main` against the merge log, flags foreign commits and stops merging until an admin acknowledges, and notices when the ruleset disappears | ✅ the poller watches only pull requests, `main`, CI and deployments (comments, reviews and issues no longer polled); every push to `main` is checked against the merge log, and a commit SF didn't merge is a foreign commit that stops merging until an admin acknowledges it (Admin page, admins' inbox); the ruleset is re-read every 10 minutes and an incomplete one stops merging too; `sf doctor` checks the App's permissions, pending migrations, the ruleset (or `main_protection: unprotected`), foreign commits, factory admins and owners. `sf serve` keeps running when main isn't protected (it only stops merging); the App needs `checks: write` for `sf/gate` |
 | 3.9 | Live updates (SSE), notifications, daily digest in the inbox | ✅ database triggers `NOTIFY` every change the UI shows; `sf serve` listens on one connection and streams it to open pages over SSE, which refresh in place (or offer a reload while you type); notifications record each item that enters your inbox (badge, Notifications page); a daily digest per person (`SF_DIGEST_HOUR`) lists what's waiting, oldest first, and flags what waited past 72 h. Email and chat channels not yet |
 | 3.10 | Postgres backups and a tested restore | ✅ `sf serve` dumps the database daily (`pg_dump -Fc`, from the host or the `postgres:17` image), checks the dump by restoring it into a scratch database and reading it back, keeps the newest 14 with checksums; failures and stale backups reach the admins' inbox; `sf backup [list\|verify]` and `sf restore --yes`. Off-machine copies are up to the setup (mount or sync `SF_BACKUP_DIR`) |
+| 3.11 | Several repos in one factory: `sf serve` watches every repo the App's installation covers (a poller and a working copy each, one shared worker pool); the UI picks the repo for a new feature and shows and filters by repo on the board, feature list, pull requests, inbox and admin page; the coder limit stays global with fair turns between repos; per-repo daily budgets; `sf doctor` checks every repo, and a repo's guard (foreign commits, ruleset) stops merging only in that repo. A feature stays in one repo | ⬜ |
 
 **Exit:** a feature goes through planning and delivery without opening GitHub's web UI.
-All of 3.1–3.10 is built and tested against Postgres and fakes of GitHub; the exit run on
-the playground (with the new ruleset, or `main_protection: unprotected`) is next.
+✅ Met on 2026-12-23 with 3.1–3.10, on the new private playground `0rgMeliohin/sf-sandbox`
+(GitHub Free, `main_protection: unprotected`): F-14 "Delete a note", from a title alone. The
+spec writer found deletion already in the code and specified it with the missing tests; spec
+and plan approved in the factory and committed by SF; three task PRs reviewed by the agent,
+merged by SF on green CI and deployed to `staging`; no foreign commits. About 17 minutes,
+$0.28 of planning and review. The feature stays in `verifying` until the verifier (4.3).
+3.11 comes before dogfooding on the `sf` repo, which then moves into the org.
 
 ## Phase 4: Closed loop
 

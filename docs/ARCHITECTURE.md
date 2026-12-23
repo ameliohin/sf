@@ -15,6 +15,7 @@ Settled while building Phase 3 (2026-12-23):
 - A missing or incomplete ruleset doesn't stop `sf serve`: SF keeps planning and reviewing, but doesn't merge until it's fixed. `sf doctor` reports it as a failure (§6.6).
 - Live updates come from Postgres `NOTIFY` triggers. Notifications record what entered someone's inbox, and the daily digest is a notification too (§8.7).
 - Backups are verified by a restore into a scratch database every day (§8.6).
+- One SF instance serves every repo its GitHub App installation covers (§8.6). A feature belongs to one repo.
 
 Changes in v0.4:
 - New §8.5: event sources. Webhooks, polling or both, including exactly what the poller requests.
@@ -787,6 +788,13 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 | Always-on machine + Tailscale (or Cloudflare Tunnel) | Private hostname on your tailnet, or HTTPS through the tunnel | `poll`, or `both` with a tunnel | Tailscale keeps the UI off the public internet |
 | Small VPS (Hetzner, DigitalOcean, Fly.io) | HTTPS with login | `both` | About €5–20 a month. Running 24/7 once dogfooding starts |
 
+**Several repos.** One instance serves every repo its App installation covers (roadmap 3.11), not one instance per repo:
+- Accounts, teams, the inbox, notifications, backups and the worker pool belong to the factory. Each repo has its own poller, working copy, `.factory/` policy and config, protection status and guard: a foreign commit on one repo's `main` stops merging only there.
+- Feature numbers come from one sequence, so `F-<n>` is unique across repos.
+- The coder limit is global (it protects the agents' quota), with fair turns between repos. Path locks and dependencies stay within a repo. Daily budgets are per repo.
+- A feature belongs to exactly one repo. Work that spans two repos is two features: a merge can't be atomic across repos, and the spec, plan and gate each assume one repo.
+- Run `sf serve` from a release or a separate checkout, never from a working copy the factory itself is changing.
+
 **In every setup:**
 - The UI requires login (§3.4) and is served over HTTPS whenever it leaves `localhost`.
 - The webhook endpoint verifies the `X-Hub-Signature-256` signature and rejects requests that fail.
@@ -982,6 +990,6 @@ Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves w
 2. **Deploy approval:** keep it in the repo's CD (GitHub Environments), or bring it into the factory UI as a fifth gate?
 3. ~~**Migration:**~~ decided: start fresh. The playground's GitHub-based features and tasks were dropped; feature numbers continue from the highest one used.
 4. **Agy permissions:** check how `--mode` values map to `ToolPolicy`. Headless mode and structured output are confirmed (`agy -p --output-format json --json-schema`).
-5. **Hosting:** one SF instance per organization (multi-repo), or one per repo?
+5. ~~**Hosting:**~~ decided: one SF instance per organization, serving every repo its App installation covers (§8.6, roadmap 3.11).
 6. **Where to keep the AC coverage marker:** a test comment convention (`# covers: 123/AC-2`), or a mapping file in the spec folder?
 7. **Product approvers:** once other people join, who should own product sign-off on specs?

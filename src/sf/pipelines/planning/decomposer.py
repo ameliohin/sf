@@ -22,7 +22,7 @@ from sf.db import Pool
 from sf.models.common import ValidationIssue
 from sf.models.config import AgentRole
 from sf.models.plan import PlannedTask, TaskPlan
-from sf.models.spec import Spec, SpecParseError, parse_spec
+from sf.models.spec import ACChange, Spec, SpecParseError, ac_changes, parse_spec
 from sf.pipelines.planning.plan_md import PlanParseError, parse_plan, render_plan
 from sf.pipelines.planning.plan_validation import validate_plan
 from sf.pipelines.planning.spec_writer import Reply, Revision, known_replies
@@ -124,6 +124,17 @@ What a revision may do with a task depends on its state:
   status `active`). To change or extend what it did, add a new task that depends on it.
 - `blocked`, `ready`, `blocked_human` (stuck): not delivered. Keep it, change it, or cancel it.
 - `cancelled`: stays cancelled; its key is never reused.
+"""
+
+SPEC_CHANGE = """
+The spec changed since the current plan was made (v{old} → v{new}):
+
+{rows}
+
+A changed or added AC needs a task that isn't delivered yet: merged tasks built the old
+version and stay as they are, so add a follow-up task (or change a task that hasn't started)
+and list the AC in its `implements`. Cancel tasks that haven't started and only implement
+removed ACs.
 """
 
 SPLIT = """
@@ -250,6 +261,18 @@ class PlanDraftStore:
         return PlanDraft.model_validate(row)
 
 
+def render_changes(changes: Sequence[ACChange]) -> str:
+    lines = []
+    for c in changes:
+        if c.change == "changed":
+            was = "\n".join(f"  > {line}" for line in (c.old_body or "").splitlines())
+            title = c.title if c.title == c.old_title else f"{c.old_title}" + " → " + c.title
+            lines.append(f"- {c.id} changed: {title}. It said before:\n{was}")
+        else:
+            lines.append(f"- {c.id} {c.change}: {c.title}")
+    return "\n".join(lines)
+
+
 def plan_path(spec_path: str) -> str:
     return spec_path.rsplit("/", 1)[0] + "/plan.md"
 
@@ -273,6 +296,7 @@ def check_plan(
     max_tasks: int,
     live: Sequence[LiveTask] = (),
     split: str | None = None,
+    changes: Sequence[ACChange] = (),
 ) -> tuple[str, list[ValidationIssue]]:
     """Render the plan, then run every check `sf/validate` will run on the PR, and the
     checks by task state that only the factory can run (`live`, `split`)."""
@@ -299,6 +323,7 @@ def check_plan(
         known_packages=known_packages,
         previous=previous,
         shipped={t.key for t in live if t.shipped},
+        changed_acs={c.id for c in changes if c.change != "removed"},
     )
     if split and (task := plan.task(split)) is not None and task.active:
         issues.append(
@@ -351,6 +376,7 @@ class Decomposer:
                 raise ValueError(f"the merged spec {spec_path}@{spec_sha[:7]} is broken") from exc
             graph = load_repo_graph(ws.path)
             previous = parse_plan_or_none(await mirror.show("refs/heads/main", path))
+            changes = await self._changes(mirror, spec_path, spec, previous)
             rev = revision.version if revision else (previous.revision + 1 if previous else 1)
             prompt = self.prompt(number, spec_path, spec, spec_text or "", graph, ws.sha,
                                  previous, max_tasks)  # fmt: skip
@@ -360,6 +386,9 @@ class Decomposer:
                 prompt += LIVE.format(rows="\n".join(
                     f"| {t.key} | {t.state}{f' (PR #{t.pr})' if t.pr else ''} |" for t in live
                 ))  # fmt: skip
+            if changes and previous:
+                prompt += SPEC_CHANGE.format(old=previous.spec_version, new=spec.front.version,
+                                             rows=render_changes(changes))  # fmt: skip
             if split and previous:
                 prompt += SPLIT.format(key=split)
             if revision:
@@ -422,6 +451,7 @@ class Decomposer:
                         max_tasks=max_tasks,
                         live=live,
                         split=split,
+                        changes=changes,
                     )
                 log.info(
                     "plan #%s attempt %d: %s", number, attempt,
@@ -472,7 +502,33 @@ class Decomposer:
             return check_plan(
                 plan, spec, spec_sha=spec_sha, known_packages={p.path for p in graph.packages()},
                 previous=previous, max_tasks=max_tasks, live=live,
+                changes=await self._changes(mirror, spec_path, spec, previous),
             )  # fmt: skip
+
+    async def spec_changes(self, repo: str, *, spec_path: str, spec_sha: str) -> list[ACChange]:
+        """How the spec at `spec_sha` differs from the one the plan on main was made from."""
+        mirror = self.mirrors[repo]
+        text = await mirror.show(spec_sha, spec_path)
+        try:
+            spec = parse_spec(text or "")
+        except SpecParseError:
+            return []
+        previous = parse_plan_or_none(await mirror.show("refs/heads/main", plan_path(spec_path)))
+        return await self._changes(mirror, spec_path, spec, previous)
+
+    @staticmethod
+    async def _changes(
+        mirror: RepoMirror, spec_path: str, spec: Spec, previous: TaskPlan | None
+    ) -> list[ACChange]:
+        if previous is None or previous.spec_version >= spec.front.version:
+            return []
+        try:
+            old = parse_spec(await mirror.show(previous.spec_sha, spec_path) or "")
+        except SpecParseError:
+            log.warning("the spec %s@%s the plan was made from is unreadable", spec_path,
+                        previous.spec_sha)  # fmt: skip
+            return []
+        return ac_changes(old, spec)
 
     @staticmethod
     def prompt(

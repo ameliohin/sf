@@ -41,6 +41,7 @@ from tests.test_planning import REPO
 from tests.test_spec_writer import ScriptedAgent, spec
 from tests.test_spec_writer import drafting as start_drafting
 from tests.test_spec_writer import repo as repo
+from tests.test_spec_writer import spec as spec_text
 
 S = FeatureState
 SPEC_PATH = "specs/3-filter-notes-by-several-tags-in-the-cli/spec.md"
@@ -444,3 +445,65 @@ async def test_applying_a_plan_closes_the_prs_of_tasks_it_cancels(pool: Pool) ->
     assert fake.closed == [(17, "F-3/T2 was cancelled by plan rev 2.")]
     t2 = await tasks.get(REPO, 3, "T2")
     assert t2 and t2.state == TaskState.CANCELLED
+
+
+async def test_a_spec_change_replan_builds_what_changed_with_new_tasks(
+    decomposing: tuple[Planner, PlanAgent, PlanMirror], pool: Pool, repo: Path
+) -> None:
+    """After a spec change, the decomposer is told which ACs changed; a plan that leaves a
+    changed AC to merged tasks goes back to it, and the plan screen shows the changes."""
+    from sf.models.plan import TaskPlan
+    from sf.models.spec import parse_spec
+    from sf.pipelines.planning.plan_md import render_plan
+    from tests.test_feature_actions import as_user, put
+    from tests.test_repos import ui
+
+    planner, agent, mirror = decomposing
+    old_text, old_sha = planner.fake.branch[SPEC_PATH], "a1b2c3d4e5f6"
+    old = parse_spec(old_text)
+    first = TaskPlan(feature=3, title="Tags", spec_version=1, spec_sha=old_sha, revision=1,
+                     tasks=GOOD)  # fmt: skip
+    (repo / PLAN_PATH).write_text(render_plan(first, [ac.id for ac in old.active_acs]))
+    mirror.on_main.add(PLAN_PATH)
+    new_acs = (
+        "### AC-1: Filter by two tags\nGiven notes tagged a and b\n"
+        "When I run `notes list --tag a --tag b`\nThen only notes with both tags are listed, "
+        "newest first\n\n### AC-2: Count\nGiven a filtered list\nWhen it is printed\n"
+        "Then the number of notes is printed last\n"
+    )
+    (repo / SPEC_PATH).write_text(spec_text(version=2, acs=new_acs))
+    plain_show = mirror.show
+
+    async def show(ref: str, path: str) -> str | None:
+        return old_text if (ref, path) == (old_sha, SPEC_PATH) else await plain_show(ref, path)
+
+    mirror.show = show  # type: ignore[method-assign]
+    tasks = TaskStore(pool)
+    for key in ("T1", "T2"):
+        await tasks.record(REPO, 3, key, title=key, state=TaskState.MERGED, plan_revision=1)
+    await put(pool, await planner.feature(), S.DECOMPOSING)
+
+    follow_up = task("T3", "apps/notes-cli", title="Newest first, with a count",
+                     implements=["AC-1", "AC-2"], depends_on=["T2"])  # fmt: skip
+    agent.plans += [[*GOOD, task("T3", "apps/notes-cli", implements=["AC-2"])],
+                    [*GOOD, follow_up]]  # fmt: skip
+    [drafted] = await planner.run("plan.draft")
+    assert drafted["valid"]
+    prompt, retry = agent.requests[0].prompt, agent.requests[1].prompt
+    assert "The spec changed since the current plan was made (v1 → v2)" in prompt
+    assert "- AC-1 changed: Filter by two tags. It said before:" in prompt
+    assert (
+        "> Then only notes with both tags are listed" in prompt and "- AC-2 added: Count" in prompt
+    )
+    assert "plan.spec_change" in retry and "AC-1" in retry
+    feature = await planner.feature()
+    assert feature.data["spec_changes"]["revision"] == 2
+    assert [(c["id"], c["change"]) for c in feature.data["spec_changes"]["items"]] == [
+        ("AC-1", "changed"), ("AC-2", "added"),
+    ]  # fmt: skip
+
+    async with ui(pool, [REPO]) as client:
+        await as_user(pool, client, "viewer")
+        page = (await client.get("/features/3/plan")).text
+    assert "What the spec change asks for" in page and "Spec v2 changed" in page
+    assert "Then only notes with both tags are listed" in page  # what AC-1 said before

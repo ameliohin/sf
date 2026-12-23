@@ -887,8 +887,12 @@ def create_app(
                 committed = _parse_plan_or_none((await plan_drafts.get(committed_id)).markdown)
             states = {t.key: t.state.value
                       for t in await tasks.for_feature(feature.repo, feature.number)}  # fmt: skip
+            spec_changes = feature.data.get("spec_changes") or {}
             context |= {
                 "plan": plan,
+                "spec_changes": spec_changes.get("items")
+                if plan and spec_changes.get("revision") == plan.revision
+                else None,
                 "graph": plan_graph(plan, states) if plan else "",
                 "coverage": coverage(spec, plan),
                 "changes": plan_changes(committed, plan) if plan else [],

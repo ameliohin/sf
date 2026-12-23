@@ -406,6 +406,8 @@ It returns a new `TaskPlan`. SF labels each task `keep | modify | cancel | add` 
 
 **What is built (v0.6, the lean version).** An amendment opens only while no task of the feature is in flight (`in_progress` or `in_review`): Re-plan and Change the spec wait, in the UI and in their handlers, until those tasks are merged or stopped. So no task is ever paused or restarted by a plan, and the `in_progress` / `in_review` row above doesn't arise yet. Meanwhile a stuck task can't be retried around the open amendment. The decomposer is given each task's state with the rules above, and plan validation rejects a revision that cancels or changes a merged or deployed task (`plan.shipped`; it goes back to the agent like any other problem). A stuck task (`blocked_human`) can be **split**: a re-plan that must cancel it (`plan.split`) and replace it with smaller tasks, told why it got stuck. Applying a revision closes the PR of each task it cancels. A larger change in flight is a new feature.
 
+After a spec change, the decomposer is also given the ACs the new version added, changed or removed, compared with the spec the current plan was made from (its `spec_sha`). Every added or changed AC needs a task that isn't delivered yet (`plan.spec_change`): a merged task built the old version, so it stays as it is and a follow-up builds the change. A merged task may keep listing an AC that was removed. The plan review screen shows the AC changes with what each changed AC said before.
+
 ### 5.6 Feature verification
 
 When all tasks are delivered, SF checks each AC of the approved spec on `main`:

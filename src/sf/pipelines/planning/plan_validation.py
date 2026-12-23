@@ -27,6 +27,7 @@ def validate_plan(
     known_packages: Collection[str] | None = None,
     previous: TaskPlan | None = None,
     shipped: Collection[str] = (),
+    changed_acs: Collection[str] = (),
 ) -> list[ValidationIssue]:
     """Return every problem found. An empty list means the plan passes.
 
@@ -34,6 +35,8 @@ def validate_plan(
     `previous` is the last merged plan revision, used to check that keys are stable.
     `shipped` are the keys of tasks already merged or deployed: a revision keeps them
     exactly as they are (§5.5), and extends shipped work with new tasks instead.
+    `changed_acs` are ACs a spec change added or rewrote: a shipped task built the old
+    version, so each needs a task that isn't delivered yet.
     """
     issues: list[ValidationIssue] = []
 
@@ -88,13 +91,19 @@ def validate_plan(
             add("plan.coverage", "no active task implements this AC", ac)
     for t in active:
         for ac in t.implements:
-            if ac not in active_acs:
+            if ac not in active_acs and t.key not in shipped:  # shipped: as it was built
                 add("plan.unknown_ac", f"implements {ac}, which is not an active AC", t.key)
         if not t.implements:
             if t.kind not in _NO_AC_KINDS:
                 add("plan.traceability", "a task must implement at least one AC", t.key)
             elif not t.reason:
                 add("plan.traceability", f"a {t.kind} task with no AC needs a reason", t.key)
+
+    # A spec change: what changed is built again by undelivered tasks
+    for ac in sorted(set(changed_acs) & active_acs, key=_ac_number):
+        if not any(ac in t.implements for t in active if t.key not in shipped):
+            add("plan.spec_change", "the spec changed this AC and merged tasks built the old "
+                "version: an undelivered task must implement it (add a follow-up)", ac)  # fmt: skip
 
     # Dependency graph
     for t in active:

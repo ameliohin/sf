@@ -374,6 +374,14 @@ class PlanningFlow:
                 split=(feature.data.get("replan") or {}).get("split"),
             )
             feature = await self.store.add_cost(feature, draft.cost_usd)
+            # What the spec change was, for the plan review screen (§5.5).
+            changes = await self.decomposer.spec_changes(
+                feature.repo, spec_path=feature.data["spec_draft"]["path"],
+                spec_sha=feature.data["spec_approved"]["merge_sha"],
+            )  # fmt: skip
+            feature = await self.store.merge_data(feature, {"spec_changes": {
+                "revision": draft.revision, "items": [c.model_dump() for c in changes],
+            }})  # fmt: skip
 
         info = {"id": draft.id, "revision": draft.revision, "path": draft.path}
         if draft.valid:

@@ -82,6 +82,20 @@
 </div>
 
 {% if kind == "plan" and plan %}
+{% if spec_changes %}
+<section aria-labelledby="spec-changes-h">
+  <h2 id="spec-changes-h">What the spec change asks for</h2>
+  <p class="muted">Spec v{{ plan.spec_version }} changed these acceptance criteria since the last plan. Merged tasks built the old version, so each added or changed one needs a task that isn't delivered yet; validation checks that.</p>
+  <table class="list">
+    <thead><tr><th>AC</th><th>Change</th><th>Was</th></tr></thead>
+    <tbody>
+      {% for c in spec_changes %}
+      <tr><td><span class="id">{{ c.id }}</span> {{ c.title }}</td><td><span class="tag change-{{ 'add' if c.change == 'added' else 'cancel' if c.change == 'removed' else 'modify' }}">{{ c.change }}</span></td><td class="muted small">{% if c.change == "changed" %}{% if c.old_title != c.title %}<strong>{{ c.old_title }}</strong><br>{% endif %}{{ c.old_body }}{% endif %}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 <section aria-labelledby="graph-h">
   <h2 id="graph-h">Tasks and dependencies</h2>
   <div class="graph-wrap">{{ graph }}</div>

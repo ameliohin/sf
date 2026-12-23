@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -50,6 +51,36 @@ class Spec(BaseModel):
     @property
     def active_acs(self) -> list[AcceptanceCriterion]:
         return [ac for ac in self.acceptance_criteria if not ac.removed]
+
+
+class ACChange(BaseModel):
+    """How an acceptance criterion changed between two spec versions (§5.5)."""
+
+    id: str
+    change: Literal["added", "changed", "removed"]
+    title: str
+    old_title: str | None = None
+    old_body: str | None = None
+    """For a changed AC: what it said before."""
+
+
+def ac_changes(old: Spec, new: Spec) -> list[ACChange]:
+    """The ACs added, changed (title or text) or removed from `old` to `new`."""
+    before = {ac.id: ac for ac in old.acceptance_criteria}
+    out: list[ACChange] = []
+    for ac in new.acceptance_criteria:
+        was = before.get(ac.id)
+        if was is None:
+            if not ac.removed:
+                out.append(ACChange(id=ac.id, change="added", title=ac.title))
+        elif ac.removed and not was.removed:
+            out.append(ACChange(id=ac.id, change="removed", title=ac.title))
+        elif not ac.removed and (
+            ac.title != was.title or ac.body.split() != was.body.split() or was.removed
+        ):
+            out.append(ACChange(id=ac.id, change="changed", title=ac.title,
+                                old_title=was.title, old_body=was.body.strip()))  # fmt: skip
+    return out
 
 
 class SpecParseError(ValueError):

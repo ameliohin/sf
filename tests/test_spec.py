@@ -85,3 +85,26 @@ def test_version_must_increase(spec_md: str) -> None:
     assert codes(validate_spec(parse_spec(spec_md), previous=previous)) == ["spec.version"]
     new_spec_v2 = parse_spec(spec_md.replace("version: 1", "version: 2"))
     assert codes(validate_spec(new_spec_v2)) == ["spec.version"]
+
+
+def test_ac_changes_between_versions(spec_md: str) -> None:
+    from sf.models.spec import ac_changes
+
+    assert spec_md.count("\n## Contracts") == 1
+    new = (
+        spec_md.replace("Then a CSV with 10k rows", "Then a CSV with 50k rows")
+        .replace("Given a table with 1M rows", "Given a table with  1M rows")  # spacing only
+        .replace("### AC-3: Export button", "### ~~AC-3: Export button~~")
+        .replace(
+            "\n## Contracts",
+            "### AC-4: Export as JSON\nGiven a table\nWhen the user "
+            "picks JSON\nThen a JSON file is downloaded\n\n## Contracts",
+        )
+    )
+    changes = ac_changes(parse_spec(spec_md), parse_spec(new))
+    assert [(c.id, c.change, c.title) for c in changes] == [
+        ("AC-1", "changed", "Export up to 10k rows as CSV"),
+        ("AC-3", "removed", "Export button"),
+        ("AC-4", "added", "Export as JSON"),
+    ]
+    assert changes[0].old_body and "10k rows is downloaded" in changes[0].old_body

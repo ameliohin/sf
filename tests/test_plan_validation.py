@@ -139,3 +139,25 @@ def test_shipped_tasks_stay_as_they_are(good_plan: TaskPlan, spec: Spec) -> None
     issues = check(changed, spec, previous=good_plan, shipped={"T1"})
     assert [(i.code, i.ref) for i in issues] == [("plan.shipped", "T1")]
     assert "can't change (title)" in issues[0].message
+
+
+def test_a_spec_change_is_built_by_undelivered_tasks(
+    good_plan: TaskPlan, spec: Spec, spec_md: str
+) -> None:
+    """An AC the spec changed needs a task that isn't merged: merged ones built the old one."""
+    from sf.models.spec import parse_spec
+
+    rev2 = good_plan.model_copy(update={"revision": 2})
+    issues = check(rev2, spec, previous=good_plan, shipped={"T1", "T2"}, changed_acs={"AC-1"})
+    assert [(i.code, i.ref) for i in issues] == [("plan.spec_change", "AC-1")]
+    # T3 hasn't started: the AC it implements may change under it.
+    assert check(rev2, spec, previous=good_plan, shipped={"T1"}, changed_acs={"AC-3"}) == []
+    follow_up = make_plan(*good_plan.tasks, task("T5", implements=["AC-1"], depends_on=["T2"]),
+                          revision=2)  # fmt: skip
+    assert check(follow_up, spec, previous=good_plan, shipped={"T1", "T2"},
+                 changed_acs={"AC-1"}) == []  # fmt: skip
+
+    # A removed AC: a merged task still lists it, as it was built.
+    removed = parse_spec(spec_md.replace("### AC-3: Export button", "### ~~AC-3: Export button~~"))
+    assert check(rev2, removed, previous=good_plan, shipped={"T3"}) == []
+    assert codes(check(rev2, removed, previous=good_plan)) == ["plan.unknown_ac"]

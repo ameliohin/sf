@@ -65,18 +65,19 @@ class Ledger:
         *,
         error: str | None = None,
         transcript: str | None = None,
+        model: str | None = None,
     ) -> None:
         u = usage or Usage()
         cost = Decimal(str(u.cost_usd))
         async with self.pool.connection() as conn, conn.transaction():
             await conn.execute(
-                "INSERT INTO agent_runs (repo, feature, task, role, backend, ok, error,"
+                "INSERT INTO agent_runs (repo, feature, task, role, backend, model, ok, error,"
                 " input_tokens, output_tokens, cost_usd, duration_s, transcript)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     request.repo, request.feature, request.task, request.role.value,
-                    backend, error is None, error, u.input_tokens, u.output_tokens, cost,
-                    u.duration_s, transcript,
+                    backend, model, error is None, error, u.input_tokens, u.output_tokens,
+                    cost, u.duration_s, transcript,
                 ),
             )  # fmt: skip
             if error is None or not cost or request.feature is None:
@@ -211,6 +212,16 @@ class Bucket:
     def first_usd(self) -> Decimal:
         return self.cost_usd - self.repeat_usd
 
+    @property
+    def per_run_usd(self) -> Decimal:
+        return self.cost_usd / self.runs if self.runs else Decimal(0)
+
+    @property
+    def per_first_run_usd(self) -> Decimal:
+        """What a first run costs on average: the price of the role's work done once."""
+        first = self.runs - self.repeats
+        return self.first_usd / first if first else Decimal(0)
+
 
 @dataclass
 class FeatureSpend:
@@ -239,6 +250,8 @@ class Report:
     total: Bucket
     by_role: list[Bucket]
     by_backend: list[Bucket]
+    by_role_model: list[tuple[str, list[Bucket]]]
+    """Per role, a bucket per `backend · model`: how models compare doing the same work."""
     by_day: list[Bucket]
     by_feature: list[FeatureSpend]
     finished: Finished
@@ -255,8 +268,9 @@ async def spending_report(
     since = day_start(now) - timedelta(days=days - 1) if days else None
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "SELECT at, repo, feature, task, role, backend, ok, input_tokens, output_tokens,"
-            " cost_usd FROM agent_runs WHERE (%s::text IS NULL OR repo = %s) ORDER BY at, id",
+            "SELECT at, repo, feature, task, role, backend, model, ok, input_tokens,"
+            " output_tokens, cost_usd FROM agent_runs WHERE (%s::text IS NULL OR repo = %s)"
+            " ORDER BY at, id",
             (repo, repo),
         )
         rows = await cur.fetchall()
@@ -278,6 +292,7 @@ async def spending_report(
     total = Bucket("total")
     roles: dict[str, Bucket] = {}
     backends: dict[str, Bucket] = {}
+    role_models: dict[str, dict[str, Bucket]] = {}
     by_day: dict[date, Bucket] = {}
     by_feature: dict[tuple[str, int], FeatureSpend] = {}
     seen: set[tuple[object, ...]] = set()
@@ -290,6 +305,8 @@ async def spending_report(
         total.add(r, repeat=repeat)
         roles.setdefault(r["role"], Bucket(r["role"])).add(r, repeat=repeat)
         backends.setdefault(r["backend"], Bucket(r["backend"])).add(r, repeat=repeat)
+        model = f"{r['backend']} · {r['model'] or 'default'}"
+        role_models.setdefault(r["role"], {}).setdefault(model, Bucket(model)).add(r, repeat=repeat)
         day = r["at"].astimezone(tz).date()
         by_day.setdefault(day, Bucket(day.isoformat())).add(r, repeat=repeat)
         if r["feature"] is None:
@@ -315,6 +332,7 @@ async def spending_report(
         total=total,
         by_role=costliest(roles),
         by_backend=costliest(backends),
+        by_role_model=[(b.name, costliest(role_models[b.name])) for b in costliest(roles)],
         by_day=[by_day[d] for d in sorted(by_day, reverse=True)],
         by_feature=sorted(by_feature.values(), key=lambda f: (-f.total.cost_usd, -f.number)),
         finished=Finished(int(done["n"]), Decimal(done["cost"]))

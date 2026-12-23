@@ -88,7 +88,7 @@ class ForeignCommitStore:
 
 def main_protection(config_text: str | None) -> Protection:
     """`main_protection` from `.factory/config.yaml` on main; `ruleset` unless the repo
-    explicitly opted out. Only that key is read: the rest is the routing config's."""
+    explicitly opted out."""
     try:
         data = yaml.safe_load(config_text or "") or {}
     except yaml.YAMLError:

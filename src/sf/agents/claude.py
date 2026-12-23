@@ -75,12 +75,15 @@ class ClaudeBackend:
         self.auth_env = auth_env
         self.binary = binary
 
+    def default_model(self, role: AgentRole) -> str:
+        return self.models.get(role, self.model)
+
     def argv(self, request: AgentRequest) -> list[str]:
         tools = ",".join(TOOLS[request.tools])
         argv = [
             self.binary, "-p",
             "--output-format", "stream-json", "--verbose",
-            "--model", self.models.get(request.role, self.model),
+            "--model", request.model or self.default_model(request.role),
             "--tools", tools, "--allowedTools", tools, "--permission-mode", "dontAsk",
             "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
             "--max-budget-usd", f"{request.budget_usd:.2f}",

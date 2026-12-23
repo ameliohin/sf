@@ -1,16 +1,6 @@
-# Software Factory agent routing. See docs/ARCHITECTURE.md §9.1.
-# Reviewers should run on a different backend from the author they review.
-
-agents:
-  triage:        claude
-  spec_writer:   claude
-  spec_critic:   [codex, agy]
-  decomposer:    claude
-  plan_critic:   codex
-  coder:         claude
-  code_reviewer: codex
-  verifier:      claude
-fallback: [claude, codex, agy]
+# Software Factory repo config. See docs/ARCHITECTURE.md §6.6 and §9.1.
+# Which backend and model run each agent role is set in the factory's Settings page,
+# not here.
 
 # How main is protected (ARCHITECTURE.md §6.6). `ruleset`: GitHub enforces PRs with green
 # sf/gate and CI, and `sf doctor` checks it. `unprotected`: for a private repo on GitHub

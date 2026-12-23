@@ -6,7 +6,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from sf.models.config import AgentRole, Backend, FactoryConfig
+from sf.models.config import FactoryConfig
 from sf.models.policy import PlanningMode, Policy
 from sf.templates import read_template
 
@@ -54,22 +54,9 @@ def test_policy_rejects(path: tuple[str, ...], value: object, message: str) -> N
         Policy.model_validate(data)
 
 
-def test_config_template_loads() -> None:
-    config = FactoryConfig.from_yaml(read_template("factory/config.yaml"))
-    assert config.agents[AgentRole.SPEC_CRITIC] == [Backend.CODEX, Backend.AGY]
-    assert config.backends_for(AgentRole.CODER) == [Backend.CLAUDE, Backend.CODEX, Backend.AGY]
-    assert config.cross_model_issues() == []
-
-
-def test_config_flags_same_backend_review() -> None:
-    data = yaml.safe_load(read_template("factory/config.yaml"))
-    data["agents"]["code_reviewer"] = "claude"
-    issues = FactoryConfig.model_validate(data).cross_model_issues()
-    assert [i.ref for i in issues] == ["code_reviewer"]
-
-
-def test_config_requires_every_role() -> None:
-    data = yaml.safe_load(read_template("factory/config.yaml"))
-    del data["agents"]["verifier"]
-    with pytest.raises(ValidationError, match="no backend for verifier"):
-        FactoryConfig.model_validate(data)
+def test_config_template_loads_and_old_routing_keys_are_ignored() -> None:
+    assert FactoryConfig.from_yaml(read_template("factory/config.yaml")).main_protection == (
+        "ruleset"
+    )
+    old = "agents:\n  coder: claude\nfallback: [claude]\nmain_protection: unprotected\n"
+    assert FactoryConfig.from_yaml(old).main_protection == "unprotected"

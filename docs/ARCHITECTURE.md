@@ -95,7 +95,8 @@ IDs never change and are never reused:
 | **Plan review** | Tasks as a dependency graph, AC coverage, sizes and `touches` paths, the keep/modify/cancel/add table for amendments | Comment on a task, edit tasks, request changes, approve |
 | **Task** | State, attempts, the coder's notes, the diff with the reviewer agent's findings on lines, CI results, deploy status, transcripts | Comment on lines, request changes, approve (when the policy wants a human), retry, pause, cancel |
 | **Runs** | Every agent run: role, backend, cost, duration, transcript | — |
-| **Settings** | Users, teams, role mapping, budgets, the repo connection | Invite, assign |
+| **Spending** | The cost ledger by role, feature, model, backend and day (§11) | — |
+| **Settings** | Admins: the backend, model and budget per run of each agent role (with per-repo overrides), the fallback, the coder limit, workers, the digest hour; warnings (a backend without login, a reviewer on the coder's backend); every version with author and changes (§9.1) | Save |
 
 The UI updates live (§8.7).
 
@@ -856,11 +857,9 @@ class AgentBackend(Protocol):
 - **SF owns git and GitHub.** Agents never get a GitHub token. They edit only the working copy; SF commits, pushes and opens PRs.
 - **Structured output:** the schema goes into the prompt (or the backend's native schema option), and the result is validated with Pydantic. On failure SF retries once with the validation errors, then fails the run.
 - **Prompts** are shared Jinja templates in `prompts/<role>.md.j2`. Repos can add to them with `.factory/prompts/<role>.md`.
-- **Routing** is set per role. Fallback order is used when a backend is down or over quota.
+- **Routing** is set per role in the factory settings: each role has up to three routes (`backend · model · budget per run`) tried in turn, then the fallback. A backend that can't run (no login, over quota) passes the run to the next route; a run that fails on its own is not retried elsewhere.
 
-Routing is set today by `SF_AGENTS` and `SF_AGENT_FALLBACK`, and the models by `SF_*_MODEL`. The `agents:` key below was planned for `.factory/config.yaml` but never read; it is dropped with roadmap 5.6.
-
-**Where settings live (roadmap 5.6, 5.7).** Each kind of setting lives where its changes belong:
+**Where settings live (roadmap 5.6 built, 5.7 planned).** Each kind of setting lives where its changes belong:
 
 | Kind | Examples | Where | How it changes |
 |---|---|---|---|
@@ -868,21 +867,17 @@ Routing is set today by `SF_AGENTS` and `SF_AGENT_FALLBACK`, and the models by `
 | Governance | gates, roles, owners, limits, `main_protection` | `.factory/policy.yaml`, `.factory/config.yaml` in the repo | A PR through the gate; the UI's editor opens it |
 | Bootstrap and secrets | database URL, App ID and key path, ports, API keys | Environment | The server's operator, with a restart |
 
-Models change often and don't change what may be merged, so they don't need a PR. Governance decides who may approve and merge, so it stays with the code and changes only through the gate. A setting given in the environment pins its value: the UI shows it read-only (useful for Phase 6 cells). The ledger records each run's model, so the Spending page can compare models by role.
+Models change often and don't change what may be merged, so they don't need a PR. Governance decides who may approve and merge, so it stays with the code and changes only through the gate.
 
-```yaml
-# planned routing shape (superseded by the settings in the DB, 5.6)
-agents:
-  triage:        claude
-  spec_writer:   claude
-  spec_critic:   [codex, agy]
-  decomposer:    claude
-  plan_critic:   codex
-  coder:         claude
-  code_reviewer: codex
-  verifier:      claude
-fallback: [claude, codex, agy]
-```
+How the factory settings work:
+- **Versions:** every save is a row in `settings_versions` (scope `''` for the factory, `owner/name` for a repo's overrides) with its author and an optional note; the newest of each scope is in force. The page lists them with what each changed.
+- **Applied at once:** the table NOTIFYs like the others (§8.7). `sf serve` reloads and the next run uses the new routes; a run already going finishes as it started. A higher coder limit starts waiting tasks at once; the worker pool grows or shrinks (a worker no longer wanted finishes its job first).
+- **Resolution:** a role runs on the repo's routes if it has some, else the factory's, else only the fallback; every role tries the fallback after its own routes. An empty model is the backend's default (`SF_CLAUDE_MODEL`, Codex's own); an empty budget is the role's (coder $3, reviewer, verifier, spec writer and decomposer $2).
+- **Checks on save:** errors block it (an invalid model name or budget, a fallback with no backend this factory offers); warnings are shown (a backend without login, one this factory doesn't offer, a reviewer on its author's backend).
+- **Pins:** `SF_WORKERS`, `SF_MAX_PARALLEL_TASKS`, `SF_DIGEST_HOUR` (and `sf serve --workers`) pin their value: the page shows it read-only, useful for Phase 6 cells.
+- **First version:** seeded from the older variables (`SF_AGENTS`, `SF_AGENT_FALLBACK`, `SF_*_MODEL`, the per-run budgets) or the defaults; after that those variables are ignored, with a warning in the log.
+- **Spending by model:** the ledger records each run's model, and the Spending page compares models by role (cost per first run, repeats, failures).
+- The repo's `.factory/config.yaml` keeps only `main_protection`; an old `agents:` key there is ignored.
 
 ### 9.2 Roles
 
@@ -922,11 +917,11 @@ SF checks after each run that the agent changed only the paths its role allows.
 
 ## 11. Observability and cost
 
-- **Cost ledger** (`agent_runs`): one row per agent run, failed runs included: repo, feature, task, role, backend, tokens, cost, duration, error and the transcript path. The router writes it, so no flow can skip it. The admin page shows it per day and repo for the last 14 days. The **Spending** page (v0.6) reports over it for 7, 30 or 90 days or everything, per repo: totals; by role, split into first runs and **repeats** (a run of a role on the same feature and task after its first: validation retries, revisions after review, rework rounds, re-reviews, verification again); by feature, split by phase (planning, delivery, verification); by backend; by day. It also shows failed runs and the average cost of features finished in the period. Repeats are judged against every earlier run, so a revision is a repeat even when the first draft was before the period.
+- **Cost ledger** (`agent_runs`): one row per agent run, failed runs included: repo, feature, task, role, backend, model, tokens, cost, duration, error and the transcript path. The router writes it, so no flow can skip it. The admin page shows it per day and repo for the last 14 days. The **Spending** page (v0.6) reports over it for 7, 30 or 90 days or everything, per repo: totals; by role, split into first runs and **repeats** (a run of a role on the same feature and task after its first: validation retries, revisions after review, rework rounds, re-reviews, verification again); by feature, split by phase (planning, delivery, verification); by role and model (cost per first run, repeats, failures: how models compare doing the same work); by backend; by day. It also shows failed runs and the average cost of features finished in the period. Repeats are judged against every earlier run, so a revision is a repeat even when the first draft was before the period.
 - **What a cost is:** what the backend reports. Claude reports an estimate at API prices, which a subscription doesn't bill per run (there the real limit is the plan's quota, so tokens are recorded too). Codex reports tokens only, so its runs cost $0. A run that timed out reported nothing, so it costs $0 too.
 - **Feature and task totals** come from successful runs through the flows; the ledger adds a failed run's cost to its feature and task, since the flow never sees it.
 - **Budgets:**
-  - Per run: the role's budget (`SF_CODER_BUDGET_USD`, `SF_REVIEWER_BUDGET_USD`), passed to the agent, which stops itself.
+  - Per run: the route's budget, else the role's (factory settings, §9.1), passed to the agent, which stops itself.
   - Per feature: `limits.budget_usd_per_feature`. A feature over it starts no new task.
   - Per repo per day: `limits.budget_usd_per_day` (optional), over the server's local day. A repo over it starts no spec draft, plan draft or task until the next day; reviews of work in flight and runs already going finish, so a day can end a little over. Every page shows a notice while a repo is held.
   - Nothing moves to `blocked_human` for a budget: the work waits, and the reconciler starts it once the budget allows.

@@ -27,24 +27,25 @@ class Settings(BaseModel):
     poll_active_interval_s: int = Field(default=20, gt=0)
     poll_idle_interval_s: int = Field(default=180, gt=0)
     database_url: str = "postgresql://sf:sf@127.0.0.1:5433/sf"  # docker-compose.yml
+    # Set here, workers, max_parallel_tasks and digest_hour pin the factory settings (5.6):
+    # the Settings page shows them read-only. Unset, admins choose them there.
     workers: int = Field(default=2, gt=0)
     sandbox: Literal["docker", "local"] = "docker"  # local: no isolation, dev only
     agent_image: str = "sf-agent:latest"
-    claude_model: str = "sonnet"
+    claude_model: str = "sonnet"  # a Claude route with no model of its own runs this
     claude_token_path: Path = Path("~/.config/sf/claude-token")  # from `claude setup-token`
     state_dir: Path = DEFAULT_STATE_DIR  # poll snapshots and the local event log
     max_parallel_tasks: int = Field(default=1, gt=0)  # coder runs at the same time
-    coder_budget_usd: float = Field(default=3.0, gt=0)  # per agent run
-    # Backends per role (§9.1), e.g. `code_reviewer=codex`: the reviewer should run on
-    # another backend than the coder. Roles not listed use the fallback order.
-    agents: str = ""
-    agent_fallback: str = "claude"
-    codex_model: str | None = None  # None: Codex's default
+    codex_model: str | None = None  # a Codex route with no model; None: Codex's default
     codex_home: Path = Path("~/.config/sf/codex")  # the factory's own `codex login`
-    # A different Claude model for the reviewer when it runs on Claude. None: claude_model.
+    # Before 5.6 these set routing; now they only seed the first version of the factory
+    # settings, and the Settings page sets routing, models and budgets per role.
+    agents: str = ""  # e.g. `code_reviewer=codex`
+    agent_fallback: str = "claude"
     reviewer_model: str | None = None
-    reviewer_budget_usd: float = Field(default=2.0, gt=0)  # per review
-    verifier_budget_usd: float = Field(default=2.0, gt=0)  # per verification
+    coder_budget_usd: float = Field(default=3.0, gt=0)
+    reviewer_budget_usd: float = Field(default=2.0, gt=0)
+    verifier_budget_usd: float = Field(default=2.0, gt=0)
     # The factory UI (§8.7). Listens on localhost by default: put it behind HTTPS (a tunnel
     # or a reverse proxy) before exposing it, and then set web_secure_cookies.
     web_enabled: bool = True

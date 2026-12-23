@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Settings · Software Factory{% endblock %}
+{% block content %}
+{% macro routes_text(routes) %}{% for r in routes %}{% if not loop.first %} → {% endif %}{{ r.label() }}{% endfor %}{% endmacro %}
+{% macro slot(prefix, i) %}
+{% set b = values.get(prefix ~ "." ~ i ~ ".backend", "") %}
+<div class="route-slot">
+  <select name="{{ prefix }}.{{ i }}.backend" aria-label="{{ prefix_labels[prefix] }}, route {{ i + 1 }}: backend">
+    <option value=""{% if not b %} selected{% endif %}>—</option>
+    {% for backend in backends %}<option value="{{ backend }}"{% if b == backend %} selected{% endif %}>{{ backend }}</option>{% endfor %}
+    {% if b and b not in backends %}<option value="{{ b }}" selected>{{ b }}</option>{% endif %}
+  </select>
+  <input name="{{ prefix }}.{{ i }}.model" value="{{ values.get(prefix ~ '.' ~ i ~ '.model', '') }}" placeholder="default model" list="models" maxlength="100" aria-label="{{ prefix_labels[prefix] }}, route {{ i + 1 }}: model">
+  <input name="{{ prefix }}.{{ i }}.budget" value="{{ values.get(prefix ~ '.' ~ i ~ '.budget', '') }}" placeholder="{% if budgets.get(prefix) %}${{ '%.2f'|format(budgets[prefix]) }}{% else %}$ role{% endif %}" inputmode="decimal" size="6" aria-label="{{ prefix_labels[prefix] }}, route {{ i + 1 }}: budget per run in dollars">
+</div>
+{% endmacro %}
+
+<h1>Settings</h1>
+<p class="muted">How the factory runs its agents: which backend and model each role uses and the most a run may spend, the fallback, and how much runs at once. Changes apply at once, with no restart: a run already going finishes as it started. Gates, roles, owners and limits live in each repo's <code>.factory/policy.yaml</code>; the database, the App and API keys in the server's environment.</p>
+
+{% if multi or scope %}
+<nav class="periods small" aria-label="Scope">
+  <a href="/settings"{% if not scope %} aria-current="page"{% endif %}>Whole factory</a>{% for r in repos %} · <a href="/settings?scope={{ r|urlencode }}"{% if scope == r %} aria-current="page"{% endif %}>{{ r }}</a>{% endfor %}
+</nav>
+{% endif %}
+
+{% if saved %}<p class="notice" role="status">Saved as version {{ saved }}. It's in force now.</p>{% endif %}
+{% if unchanged %}<p class="notice" role="status">Nothing changed, so nothing was saved.</p>{% endif %}
+{% for e in errors %}<p class="error" role="alert">{{ e }}</p>{% endfor %}
+{% if warnings %}
+<section class="card warnings" aria-labelledby="warn-h">
+  <h2 id="warn-h">Worth a look</h2>
+  <ul>{% for w in warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% if status is none %}<p class="muted small">This UI runs without the factory (<code>sf web</code>), so it can't check which backends are ready.</p>{% endif %}
+
+<form method="post" action="/settings" class="stack">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="scope" value="{{ scope }}">
+  <section class="card" aria-labelledby="routes-h">
+    <h2 id="routes-h">{% if scope %}Overrides for {{ scope }}{% else %}Models per role{% endif %}</h2>
+    <p class="muted small">{% if scope %}A role with routes here runs on them in this repo; an empty role runs as the whole factory says.{% else %}Each role tries its routes in order: the first runs, the next ones take over when a backend can't run (no login, over quota), and then the fallback. An empty model is the backend's default; an empty budget is the role's.{% endif %}</p>
+    <table class="list routes">
+      <thead><tr><th>Role</th>{% for i in range(max_routes) %}<th>{{ ["First", "Then", "Then"][i] }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for role in roles %}
+        {% set prefix = "r." ~ role.value %}
+        <tr>
+          <th scope="row">
+            <strong>{{ role.value|replace("_", " ") }}</strong>
+            <div class="small muted">{% set own, source = snapshot.own(role, scope or none) %}{% if scope and source != "repo" %}as the factory: {% elif not scope and source == "fallback" %}the fallback: {% else %}now: {% endif %}{{ routes_text(snapshot.routes(role, scope or none)) }}</div>
+          </th>
+          {% for i in range(max_routes) %}<td>{{ slot(prefix, i) }}</td>{% endfor %}
+        </tr>
+        {% endfor %}
+        {% if not scope %}
+        <tr class="fallback">
+          <th scope="row"><strong>fallback</strong><div class="small muted">every role, after its own</div></th>
+          {% for i in range(max_routes) %}<td>{{ slot("fallback", i) }}</td>{% endfor %}
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+    <datalist id="models">{% for m in suggestions %}<option value="{{ m }}">{% endfor %}</datalist>
+  </section>
+
+  {% if not scope %}
+  <section class="card" aria-labelledby="run-h">
+    <h2 id="run-h">Running</h2>
+    <div class="row settings-numbers">
+      {% for name, label, hint in numbers %}
+      <label>{{ label }}
+        {% if name in pins %}
+        <input value="{{ snapshot.factory|attr(name) }}" readonly aria-describedby="pin-{{ name }}">
+        <span class="small muted" id="pin-{{ name }}">set by the server ({{ pins[name] }})</span>
+        {% else %}
+        <input name="{{ name }}" value="{{ values.get(name, '') }}" inputmode="numeric" size="4" required>
+        <span class="small muted">{{ hint }}</span>
+        {% endif %}
+      </label>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  <div class="row">
+    <input name="note" placeholder="Why (optional), e.g. try opus for the coder" maxlength="200" class="grow" aria-label="Why you're changing it">
+    <button type="submit">Save</button>
+  </div>
+</form>
+
+<section aria-labelledby="hist-h">
+  <h2 id="hist-h">History</h2>
+  {% if not history %}<p class="empty">No version saved yet: the factory runs on its defaults.</p>{% else %}
+  <table class="list">
+    <thead><tr><th>Version</th><th>When</th><th>Who</th>{% if multi %}<th>Scope</th>{% endif %}<th>Changes</th></tr></thead>
+    <tbody>
+      {% for v in history %}
+      <tr>
+        <td class="num">{{ v.id }}</td>
+        <td>{{ v.at|when }}</td>
+        <td>{{ v.author }}</td>
+        {% if multi %}<td class="muted">{{ v.scope or "factory" }}</td>{% endif %}
+        <td>{% for c in v.changes %}<div>{{ c }}</div>{% endfor %}{% if v.note %}<div class="muted small">{{ v.note }}</div>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endblock %}

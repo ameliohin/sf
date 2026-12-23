@@ -24,8 +24,12 @@ docker compose up -d   # Postgres on 127.0.0.1:5433; DB tests skip without it
 
 ## Running
 
-Settings live in `~/.config/sf/env` (`SF_GITHUB_APP_ID`, `SF_GITHUB_INSTALLATION_ID`,
-`SF_GITHUB_PRIVATE_KEY_PATH`, optional `SF_DATABASE_URL`, `SF_POLL_*_INTERVAL_S`, `SF_WORKERS`).
+Server settings live in `~/.config/sf/env` (`SF_GITHUB_APP_ID`, `SF_GITHUB_INSTALLATION_ID`,
+`SF_GITHUB_PRIVATE_KEY_PATH`, optional `SF_DATABASE_URL`, `SF_POLL_*_INTERVAL_S`). Which
+backend and model run each agent role, budgets per run, the coder limit, workers and the
+digest hour are set by admins on the **Settings** page: saved as versions, applied at once
+without a restart, optionally per repo. Setting `SF_WORKERS`, `SF_MAX_PARALLEL_TASKS` or
+`SF_DIGEST_HOUR` in the environment pins that value (the page shows it read-only).
 
 ```bash
 uv run sf github check   # App credentials and where it is installed
@@ -41,7 +45,7 @@ One factory serves several repos: by default every repo the App's installation c
 re-read every 10 minutes, so adding a repo to the installation is enough. To serve only
 some, pass `--repo owner/name` (repeatable) or set `SF_REPOS=owner/a,owner/b`. Each repo
 has its own poller and `.factory/` policy; accounts, the inbox and the workers are shared,
-and `SF_MAX_PARALLEL_TASKS` limits coder runs across all repos, taking turns between them.
+and the coder limit (Settings) holds across all repos, taking turns between them.
 Every agent run is recorded with its tokens and cost, failed runs included. The
 Spending page shows where it went: by agent role, feature (planning, delivery,
 verification), backend and day, and how much went on repeats (retries, revisions,
@@ -79,7 +83,7 @@ What waits on you shows up in the **Inbox**:
 Approvals are pinned to the content (a spec's hash, a commit's SHA): a new revision or a new
 push needs a new approval. When the gate passes and CI is green, SF merges. Link your account
 to your GitHub login (`sf user github`) so a PR you open counts as yours. Pages update live,
-**Notifications** lists what reached you, and a daily digest (`SF_DIGEST_HOUR`, default 8)
+**Notifications** lists what reached you, and a daily digest (8 o'clock by default)
 sums up what's waiting. Add a passkey on your account page to log in without a password.
 Set `SF_WEB_PUBLIC_URL` to have GitHub's `sf/gate` check link back to the factory.
 
@@ -113,10 +117,12 @@ Claude credentials: run `claude setup-token` and save the token to
 `~/.config/sf/claude-token` (`chmod 600`), or set `ANTHROPIC_API_KEY`.
 `SF_SANDBOX=local` runs agents on the host instead, without isolation (development only).
 
-Roles can run on Codex, e.g. `SF_AGENTS=code_reviewer=codex` so the reviewer isn't the
-coder's model. Codex needs a login of the factory's own (not your `~/.codex`: refresh
-tokens rotate, and two users of one login log each other out):
+Roles can run on Codex (Settings: the reviewer on codex, so it isn't the coder's model).
+Codex needs a login of the factory's own (not your `~/.codex`: refresh tokens rotate, and
+two users of one login log each other out):
 `CODEX_HOME=~/.config/sf/codex codex login --device-auth`, or set `CODEX_API_KEY`.
-Without credentials the role falls back to Claude (`SF_AGENT_FALLBACK`).
+Without credentials the role's next route runs, then the fallback (the Settings page
+warns). `SF_AGENTS`, `SF_*_MODEL` and the per-run budget variables only seed the first
+version of the settings.
 
 Progress: [docs/ROADMAP.md](docs/ROADMAP.md).

@@ -37,11 +37,27 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markdown_it import MarkdownIt
 from markupsafe import Markup
+from pydantic import ValidationError
 
 from sf.accounts import Session, SessionStore, User, UserStore
 from sf.agents.ledger import Ledger, spending_report
 from sf.backup import BackupLog
 from sf.db import Pool
+from sf.factory_settings import (
+    ACTIVE_ROLES,
+    DEFAULT_BUDGETS,
+    FACTORY,
+    MAX_ROUTES,
+    PINNABLE,
+    SUGGESTED_MODELS,
+    FactorySettings,
+    LiveSettings,
+    RepoSettings,
+    SettingsStore,
+    Snapshot,
+    check,
+    parse,
+)
 from sf.gate.store import (
     ApprovalStore,
     Item,
@@ -53,6 +69,7 @@ from sf.gate.store import (
 from sf.gate.watch import ForeignCommitStore, StatusStore
 from sf.jobs.queue import JobQueue
 from sf.live import Changes
+from sf.models.config import AgentRole, Backend
 from sf.models.plan import TaskPlan
 from sf.models.spec import Spec, SpecParseError, parse_spec
 from sf.orchestrator.feature import PLANNING, TERMINAL, Feature, FeatureState, FeatureStore
@@ -272,6 +289,7 @@ def create_app(
     changes: Changes | None = None,
     heartbeat_s: float = 25,
     public_url: str | None = None,
+    live: LiveSettings | None = None,
 ) -> FastAPI:
     """The factory UI. `repos` are the repos new features can be created in: the ones
     `sf serve` serves now (a callable, since the set changes while it runs)."""
@@ -293,6 +311,7 @@ def create_app(
     pulls, foreign, statuses = PullStore(pool), ForeignCommitStore(pool), StatusStore(pool)
     merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
     verifications = VerificationStore(pool)
+    live = live or LiveSettings(SettingsStore(pool))
     inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
                   statuses=statuses, backups=backups)  # fmt: skip
     throttle = throttle or LoginThrottle()
@@ -1229,6 +1248,83 @@ def create_app(
         }
         return await page_for(request, session, "admin.html", context)
 
+    async def settings_context(scope: str, values: dict[str, str] | None = None) -> dict[str, Any]:
+        snapshot = (await live.store.snapshot()).pinned(live.pins)
+        status = live.status() if live.status else None
+        own = snapshot.factory if scope == FACTORY else snapshot.repos.get(scope, RepoSettings())
+        offered = [b.value for b in (status or [Backend.CLAUDE, Backend.CODEX])]
+        used = await live.store.models_used()
+        suggestions = dict.fromkeys(
+            m for b in Backend for m in [*SUGGESTED_MODELS[b], *used.get(b, [])]
+        )
+        issues = check(snapshot.factory, snapshot.repos, status)
+        labels = {f"r.{r.value}": r.value.replace("_", " ") for r in AgentRole}
+        return {
+            "scope": scope, "snapshot": snapshot, "status": status, "backends": offered,
+            "values": values if values is not None else settings_values(own),
+            "roles": ACTIVE_ROLES, "max_routes": MAX_ROUTES,
+            "budgets": {f"r.{r.value}": b for r, b in DEFAULT_BUDGETS.items()},
+            "prefix_labels": {**labels, "fallback": "fallback"},
+            "suggestions": list(suggestions), "pins": {n: PINNABLE[n] for n in live.pins},
+            "numbers": SETTINGS_NUMBERS, "repos": await known_repos(),
+            "warnings": [i.message for i in issues if i.level == "warning"],
+            "history": await live.store.history(),
+        }  # fmt: skip
+
+    def settings_scope(scope: str, known: list[str]) -> str:
+        if scope and scope not in known:
+            raise HTTPException(404, f"the factory doesn't serve {scope}")
+        return scope
+
+    @app.get("/settings", response_class=HTMLResponse)
+    async def settings_page(request: Request, scope: str = "") -> Response:
+        """Factory settings (5.6): models and routing per role, the fallback, limits."""
+        session = await require(request)
+        require_admin(session)
+        scope = settings_scope(scope, await known_repos())
+        context = await settings_context(scope)
+        context |= {"saved": request.query_params.get("saved"),
+                    "unchanged": "unchanged" in request.query_params}  # fmt: skip
+        return await page_for(request, session, "settings.html", context)
+
+    @app.post("/settings")
+    async def save_settings(request: Request) -> Response:
+        session = await require(request)
+        form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+        check_csrf(request, session.csrf_token, form.get("csrf_token", ""))
+        require_admin(session)
+        scope = settings_scope(form.get("scope", ""), await known_repos())
+        current = await live.store.snapshot()
+        errors: list[str] = []
+        try:
+            settings = parse(scope, settings_data(form, scope, current, live.pins))
+        except ValidationError as exc:
+            errors = [settings_error(e) for e in exc.errors()]
+        else:
+            factory, repos = current.factory, dict(current.repos)
+            if isinstance(settings, FactorySettings):
+                factory = settings
+            else:
+                repos[scope] = settings
+            status = live.status() if live.status else None
+            errors = [i.message for i in check(factory, repos, status) if i.level == "error"]
+            before = (
+                current.factory if scope == FACTORY else current.repos.get(scope, RepoSettings())
+            )
+            if not errors and before == settings:
+                return RedirectResponse(settings_url(scope, "unchanged=1"), status_code=303)
+            if not errors:
+                note = form.get("note", "").strip()[:200]
+                version = await live.store.save(
+                    scope, settings, author=session.user.username, note=note
+                )
+                log.info("settings version %s saved by %s", version, session.user.username)
+                return RedirectResponse(settings_url(scope, f"saved={version}"), status_code=303)
+        context = await settings_context(scope, values=form) | {"errors": errors}
+        response = await page_for(request, session, "settings.html", context)
+        response.status_code = 400
+        return response
+
     @app.post("/admin/foreign/{sha}/acknowledge")
     async def acknowledge(
         request: Request, sha: str, csrf_token: Annotated[str, Form()] = ""
@@ -1245,6 +1341,82 @@ def create_app(
         return RedirectResponse("/admin", status_code=303)
 
     return app
+
+
+SETTINGS_NUMBERS = (
+    ("max_parallel_tasks", "Coder runs at once", "across every repo"),
+    ("workers", "Workers", "jobs worked on at once"),
+    ("digest_hour", "Daily digest at", "local hour, 0 to 23"),
+)
+
+
+def settings_url(scope: str, query: str) -> str:
+    return f"/settings?{f'scope={quote(scope, safe="")}&' if scope else ''}{query}"
+
+
+def settings_values(settings: FactorySettings | RepoSettings) -> dict[str, str]:
+    """The form's fields for these settings: `r.<role>.<i>.backend|model|budget`,
+    `fallback.<i>.…` and the numbers."""
+    values: dict[str, str] = {}
+
+    def put(prefix: str, routes: list[Any]) -> None:
+        for i, r in enumerate(routes):
+            values[f"{prefix}.{i}.backend"] = r.backend.value
+            values[f"{prefix}.{i}.model"] = r.model or ""
+            values[f"{prefix}.{i}.budget"] = "" if r.budget_usd is None else f"{r.budget_usd:g}"
+
+    for role, routes in settings.roles.items():
+        put(f"r.{role.value}", routes)
+    if isinstance(settings, FactorySettings):
+        put("fallback", settings.fallback)
+        for name in PINNABLE:
+            values[name] = str(getattr(settings, name))
+    return values
+
+
+def settings_data(
+    form: dict[str, str], scope: str, current: Snapshot, pins: dict[str, int]
+) -> dict[str, Any]:
+    """The settings the form describes. A pinned number keeps its saved value, and so do
+    the routes of roles the page doesn't show (not run yet: triage, the critics)."""
+
+    def routes(prefix: str) -> list[dict[str, Any]]:
+        found = []
+        for i in range(MAX_ROUTES):
+            backend = form.get(f"{prefix}.{i}.backend", "").strip()
+            if not backend:
+                continue
+            budget = form.get(f"{prefix}.{i}.budget", "").strip().lstrip("$")
+            found.append({"backend": backend, "model": form.get(f"{prefix}.{i}.model") or None,
+                          "budget_usd": budget or None})  # fmt: skip
+        return found
+
+    saved = current.factory if scope == FACTORY else current.repos.get(scope, RepoSettings())
+    data: dict[str, Any] = {"roles": {
+        r.value: routes(f"r.{r.value}") if r in ACTIVE_ROLES
+        else [x.model_dump(mode="json") for x in saved.roles.get(r, [])]
+        for r in AgentRole
+    }}  # fmt: skip
+    if scope == FACTORY:
+        data["fallback"] = routes("fallback")
+        for name in PINNABLE:
+            saved = getattr(current.factory, name)
+            data[name] = saved if name in pins else form.get(name, "").strip() or saved
+    return data
+
+
+def settings_error(error: Any) -> str:
+    """`roles.coder.1.budget_usd: …` → `coder, route 2, budget: …`."""
+    parts: list[str] = []
+    for part in error["loc"]:
+        if part == "roles":
+            continue
+        if isinstance(part, int):
+            parts.append(f"route {part + 1}")
+        else:
+            parts.append(str(part).replace("_usd", "").replace("_", " "))
+    msg = str(error["msg"]).removeprefix("Value error, ")
+    return f"{', '.join(parts)}: {msg}" if parts else msg
 
 
 class _Server(uvicorn.Server):

@@ -161,7 +161,7 @@ class DeliveryFlow:
         coder: Coder | None = None,
         reviewer: Reviewer | None = None,
         deploys: DeployTracker | None = None,
-        max_parallel: int = 1,
+        max_parallel: int | Callable[[], int] = 1,
         max_task_attempts: int = 3,
     ) -> None:
         self.features = features
@@ -177,11 +177,17 @@ class DeliveryFlow:
         self.coder = coder
         self.reviewer = reviewer
         self.deploys = deploys
-        self.max_parallel = max_parallel
+        self._max_parallel = max_parallel
         self.max_task_attempts = max_task_attempts
         self._plans: dict[tuple[str, int, str], TaskPlan] = {}
         self._scheduling = asyncio.Lock()  # one scheduler pass at a time: no double-booked slot
         self._turns: dict[str, int] = {}  # repo → when it last started a task (a counter)
+
+    @property
+    def max_parallel(self) -> int:
+        """Coder runs at the same time: a callable reads the factory settings in force."""
+        limit = self._max_parallel
+        return limit() if callable(limit) else limit
 
     # ---- scheduling --------------------------------------------------------------------
 

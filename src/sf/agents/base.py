@@ -40,6 +40,8 @@ class AgentRequest(BaseModel):
     """Extra read-only mounts, e.g. the repo mirror a shared clone borrows objects from."""
     timeout_s: int = Field(default=1800, gt=0)
     budget_usd: float = Field(default=5.0, gt=0)
+    model: str | None = None
+    """The model to run (the router sets it from the route); None: the backend's default."""
     # Who the run is for, for the cost ledger: the repo, and the feature and task if any.
     repo: str = ""
     feature: int | None = None

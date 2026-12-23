@@ -78,15 +78,17 @@ async def run_reconciler(
     *,
     stop: asyncio.Event,
     every_s: int = RECONCILE_EVERY_S,
-    digest_hour: int | None = None,
+    digest_hour: int | Callable[[], int] | None = None,
     backup_hour: int | None = None,
 ) -> None:
+    """`digest_hour` may be a callable: the factory settings in force at each pass."""
     started = f"start-{int(time.time())}"  # a startup pass even inside a seen window
     window = started
     while not stop.is_set():
         try:
+            hour = digest_hour() if callable(digest_hour) else digest_hour
             queued = await reconcile_once(store, queue, repos(), window=window,
-                                          digest_hour=digest_hour,
+                                          digest_hour=hour,
                                           backup_hour=backup_hour)  # fmt: skip
             if queued:
                 log.info("reconciler: %d feature(s) to re-check", queued)

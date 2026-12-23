@@ -67,6 +67,29 @@
   </table>
 </section>
 
+<section aria-labelledby="models-h">
+  <h2 id="models-h">By role and model</h2>
+  <p class="muted small">The same work on different models: what a first run costs on average, and how often the work had to be done again. Change the models on the <a href="/settings">Settings</a> page{% if not session.user.is_admin %} (admins){% endif %}. Runs from before models were recorded show as <em>default</em>.</p>
+  <table class="list">
+    <thead><tr><th>Role</th><th>Backend · model</th><th class="num">Runs</th><th class="num">Per first run</th><th class="num">Repeats</th><th class="num">Failed</th><th class="num">Total</th></tr></thead>
+    <tbody>
+      {% for role, models in report.by_role_model %}
+      {% for b in models %}
+      <tr>
+        {% if loop.first %}<th scope="rowgroup" rowspan="{{ models|length }}">{{ role|replace("_", " ") }}</th>{% endif %}
+        <td>{{ b.name }}</td>
+        <td class="num">{{ b.runs }}</td>
+        <td class="num">{{ usd(b.per_first_run_usd) if b.runs > b.repeats else "—" }}</td>
+        <td class="num">{% if b.repeats %}{{ b.repeats }} <span class="muted small">{{ pct(b.repeats, b.runs) }}</span>{% else %}—{% endif %}</td>
+        <td class="num">{{ b.failed or "—" }}</td>
+        <td class="num"><strong>{{ usd(b.cost_usd) }}</strong></td>
+      </tr>
+      {% endfor %}
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
 <section aria-labelledby="backends-h">
   <h2 id="backends-h">By backend</h2>
   <table class="list">

@@ -118,13 +118,17 @@ class CodexBackend:
         self.auth = auth
         self.binary = binary
 
+    def default_model(self, role: AgentRole) -> str | None:
+        """None: Codex's own default."""
+        return self.models.get(role, self.model)
+
     def argv(self, request: AgentRequest, *, schema: Path | None) -> list[str]:
         argv = [
             self.binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
             "--ignore-user-config", "--ignore-rules", "--color", "never",
             "--dangerously-bypass-approvals-and-sandbox",
         ]  # fmt: skip
-        if model := self.models.get(request.role, self.model):
+        if model := request.model or self.default_model(request.role):
             argv += ["--model", model]
         if schema is not None:
             argv += ["--output-schema", str(schema)]

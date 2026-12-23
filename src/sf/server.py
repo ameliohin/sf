@@ -13,17 +13,25 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from sf.accounts import SessionStore, TeamStore, UserStore
-from sf.agents.base import AgentBackend, AgentUnavailable
+from sf.agents.base import AgentBackend, AgentError
 from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.agents.codex import CodexBackend, codex_auth
 from sf.agents.ledger import Ledger
-from sf.agents.router import RoutingBackend, parse_routes
+from sf.agents.router import RoutingBackend
 from sf.backup import BackupLog, Backups, PgTools
 from sf.checks.validate import Validator
 from sf.db import Pool, migrate
 from sf.db.stores import PgEventLog, PgPollStateStore
 from sf.events.models import Event
 from sf.events.poller import RepoPoller, run_poller
+from sf.factory_settings import (
+    DEFAULT_BUDGETS,
+    BackendStatus,
+    LiveSettings,
+    SettingsStore,
+    Snapshot,
+    pins_from,
+)
 from sf.gate.keeper import Gatekeeper
 from sf.gate.store import (
     AccountDirectory,
@@ -36,7 +44,7 @@ from sf.gate.watch import ForeignCommitStore, MainWatch, StatusStore
 from sf.github.client import GitHubClient
 from sf.github.repo import Repo
 from sf.jobs.queue import JobQueue
-from sf.jobs.worker import Worker, worker_name
+from sf.jobs.worker import run_workers
 from sf.live import Changes, listen
 from sf.models.config import AgentRole, Backend
 from sf.orchestrator.delivery import DeliveryFlow, TaskRunStore
@@ -67,9 +75,13 @@ log = logging.getLogger(__name__)
 STATUS_EVERY_S = 300
 
 
-def build_agent(settings: Settings, *, ledger: Ledger | None = None) -> RoutingBackend:
-    """The agent backends in the configured sandbox, routed per role. Fails early without
-    Claude credentials; Codex without credentials is left out (its roles fall back)."""
+def build_agent(
+    settings: Settings, *, ledger: Ledger | None = None, live: LiveSettings | None = None
+) -> RoutingBackend:
+    """The agent backends in the configured sandbox, routed per role by the factory
+    settings in force (`live`, 5.6). Fails early without Claude credentials; Codex is
+    offered whenever the sandbox can run it, and its credentials are checked on every run
+    (a login made later works; until then its routes fall through)."""
     sandbox: Sandbox
     if settings.sandbox == "docker":
         sandbox = DockerSandbox(image=settings.agent_image)
@@ -77,40 +89,43 @@ def build_agent(settings: Settings, *, ledger: Ledger | None = None) -> RoutingB
     else:
         log.warning("sandbox=local: agents run on this machine without isolation (dev only)")
         sandbox = LocalSandbox()
-    routes = parse_routes(settings.agents)
-    fallback = [Backend(b.strip()) for b in settings.agent_fallback.split(",") if b.strip()]
     backends: dict[Backend, AgentBackend] = {
         Backend.CLAUDE: ClaudeBackend(
             sandbox,
             runs_dir=settings.state_dir / "runs",
             model=settings.claude_model,
-            models={AgentRole.CODE_REVIEWER: settings.reviewer_model}
-            if settings.reviewer_model
-            else None,
             auth_env=lambda: claude_auth_env(settings.claude_token_path),
         )
     }
-    wanted = {b for bs in routes.values() for b in bs} | set(fallback)
-    if Backend.CODEX in wanted and not sandbox.isolated:
-        log.warning("Codex is off: it needs the Docker sandbox; its roles fall back")
-    elif Backend.CODEX in wanted:
-        try:
-            codex_auth(settings.codex_home)
-        except AgentUnavailable as exc:  # checked again on every run: a later login works
-            log.warning("%s; until then Codex's roles fall back", exc)
+    if sandbox.isolated:  # Codex needs the Docker sandbox
         backends[Backend.CODEX] = CodexBackend(
             sandbox,
             runs_dir=settings.state_dir / "runs",
             model=settings.codex_model,
             auth=lambda: codex_auth(settings.codex_home),
         )
-    agent = RoutingBackend(
-        backends, sandbox=sandbox, routes=routes, fallback=fallback, ledger=ledger
-    )
+    live = live or LiveSettings.fixed()
+    return RoutingBackend(backends, sandbox=sandbox, plan=live.routes, ledger=ledger)
+
+
+def backend_status(settings: Settings, agent: RoutingBackend) -> BackendStatus:
+    """Each backend this factory offers: None when it can run, else why not (no login)."""
+    status: BackendStatus = {}
+    for backend in agent.backends:
+        try:
+            if backend is Backend.CLAUDE and agent.sandbox.isolated:
+                claude_auth_env(settings.claude_token_path)
+            elif backend is Backend.CODEX:
+                codex_auth(settings.codex_home)
+            status[backend] = None
+        except AgentError as exc:  # AgentUnavailable is one
+            status[backend] = str(exc)
+    return status
+
+
+def log_routes(live: LiveSettings) -> None:
     for role in AgentRole:
-        if (order := agent.order(role)) and order[0] != Backend.CLAUDE:
-            log.info("%s runs on %s", role, " → ".join(order))
-    return agent
+        log.info("%s runs on %s", role, " → ".join(r.label() for r in live.routes(role)))
 
 
 async def dispatch(events: list[Event], queue: JobQueue) -> int:
@@ -134,11 +149,12 @@ async def serve(
     repos: Repos,
     *,
     branch: str = "main",
-    workers: int = 2,
+    workers: int | None = None,
     stop: asyncio.Event,
 ) -> None:
     """The factory for every repo in `repos` (§8.6): one poller per repo, one worker
-    pool, one reconciler and one UI for all of them."""
+    pool, one reconciler and one UI for all of them. `workers` pins the number of workers
+    (`sf serve --workers`); otherwise the factory settings set it."""
     for name in await migrate(pool):
         log.info("applied migration %s", name)
     # Bound before anything else starts, so a port in use fails `sf serve` right away.
@@ -158,7 +174,11 @@ async def serve(
             log.info("event %s", event.summary())
 
     ledger = Ledger(pool)
-    agent = build_agent(settings, ledger=ledger)
+    live = LiveSettings(SettingsStore(pool), pins=pins_from(settings, workers=workers))
+    await live.start(settings)
+    agent = build_agent(settings, ledger=ledger, live=live)
+    live.status = lambda: backend_status(settings, agent)
+    log_routes(live)
 
     async def token() -> str:
         return await gh.token()
@@ -208,8 +228,11 @@ async def serve(
             transient=(psycopg.OperationalError, PoolTimeout),
         )
 
-    writer = SpecWriter(agent, mirrors, SpecDraftStore(pool))
-    decomposer = Decomposer(agent, mirrors, PlanDraftStore(pool))
+    budget = DEFAULT_BUDGETS  # a route's own budget wins (the router applies it)
+    writer = SpecWriter(agent, mirrors, SpecDraftStore(pool),
+                        budget_usd=budget[AgentRole.SPEC_WRITER])  # fmt: skip
+    decomposer = Decomposer(agent, mirrors, PlanDraftStore(pool),
+                            budget_usd=budget[AgentRole.DECOMPOSER])  # fmt: skip
     features = FeatureStore(pool)
     notes = NoteStore(pool)
     threads = ThreadStore(pool)
@@ -245,7 +268,7 @@ async def serve(
             mirrors,
             agent.sandbox,
             VerificationStore(pool),
-            budget_usd=settings.verifier_budget_usd,
+            budget_usd=budget[AgentRole.VERIFIER],
         )
         if agent.sandbox.isolated
         else None,
@@ -257,10 +280,10 @@ async def serve(
             features, TaskStore(pool), TaskRunStore(pool), queue,
             notes, lambda r: Repo(gh, r), planning=planning, gatekeeper=gatekeeper,
             threads=threads, snapshots=snapshots,
-            coder=Coder(agent, mirrors, agent.sandbox, budget_usd=settings.coder_budget_usd),
-            reviewer=Reviewer(agent, mirrors, budget_usd=settings.reviewer_budget_usd),
+            coder=Coder(agent, mirrors, agent.sandbox, budget_usd=budget[AgentRole.CODER]),
+            reviewer=Reviewer(agent, mirrors, budget_usd=budget[AgentRole.CODE_REVIEWER]),
             deploys=DeployTracker(mirrors),
-            max_parallel=settings.max_parallel_tasks,
+            max_parallel=lambda: live.current.factory.max_parallel_tasks,
         )  # fmt: skip
     else:
         log.warning("delivery is off: the coder needs the docker sandbox (SF_SANDBOX=docker)")
@@ -278,6 +301,14 @@ async def serve(
         notifier=notifier, backups=backups,
     )  # fmt: skip
     changes = Changes()
+
+    async def rescheduled(before: Snapshot, now: Snapshot) -> None:
+        """A higher coder limit starts waiting tasks now, not at the next event."""
+        if now.factory.max_parallel_tasks > before.factory.max_parallel_tasks:
+            for repo in repos():
+                await queue.enqueue("task.schedule", {"repo": repo},
+                                    key=f"task.schedule:{repo}:settings-{now.version}")  # fmt: skip
+
     tasks = [
         asyncio.create_task(supervise(repos, poll_repo, stop), name="repos"),
         asyncio.create_task(
@@ -286,32 +317,32 @@ async def serve(
                 queue,
                 repos,
                 stop=stop,
-                digest_hour=settings.digest_hour,
+                digest_hour=lambda: live.current.factory.digest_hour,
                 backup_hour=settings.backup_hour if settings.backup_hour >= 0 else None,
             ),
             name="reconciler",
         ),
         asyncio.create_task(listen(settings.database_url, changes, stop), name="live"),
         asyncio.create_task(notify_on_changes(changes, queue, stop), name="notify"),
-        *(
-            asyncio.create_task(
-                Worker(queue, handlers, name=worker_name(i)).run(stop), name=f"w{i}"
-            )
-            for i in range(workers)
+        asyncio.create_task(live.follow(changes, stop, on_change=rescheduled), name="settings"),
+        asyncio.create_task(
+            run_workers(queue, handlers, lambda: live.current.factory.workers, stop),
+            name="workers",
         ),
     ]
     if web_sock is not None:
         tasks.append(
             asyncio.create_task(
-                web(settings, pool, web_sock, stop, repos=repos, changes=changes), name="web"
+                web(settings, pool, web_sock, stop, repos=repos, changes=changes, live=live),
+                name="web",
             )
         )
     log.info(
-        "serving %s with %d workers, agent %s in %s sandbox",
+        "serving %s with %d workers in the %s sandbox (settings version %s)",
         ", ".join(repos()) or "(no repo yet)",
-        workers,
-        settings.claude_model,
+        live.current.factory.workers,
         settings.sandbox,
+        live.current.version,
     )
     await asyncio.gather(*tasks)
 
@@ -324,6 +355,7 @@ async def web(
     *,
     repos: Callable[[], list[str]],
     changes: Changes | None = None,
+    live: LiveSettings | None = None,
 ) -> None:
     """The factory UI (§8.7) on an already bound socket, until `stop` is set. New features
     are created in one of `repos()`. Alone (`sf web`), it listens for live updates itself."""
@@ -334,7 +366,9 @@ async def web(
         helper = asyncio.create_task(listen(settings.database_url, changes, stop), name="web-live")
     app = create_app(pool, repos=repos, secure_cookies=settings.web_secure_cookies,
                      session_ttl=ttl, changes=changes,
-                     public_url=settings.web_public_url)  # fmt: skip
+                     public_url=settings.web_public_url,
+                     live=live or LiveSettings(SettingsStore(pool),
+                                               pins=pins_from(settings)))  # fmt: skip
     try:
         await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl), changes=changes)
     finally:

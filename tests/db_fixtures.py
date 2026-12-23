@@ -48,7 +48,7 @@ async def pool(database_url: str) -> AsyncIterator[Pool]:
             "TRUNCATE events, poll_state, jobs, features, feature_transitions, spec_drafts,"
             " plan_drafts, tasks, task_runs, notes, sessions, team_members, teams, users,"
             " approvals, review_comments, merges, code_snapshots, pulls, foreign_commits,"
-            " notifications, repo_status, backups, passkeys, agent_runs,"
+            " notifications, repo_status, backups, passkeys, agent_runs, settings_versions,"
             " budget_holds, verifications"
             " RESTART IDENTITY"
         )

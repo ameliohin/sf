@@ -97,3 +97,38 @@ class Worker:
             except LeaseLost:
                 log.warning("job %s: heartbeat found the lease lost", job.id)
                 return
+
+
+async def run_workers(
+    queue: JobQueue,
+    handlers: dict[str, Handler],
+    size: Callable[[], int],
+    stop: asyncio.Event,
+    *,
+    check_s: float = 5.0,
+    idle_sleep_s: float = 1.0,
+) -> None:
+    """As many workers as `size()` says (the factory settings in force), checked every
+    `check_s`. A worker that is no longer wanted finishes its job, then stops."""
+    running: list[tuple[asyncio.Task[None], asyncio.Event]] = []
+    started = 0
+    while not stop.is_set():
+        running = [(t, e) for t, e in running if not t.done()]
+        active = [(t, e) for t, e in running if not e.is_set()]
+        want = max(1, size())
+        if len(active) != want and started:
+            log.info("workers: %d → %d", len(active), want)
+        while len(active) < want:
+            leave = asyncio.Event()
+            worker = Worker(queue, handlers, name=worker_name(started), idle_sleep_s=idle_sleep_s)
+            task = asyncio.create_task(worker.run(leave), name=f"w{started}")
+            started += 1
+            active.append((task, leave))
+            running.append((task, leave))
+        for _, leave in active[want:]:
+            leave.set()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=check_s)
+    for _, leave in running:
+        leave.set()
+    await asyncio.gather(*(t for t, _ in running), return_exceptions=True)

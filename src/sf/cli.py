@@ -176,7 +176,7 @@ async def serve_cmd(repo: list[str] | None, branch: str, workers: int | None) ->
                 gh,
                 repos,
                 branch=branch,
-                workers=workers or settings.workers,
+                workers=workers,
                 stop=_stop_on_signals(),
             )
         finally:
@@ -474,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     srv.add_argument("--repo", action="append", help="owner/name, repeatable (default: "
                      "SF_REPOS, else every repo the App's installation covers)")  # fmt: skip
     srv.add_argument("--branch", default="main")
-    srv.add_argument("--workers", type=int, help="number of workers (default: SF_WORKERS or 2)")
+    srv.add_argument("--workers", type=int,
+                     help="pin the number of workers (default: the factory settings)")  # fmt: skip
     dr = sub.add_parser("doctor", help="check that the factory is set up to run safely")
     dr.add_argument("--repo", action="append", help="owner/name, repeatable (default: "
                     "the repos sf serve would serve)")  # fmt: skip

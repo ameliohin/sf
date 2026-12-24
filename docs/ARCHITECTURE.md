@@ -819,7 +819,7 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 
 - **Stack:** FastAPI with Jinja templates and HTMX (vendored), served by `sf serve`. No separate JavaScript build. Diffs, the plan's dependency graph (SVG) and Markdown are rendered on the server. Two small scripts of our own: live updates and passkeys.
 - **Live updates:** triggers on the tables the UI shows send a Postgres `NOTIFY`. One connection listens and streams the changes to open pages over server-sent events. A page then reloads its content in place, or offers a reload while someone is typing.
-- **Notifications:** the inbox is the primary channel. When an item enters someone's inbox, SF records a notification (a badge and a list). Once a day each person gets a digest of what is waiting, oldest first, with anything past the escalation time flagged. Email or a chat message (Telegram, Slack) can be added for both later (§14).
+- **Notifications:** the inbox is the primary channel. When an item enters someone's inbox, SF records a notification (a badge and a list). It turns read when the person opens it, visits the page it points to, or the item leaves their inbox, so the badge counts only what still needs looking at. Once a day each person gets a digest of what is waiting, oldest first, with anything past the escalation time flagged. Email or a chat message (Telegram, Slack) can be added for both later (§14).
 - **The same actions as the API:** every button calls an endpoint that writes an event. Nothing in the UI changes state directly, so the orchestrator stays the only writer of transitions.
 
 ## 9. Agent layer

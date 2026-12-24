@@ -88,13 +88,14 @@ async def test_new_inbox_items_notify_once(pool: Pool) -> None:
     assert n.title == "F-3 The factory has questions" and n.url == "/features/3"
     assert n.body == "Which tags?" and await store.unread("alexander") == 1
 
-    # It leaves the inbox and comes back: that is news again.
+    # It leaves the inbox: read, nothing to look at. It comes back: that is news again.
     await put(pool, feature, S.SPEC_DRAFTING)
     assert await notifier.scan() == {"notified": 0}
+    assert await store.unread("alexander") == 0
     await asyncio.sleep(0.01)
     await put(pool, feature, S.NEEDS_INFO)
     assert await notifier.scan() == {"notified": 1}
-    assert await store.mark_read("alexander") == 2 and await store.unread("alexander") == 0
+    assert await store.mark_read("alexander") == 1 and await store.unread("alexander") == 0
 
 
 def test_digest_body_flags_what_waited_too_long() -> None:
@@ -180,6 +181,28 @@ async def test_notifications_page_and_digest_on_the_inbox(
     assert await store.unread("alexander") == 0
     assert "Daily digest" not in (await client.get("/")).text  # read: off the inbox
     assert (await client.get("/notifications/999")).status_code == 404
+
+
+async def test_visiting_the_page_a_notification_points_to_reads_it(
+    pool: Pool, live: tuple[httpx.AsyncClient, Changes]
+) -> None:
+    client, _ = live
+    _, store, _ = await setup(pool)
+    await log_in(client, "alexander")
+    await put(pool, await new_feature(pool, 3), S.NEEDS_INFO)
+    await store.add("alexander", "item:a", kind="waiting", title="F-3 questions",
+                    url="/features/3")  # fmt: skip
+    await store.add("alexander", "item:b", kind="waiting", title="F-3 the spec",
+                    url="/features/3/spec#review")  # fmt: skip
+    await store.add("alexander", "digest:2026-12-24", kind="digest", title="Daily digest",
+                    url="/")  # fmt: skip
+    page = (await client.get("/features/3")).text
+    assert 'Notifications <span class="badge">2</span>' in page  # counted after reading
+    unread = {n.key for n in await store.recent("alexander") if n.read_at is None}
+    assert unread == {"item:b", "digest:2026-12-24"}
+    assert await store.mark_visited("alexander", "/features/3/spec") == 1  # anchor aside
+    await client.get("/")
+    assert await store.unread("alexander") == 1  # the digest waits until it is opened
 
 
 async def test_the_event_stream(pool: Pool, live: tuple[httpx.AsyncClient, Changes]) -> None:

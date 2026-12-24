@@ -364,7 +364,9 @@ def create_app(
     async def page_for(
         request: Request, session: Session, name: str, context: dict[str, Any]
     ) -> HTMLResponse:
-        """A logged-in page: adds the inbox and notification badges to the navigation."""
+        """A logged-in page: adds the inbox and notification badges to the navigation.
+        Visiting a page reads the notifications that point to it."""
+        await notifications.mark_visited(session.user.username, request.url.path)
         known = await known_repos()
         badges = {"inbox_count": await inbox.count(session.user),
                   "unread": await notifications.unread(session.user.username),

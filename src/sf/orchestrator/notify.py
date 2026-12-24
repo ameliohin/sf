@@ -3,9 +3,11 @@
 The inbox is computed from the state, so it is always right but says nothing about what is
 *new*. A notification records that an item reached a person: the notifier diffs everyone's
 inbox against what they were already told, level-triggered like everything else, so a
-missed run loses nothing. The daily digest lists what has been waiting on each person, and
-flags what has waited past the escalation time: in solo mode there is no one else to
-escalate to (§6.7).
+missed run loses nothing. A notification is read once the person opens it, visits the
+page it points to, or the item leaves their inbox (someone else acted, the work moved on):
+the unread badge counts only what still needs looking at. The daily digest lists what has
+been waiting on each person, and flags what has waited past the escalation time: in solo
+mode there is no one else to escalate to (§6.7).
 """
 
 from __future__ import annotations
@@ -105,6 +107,29 @@ class NotificationStore:
             )
             return cur.rowcount
 
+    async def mark_visited(self, username: str, path: str) -> int:
+        """Mark read the item notifications that point to this page (query and anchor
+        aside). The digest stays: it points to the inbox, and is read when opened."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE notifications SET read_at = now() WHERE username = %s"
+                " AND read_at IS NULL AND kind = 'waiting'"
+                " AND split_part(split_part(url, '#', 1), '?', 1) = %s",
+                (username, path),
+            )
+            return cur.rowcount
+
+    async def mark_gone(self, username: str, waiting: list[str]) -> int:
+        """Mark read the item notifications whose item is no longer in the inbox
+        (`waiting`: the keys of the items that are)."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE notifications SET read_at = now() WHERE username = %s"
+                " AND read_at IS NULL AND kind = 'waiting' AND NOT (key = ANY(%s))",
+                (username, waiting),
+            )
+            return cur.rowcount
+
     async def purge(self, *, older_than: timedelta = timedelta(days=90)) -> int:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
@@ -154,13 +179,16 @@ class Notifier:
         for user in await self.users.list():
             if user.disabled:
                 continue
+            keys = []
             for item in await self.inbox.for_user(user):
                 if item.kind == "draft":  # their own unstarted drafts: nothing new
                     continue
+                keys.append(f"item:{item.key}")
                 sent += await self.store.add(
-                    user.username, f"item:{item.key}", kind="waiting",
+                    user.username, keys[-1], kind="waiting",
                     title=f"{item.ref} {item.what}", body=item.detail[:2000], url=item.url,
                 )  # fmt: skip
+            await self.store.mark_gone(user.username, keys)
         if sent:
             log.info("notified %d new inbox item(s)", sent)
         return {"notified": sent}

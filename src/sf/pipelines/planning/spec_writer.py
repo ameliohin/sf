@@ -45,6 +45,7 @@ packages: [<paths from the repo graph table>]
 ## Problem
 ## Scope
 ## Non-goals
+## Supersedes
 ## Behavior
 ## Acceptance criteria
 ### AC-1: <short title>
@@ -85,6 +86,11 @@ Rules:
   the repo graph table, that the feature changes.
 - Problem: who has the problem and why it matters, in a few sentences.
 - Scope and Non-goals: stay with what the feature asks; put tempting extras under Non-goals.
+- Supersedes: a newer feature wins over older ones. Where this feature's behaviour contradicts
+  an acceptance criterion of an earlier feature (its spec under `specs/`, or a test marked
+  `# covers: F-<n>/AC-<k>`), list it, one bullet each: `- F-16/AC-3 by AC-5: what changes`
+  (`by` names this spec's criterion that replaces it). People approve these with the spec,
+  and the plan updates the old tests. Leave the section empty if nothing is superseded.
 - Behavior: what users observe, including errors and edge cases.
 - Acceptance criteria: `### AC-<n>: <title>` numbered from AC-1, each with `Given`, `When`
   and `Then` lines. Each must be observable and testable.

@@ -9,6 +9,7 @@ from collections.abc import Collection
 from sf.markdown import is_blank
 from sf.models.common import ValidationIssue
 from sf.models.spec import Spec
+from sf.supersede import planned
 
 _GWT = {kw: re.compile(rf"\b{kw}\b", re.IGNORECASE) for kw in ("given", "when", "then")}
 
@@ -68,6 +69,8 @@ def validate_spec(
                 "spec.version",
                 f"version must go up from {previous.front.version}, got {spec.front.version}",
             )
+
+    issues += planned(spec)[1]
 
     if previous is None and spec.front.version != 1:
         add("spec.version", f"a new spec starts at version 1, got {spec.front.version}")

@@ -27,6 +27,7 @@ from sf.pipelines.planning.plan_md import PlanParseError, parse_plan, render_pla
 from sf.pipelines.planning.plan_validation import validate_plan
 from sf.pipelines.planning.spec_writer import Reply, Revision, known_replies
 from sf.repo import BaseGraph, load_repo_graph
+from sf.supersede import add_tests_to_plan, covering_files, planned
 from sf.workspace import RepoMirror
 
 log = logging.getLogger(__name__)
@@ -377,6 +378,8 @@ class Decomposer:
             graph = load_repo_graph(ws.path)
             previous = parse_plan_or_none(await mirror.show("refs/heads/main", path))
             changes = await self._changes(mirror, spec_path, spec, previous)
+            supersessions, _ = planned(spec)
+            superseded_tests = covering_files(ws.path, [s.earlier for s in supersessions])
             rev = revision.version if revision else (previous.revision + 1 if previous else 1)
             prompt = self.prompt(number, spec_path, spec, spec_text or "", graph, ws.sha,
                                  previous, max_tasks)  # fmt: skip
@@ -427,14 +430,14 @@ class Decomposer:
                 assert isinstance(result.output, PlanDraftOutput)
                 output = result.output
                 try:
-                    plan = TaskPlan(
+                    plan = add_tests_to_plan(TaskPlan(
                         feature=number,
                         title=output.title.strip(),
                         spec_version=spec.front.version,
                         spec_sha=spec_sha[:SHA_LEN],
                         revision=rev,
                         tasks=output.tasks,
-                    )
+                    ), supersessions, superseded_tests)  # fmt: skip
                 except ValidationError as exc:
                     markdown = ""
                     issues = [

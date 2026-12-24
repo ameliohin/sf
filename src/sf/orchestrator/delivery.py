@@ -50,6 +50,7 @@ from sf.pipelines.delivery.deploys import DeployTracker, EnvDeploy, ts
 from sf.pipelines.delivery.reviewer import Reviewer, render_feedback, render_review
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.repo.paths import overlap
+from sf.supersede import Supersession, breaking, gate_reasons, merge
 
 log = logging.getLogger(__name__)
 
@@ -130,12 +131,27 @@ def render_task_pr_body(task: Task, planned: PlannedTask, result: CodeResult) ->
         ran = f"`{' '.join(tests.command)}` passed in the sandbox"
     files = "\n".join(f"- `{f}`" for f in result.changed)
     tries = f"{result.attempts} attempt{'s' if result.attempts > 1 else ''}"
+    within = (
+        "within the task's allowed paths" if not result.supersedes
+        else "within the task's allowed paths, and the tests of superseded criteria"
+    )  # fmt: skip
+    superseded = "".join(
+        f"- {s.label()}: {s.why or 'see the spec'}"
+        f"{' (' + ', '.join(f'`{f}`' for f in s.files) + ')' if s.files else ''}\n"
+        for s in result.supersedes
+    )
     return (
         f"Task {task.ref}: {task.title}\n\n"
         f"> {result.summary}\n\n"
-        f"**Changed files** (all within the task's allowed paths "
+        f"**Changed files** ({within} "
         f"{', '.join(f'`{t}`' for t in planned.touches)}):\n{files}\n\n"
-        f"**Tests:** {ran}\n\n"
+        + (
+            f"**Supersedes** earlier features' acceptance criteria (a newer feature wins):\n"
+            f"{superseded}\n"
+            if superseded
+            else ""
+        )
+        + f"**Tests:** {ran}\n\n"
         "Review this change on the task's screen in the factory, not here: SF merges it "
         "when the gate passes and CI is green. Merging marks the task done and starts the "
         "tasks that depend on it.\n\n"
@@ -307,6 +323,8 @@ class DeliveryFlow:
             task = await self.tasks.update(task, cost_usd=result.cost_usd)
             await self.features.add_cost(feature, result.cost_usd)
             if result.status == "done":
+                if result.supersedes:
+                    task = await self._superseded(task, result)
                 files: dict[str, FileChange | None] = dict(result.files)
                 message = (
                     f"{result.commit_message}\n\n{result.summary}\n\n"
@@ -370,6 +388,28 @@ class DeliveryFlow:
             )  # fmt: skip
         return {"state": task.state.value, "pr": pr["number"], "commit": commit}
 
+    async def _superseded(self, task: Task, result: CodeResult) -> Task:
+        """Record the earlier criteria the change supersedes, and say so on the feature."""
+        known = {(s["earlier"], s["by"]) for s in task.data.get("supersedes") or []}
+        task = await self.tasks.update(task, data={
+            "supersedes": merge(task.data.get("supersedes") or [], result.supersedes)
+        })  # fmt: skip
+        new = [s for s in result.supersedes if (s.earlier, s.by) not in known]
+        if new:
+            lines = "\n".join(
+                f"- **{s.earlier}** by {s.by}: {s.why or 'see the spec'}"
+                f"{' (' + ', '.join(f'`{f}`' for f in s.files) + ')' if s.files else ''}"
+                for s in new
+            )
+            await self.notes.post(
+                task.repo, task.feature,
+                f"{task.key} supersedes earlier features' acceptance criteria: a newer feature "
+                f"wins, so the coder updated their tests.\n\n{lines}\n\nThe review agent "
+                "checks each one; see them on the task's screen.",
+                kind="info", task_key=task.key,
+            )  # fmt: skip
+        return task
+
     async def _not_done(self, task: Task, result: CodeResult) -> dict[str, Any]:
         if result.status == "spec_problem":
             task = await self.tasks.move(
@@ -378,8 +418,8 @@ class DeliveryFlow:
             await self.notes.post(
                 task.repo, task.feature,
                 f"The coder found a problem with the spec while working on {task.key}:\n\n"
-                f"> {result.notes}\n\nChanging the spec (a new spec version) isn't built yet. "
-                "Until then, fix the spec or plan by hand, or press **Retry** to try again.",
+                f"> {result.notes}\n\nUse **Change the spec** on the feature page to have the spec "
+                "and plan revised, or press **Retry** if the spec is right as it is.",
                 kind="question", task_key=task.key,
             )  # fmt: skip
         else:
@@ -525,6 +565,7 @@ class DeliveryFlow:
             self.item(task), head_sha=pr["head"]["sha"], feature_owner=feature.owner,
             author=None, packages=[planned.package], files=files,
             agent=self._agent_review(task, pr["head"]["sha"]),
+            human_reasons=gate_reasons(task.data, pr["head"]["sha"]),
         )  # fmt: skip
         return verdict
 
@@ -709,6 +750,8 @@ class DeliveryFlow:
             task.repo, feature=task.feature, task=planned, spec_path=spec_path,
             spec_text=spec[0] if spec else "", branch=pr["head"]["ref"], head_sha=sha,
             files=await repo.pull_files(pr["number"]),
+            supersedes=[Supersession.model_validate(s)
+                        for s in task.data.get("supersedes") or []],
         )  # fmt: skip
         if result is None:
             return {"ignored": "the branch moved on during the review"}
@@ -747,8 +790,21 @@ class DeliveryFlow:
                 "sha": sha, "verdict": result.verdict, "blocking": blocking,
                 "findings": len(result.findings), "cost_usd": float(result.cost_usd),
                 "feedback": render_feedback(result) if blocking else None,
+                "supersessions": [i.model_dump() for i in result.supersessions],
             }},
         )  # fmt: skip
+        reported = [Supersession.model_validate(s) for s in task.data.get("supersedes") or []]
+        if risky := breaking(reported, result.supersessions):
+            await self.notes.post(
+                task.repo, task.feature,
+                f"{task.key} supersedes earlier criteria in a way that can break an existing "
+                "feature, so a person must approve it before SF merges:\n\n"
+                + "\n".join(f"- **{s.earlier}** by {s.by}: {why}" for s, why in risky)
+                + "\n\nApprove it on the task's screen if that's intended, or request "
+                "changes.",
+                kind="warning", task_key=task.key,
+                marker=f"supersede-breaking:{task.repo}:{task.ref}:{sha}",
+            )  # fmt: skip
         await self.queue.enqueue(
             "pr.review", {"repo": task.repo, "number": pr["number"]},
             key=f"pr.review:{task.repo}#{pr['number']}:reviewed-{sha}",

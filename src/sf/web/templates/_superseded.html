@@ -1,0 +1,13 @@
+{# The supersessions of one or more tasks (§5.7): `sups` (each with `task` and `impact`, the
+   review's rating of the head commit, when known) and `intro`. #}
+<section class="card superseded" aria-labelledby="sup-h">
+  <h2 id="sup-h">Supersedes earlier criteria</h2>
+  <p class="muted small">A newer feature wins over older ones: {{ intro }} The review agent checks each one and rates it: a contained one is only flagged; one that can break an existing feature needs a person's approval before SF merges.</p>
+  <ul>
+    {% for s in sups %}
+    <li><strong>{{ s.earlier }}</strong> by {{ s.by }}{% if s.task %} <a href="/features/{{ feature.number }}/tasks/{{ s.task }}" class="id">{{ s.task }}</a>{% endif %}
+      {% if s.impact and s.impact.impact == "breaking" %}<span class="tag warn">can break existing features</span>{% elif s.impact %}<span class="tag">contained</span>{% elif s.open %}<span class="tag">not rated yet</span>{% endif %}{% if s.why %}: {{ s.why }}{% endif %}{% if s.files %} <span class="muted small">({% for f in s.files %}<code>{{ f }}</code>{% if not loop.last %}, {% endif %}{% endfor %})</span>{% endif %}
+      {% if s.impact and s.impact.reason %}<br><span class="muted small">Review: {{ s.impact.reason }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+</section>

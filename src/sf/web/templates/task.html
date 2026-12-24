@@ -28,6 +28,17 @@
   {% if task.data.get("merge_sha") %}<div><dt>Merged</dt><dd><code>{{ task.data.merge_sha[:10] }}</code></dd></div>{% endif %}
 </dl>
 
+{% set sups = [] %}{% set many = false %}{% set t = task %}
+{%- for s in t.data.get("supersedes") or [] -%}
+{%- set rv = t.data.get("review") or {} -%}
+{%- set rated = (rv.get("supersessions") or []) | selectattr("earlier", "equalto", s.earlier) | list if rv.get("sha") == t.data.get("head") else [] -%}
+{%- set _ = sups.append(dict(s, task=t.key if many else none, impact=rated[0] if rated else none, open=t.state.value == "in_review")) -%}
+{%- endfor -%}
+{% if sups %}
+{% set intro = "this change updates the tests of these earlier criteria, outside the task's paths where needed." %}
+{% include "_superseded.html" %}
+{% endif %}
+
 {% if may_act and splittable(task, feature) %}
 <details class="action-form" id="split">
   <summary>Split this task…</summary>

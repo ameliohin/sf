@@ -9,7 +9,7 @@ loosen its own gate.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -126,17 +126,20 @@ class Gatekeeper:
         files: list[dict[str, Any]],
         agent: AgentReview,
         always_human: bool = False,
+        human_reasons: Sequence[str] = (),
     ) -> tuple[Verdict, Policy]:
         """The code gate (§6.2 gate 3): the reviewer agent's pass on the head commit, plus
         the code gate's roles when the policy asks for a human, when the agent's findings
-        weren't resolved within the review rounds, or `always_human` (a PR a person
-        opened: no spec or plan gate came before it). The author never approves their own
-        change, unless solo mode lets them (see `_self_ok`)."""
+        weren't resolved within the review rounds, `always_human` (a PR a person
+        opened: no spec or plan gate came before it), or any of `human_reasons` (such as a
+        superseded criterion that can break an existing feature, §5.7). The author never
+        approves their own change, unless solo mode lets them (see `_self_ok`)."""
         policy, codeowners = await self.policy(item.repo)
         notes = [f"A human must review: the change {r}."
                  for r in code_review_reasons(policy.gates.code, files)]  # fmt: skip
         if always_human:
             notes.append("A human must review: a person opened this pull request.")
+        notes += [f"A human must review: {r}." for r in human_reasons]
         reqs: list[Requirement] = []
         if agent == "exhausted":
             notes.append(

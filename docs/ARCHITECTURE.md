@@ -247,6 +247,7 @@ packages: [apps/web, services/export]
 ## Problem
 ## Scope
 ## Non-goals
+## Supersedes           <!-- earlier features' ACs this one replaces (§5.7); often empty -->
 ## Behavior
 ## Acceptance criteria
 ### AC-1: Export up to 10k rows as CSV
@@ -413,6 +414,20 @@ When all tasks are delivered, SF checks each AC of the approved spec on `main`:
 4. Later: post-deploy smoke checks that the spec defines.
 
 The result is an AC table on the feature page and a note in the conversation. Every AC passed or judged: the feature is **done**. Otherwise SF starts a plan-only revision (§5.5) itself, its reason drafted from the failing ACs; the plan goes to its gate like any other, its new tasks are delivered, and the feature is verified again. It does this at most `limits.max_followup_rounds` times (2 by default) and only with money left in the feature's budget. After that the feature goes to `blocked_human` and a person decides: **Retry** verifies again (after a fix on `main`), and **Plan follow-ups** starts the same revision by hand, its reason prefilled. A retried verifier job reuses its stored result instead of running again.
+
+### 5.7 Superseded criteria
+
+A newer feature wins over older ones. When an AC of the feature being built contradicts an AC of an earlier feature (lower number), the earlier one is **superseded**. That is the point of the change, not a spec problem, so nothing stops for it. SF flags it, and asks a person only when it can break an existing feature.
+
+- **In planning.** The spec writer lists them in the spec's `## Supersedes` section, one bullet each: `- F-16/AC-3 by AC-5: the API paths now also include /health`. People approve them with the spec. Validation (`spec.supersedes`) rejects a malformed line, a feature that isn't older, or a `by` that isn't one of the spec's ACs. The decomposer then finds the tests that cover each superseded AC, by their `covers:` markers in the checkout at the spec's commit, and adds those files to the `touches` of each task that implements the replacing AC.
+- **In delivery.** For what planning missed, the coder doesn't return `spec_problem`. It updates the old test to the new behaviour, without weakening or deleting it, and adds the new AC to its marker (`# covers: F-16/AC-3, F-19/AC-5`). It then reports the supersession (`supersedes`: earlier, by, why, files). SF accepts a changed file outside the task's paths only if a reported supersession lists it **and** its version at the base commit had a `covers:` marker that names the superseded AC. Anything else goes back to the coder as before. `spec_problem` is now only for the feature's own spec.
+- **Flagged and reviewed.** The supersessions are recorded on the task (`data.supersedes`) and listed in the PR body. A note goes to the feature's conversation. The task and feature screens show a **Supersedes earlier criteria** card. The review agent is given the list and checks that each contradiction is real and that the old test now checks the new behaviour; a fake one, or a test emptied to pass, is blocking.
+- **Rated by impact.** The review agent also rates each one by what else depends on the old behaviour, after reading the code that uses it. It is **contained** when only what this feature means to change changes. It is **breaking** when it can break an existing feature or its users: other code, another feature, API or CLI clients, scripts or stored data rely on the old behaviour, or a contract is removed or changed incompatibly. When unsure, the agent says breaking.
+  - A contained one is only flagged: the code gate passes on the agent's approval as usual.
+  - A breaking one, or one the review didn't rate, adds a reason to the code gate: "A human must review: F-19/AC-5 supersedes F-16/AC-3, which can break an existing feature (…)". The code gate's roles must then approve the head commit before SF merges. A warning note says so.
+  - The card tags each one: *contained*, *can break existing features* (with the review's reason), or *not rated yet*. The rating belongs to the reviewed commit, so a new push is rated again.
+
+The earlier feature's spec isn't rewritten: its spec stays the record of what was decided then, and the newer spec's `Supersedes` section and the double marker link the two.
 
 ## 6. Approvals and risk policy
 

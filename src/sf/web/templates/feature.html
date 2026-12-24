@@ -109,6 +109,19 @@
   {% endif %}
 </section>
 
+{% set sups = [] %}{% set many = true %}
+{% for t in tasks %}
+{%- for s in t.data.get("supersedes") or [] -%}
+{%- set rv = t.data.get("review") or {} -%}
+{%- set rated = (rv.get("supersessions") or []) | selectattr("earlier", "equalto", s.earlier) | list if rv.get("sha") == t.data.get("head") else [] -%}
+{%- set _ = sups.append(dict(s, task=t.key if many else none, impact=rated[0] if rated else none, open=t.state.value == "in_review")) -%}
+{%- endfor -%}
+{% endfor %}
+{% if sups %}
+{% set intro = "these tasks updated the tests of earlier features' criteria." %}
+{% include "_superseded.html" %}
+{% endif %}
+
 {% if tasks %}
 <section>
   <h2>Tasks</h2>

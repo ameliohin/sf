@@ -23,11 +23,13 @@ from sf.agents.base import AgentBackend, AgentError, AgentRequest, ToolPolicy
 from sf.github.repo import FileChange
 from sf.models.config import AgentRole
 from sf.models.plan import PlannedTask
+from sf.models.spec import SpecParseError, parse_spec
 from sf.repo import load_repo_graph
 from sf.repo.graph import GraphError
 from sf.repo.paths import allowed
 from sf.sandbox import Sandbox
-from sf.workspace import RepoMirror, Workspace
+from sf.supersede import Supersession, check_reported
+from sf.workspace import GitError, RepoMirror, Workspace, git
 
 log = logging.getLogger(__name__)
 
@@ -76,8 +78,16 @@ Rules:
 - Follow the style and patterns of the surrounding code. No unrelated refactoring.
 - Don't run git commands that change history or the index (no commit, add, stash,
   checkout, reset): SF reads your change from the working tree and commits it.
-- If the spec itself is wrong or contradicts the code so the task can't be done as
-  written, don't work around it: return status `spec_problem` and explain in `notes`.
+- A newer feature wins over older ones. If an earlier feature's acceptance criterion
+  contradicts this spec (typically a test marked `# covers: F-<m>/AC-<k>` that fails because
+  of the new behaviour), it is superseded, not a spec problem: update that test to the new
+  behaviour (don't weaken or delete it), add this spec's criterion to its marker
+  (`# covers: F-<m>/AC-<k>, F-{feature}/AC-<n>`), and list it under `supersedes` with the
+  files you changed. Such test files may be changed even outside the globs above; nothing
+  else may. The spec's `Supersedes` section lists the ones already expected.
+- Return status `spec_problem` only if this feature's own spec is wrong: unclear,
+  contradicting itself, or impossible against the code. Explain in `notes`; don't work
+  around it. An earlier feature's criterion is never a reason to stop.
 
 Return `status` `done` when the task is implemented and its tests pass, with a short
 `summary` (what changed, for the PR description) and a one-line imperative
@@ -107,6 +117,10 @@ class CoderOutput(BaseModel):
     summary: str = Field(description="What changed and why, 2-4 sentences, for the PR")
     commit_message: str = Field(description="One imperative line under 72 characters")
     notes: str = Field(default="", description="For spec_problem/blocked: the reason")
+    supersedes: list[Supersession] = Field(
+        default_factory=list[Supersession],
+        description="Earlier features' criteria this change supersedes, with their test files",
+    )
 
 
 class TestResult(BaseModel):
@@ -135,6 +149,7 @@ class CodeResult(BaseModel):
     transcripts: list[str]
     checks: list[TestResult] = []  # the lint and format checks of the last attempt
     files: dict[str, Any] = {}  # path → FileChange | None, when status is done
+    supersedes: list[Supersession] = []  # earlier features' criteria this change replaces
 
 
 def _test_command(ws: Workspace, changed: list[str]) -> tuple[list[str] | None, str | None]:
@@ -155,6 +170,14 @@ def _check_commands(ws: Workspace, files: list[str] | None) -> list[list[str]]:
         return load_repo_graph(ws.path).check_commands(files)
     except GraphError:
         return []
+
+
+async def _base_text(ws: Workspace, path: str) -> str | None:
+    """A file's text at the commit the working copy started from; None if it was new."""
+    try:
+        return await git("show", f"{ws.sha}:{path}", cwd=ws.path)
+    except GitError:
+        return None
 
 
 def _read_change(root: Path, path: str) -> FileChange | None:
@@ -200,6 +223,11 @@ class Coder:
     ) -> CodeResult:
         async with self.mirrors[repo].checkout(ref) as ws:
             planned_cmd, _ = _test_command(ws, [f"{task.package}/x"])
+            try:
+                acs = {ac.id for ac in parse_spec(spec_text).active_acs}
+            except SpecParseError:
+                acs = set()
+            supersedes: list[Supersession] = []
             prompt = PROMPT.format(
                 key=task.key, feature=feature, sha=ws.sha[:12], kind=task.kind,
                 package=task.package, size=task.size, title=task.title,
@@ -258,7 +286,14 @@ class Coder:
                     break
 
                 changed = [f for f in await ws.changed_files() if not allowed(f, ARTIFACTS)]
-                problems = self._check(changed, task)
+                outside = [f for f in changed if not allowed(f, task.touches)]
+                before = {f: await _base_text(ws, f) for f in outside}
+                supersedes, problems = check_reported(
+                    out.supersedes, feature=feature, acs=acs, outside=outside, before=before,
+                    changed=changed,
+                )  # fmt: skip
+                if not changed:
+                    problems = ["nothing changed in the working copy"]
                 if not problems:
                     checks = await self._run_checks(ws, changed)
                     problems = [
@@ -304,20 +339,8 @@ class Coder:
                 cost_usd=cost,
                 transcripts=transcripts,
                 files=files,
+                supersedes=supersedes if status == "done" else [],
             )
-
-    @staticmethod
-    def _check(changed: list[str], task: PlannedTask) -> list[str]:
-        if not changed:
-            return ["nothing changed in the working copy"]
-        outside = [f for f in changed if not allowed(f, task.touches)]
-        if outside:
-            return [
-                f"these files are outside the task's allowed paths "
-                f"({', '.join(task.touches)}): {', '.join(outside)}. Revert them, or return "
-                "`blocked` if the task really needs them"
-            ]
-        return []
 
     async def _run_checks(self, ws: Workspace, changed: list[str]) -> list[TestResult]:
         present = [f for f in changed if (ws.path / f).is_file()]  # deleted files: nothing to lint

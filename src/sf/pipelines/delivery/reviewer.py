@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -19,6 +20,7 @@ from pydantic import BaseModel, Field
 from sf.agents.base import AgentBackend, AgentRequest, ToolPolicy
 from sf.models.config import AgentRole
 from sf.models.plan import PlannedTask
+from sf.supersede import Impact, Supersession
 from sf.workspace import RepoMirror
 
 log = logging.getLogger(__name__)
@@ -65,6 +67,11 @@ Review it as a careful senior engineer would:
   a missing or wrong marker for an AC this task implements is `blocking`.
 - Is it safe (input handling, secrets, injection) and within the task's scope?
 
+Earlier features' acceptance criteria may be superseded: a newer feature wins over older
+ones. A test of an earlier criterion (`# covers: F-<m>/AC-<k>`) updated to this spec's
+behaviour is in scope when the change reports it (see below, if any); it is not a defect
+that it lies outside the allowed paths.
+
 Each finding has a `severity`:
 - `blocking`: a real defect: a bug, an unmet acceptance criterion, a missing or meaningless
   test the task asked for, a security problem, a change outside the task's scope.
@@ -74,6 +81,29 @@ Don't invent problems: an empty list is the right answer for a good change.
 Give each finding the file `path` and the `line` in the new version of the file (a line the
 diff shows when possible; 0 if it is about the whole change). Write `body` for the coder:
 what is wrong and what to do. `summary` is 1-3 sentences on the change as a whole.
+"""
+
+
+SUPERSEDES = """
+
+The coder reports that this change supersedes these earlier criteria and updated their
+tests (files outside the task's allowed paths are allowed only for these):
+{rows}
+
+Check each one: does this spec's criterion really contradict the earlier one, and is the
+old test changed to check the new behaviour, not weakened or deleted to make it pass? Does
+its marker now name both criteria? A supersession that isn't real, or a test emptied out
+to pass, is `blocking`.
+
+Then rate each one in `supersessions` (`earlier` as listed above), by what else depends on
+the old behaviour. Read the code that uses it:
+- `contained`: the old behaviour changes only where this feature means it to, and nothing
+  else relies on it: the old test pinned a detail the new spec deliberately changes.
+- `breaking`: it can break an existing feature or its users: other code, another feature,
+  API or CLI clients, scripts or stored data rely on the old behaviour, or a contract
+  (an endpoint, a field, a flag, a format) is removed or changed incompatibly.
+When unsure, say `breaking`. A breaking one isn't a defect: a person approves it before
+SF merges. Give the `reason` in one sentence, naming what could break.
 """
 
 
@@ -87,6 +117,10 @@ class Finding(BaseModel):
 class ReviewOutput(BaseModel):
     summary: str = Field(description="1-3 sentences on the change as a whole")
     findings: list[Finding] = Field(default_factory=list[Finding])
+    supersessions: list[Impact] = Field(
+        default_factory=list[Impact],
+        description="Your rating of each superseded criterion the coder reported, if any",
+    )
 
 
 class ReviewResult(BaseModel):
@@ -97,6 +131,7 @@ class ReviewResult(BaseModel):
     inline: list[Finding]  # findings on lines the diff shows: posted as review comments
     cost_usd: Decimal
     transcript: str | None = None
+    supersessions: list[Impact] = []  # the rating of each reported supersession
 
     @property
     def blocking(self) -> list[Finding]:
@@ -154,6 +189,12 @@ def render_review(result: ReviewResult, *, marker: str) -> str:
                 f"`{f.path}`" if f.path else "general"
             )  # fmt: skip
             lines.append(f"- **{f.severity}** {where}: {f.body.strip()}")
+    if result.supersessions:
+        lines += ["", "Superseded criteria:"]
+        for i in result.supersessions:
+            lines.append(
+                f"- {i.earlier}: **{i.impact}**{': ' + i.reason.strip() if i.reason else ''}"
+            )
     if blocking:
         lines += ["", "The factory sends the blocking issues back to the coder."]
     lines += ["", marker]
@@ -194,6 +235,7 @@ class Reviewer:
         branch: str,
         head_sha: str,
         files: list[dict[str, Any]],
+        supersedes: Sequence[Supersession] = (),
     ) -> ReviewResult | None:
         """Review the branch at `head_sha`; None if the branch moved on meanwhile."""
         async with self.mirrors[repo].checkout(f"refs/heads/{branch}") as ws:
@@ -208,6 +250,11 @@ class Reviewer:
                 touches=", ".join(f"`{t}`" for t in task.touches),
                 spec_path=spec_path, spec=spec_text.strip(), diff=render_diff(files),
             )  # fmt: skip
+            if supersedes:
+                prompt += SUPERSEDES.format(rows="\n".join(
+                    f"- {s.earlier} by {s.by}: {s.why or '(no reason given)'}"
+                    f" ({', '.join(s.files) or 'no files outside the task'})" for s in supersedes
+                ))  # fmt: skip
             result = await self.agent.run(
                 AgentRequest(
                     role=AgentRole.CODE_REVIEWER,
@@ -242,4 +289,6 @@ class Reviewer:
             inline=inline,
             cost_usd=Decimal(str(result.usage.cost_usd)),
             transcript=str(result.transcript_path) if result.transcript_path else None,
-        )
+            supersessions=[i for i in out.supersessions
+                           if i.earlier.strip().upper() in {s.earlier for s in supersedes}],
+        )  # fmt: skip

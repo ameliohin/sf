@@ -92,6 +92,10 @@ $0.28 of planning and review. The feature stayed in `verifying` until the verifi
 | 4.5 | ~~Combined mode~~, reminders | ⬜ Combined mode dropped: drafting the plan before the spec is approved pays for plans that are thrown away, to save one click (ARCHITECTURE §4.2). To do: reminders when an approval waits past `remind_after` (only the daily digest exists) |
 | 4.6 | Metrics and cost reporting | 🟡 The cost ledger (3.11) records every agent run with tokens and cost. The Spending page (any signed-in user, per repo, 7/30/90 days or everything) reports totals, repeats and failed runs; by role (first runs vs repeats), by feature (planning, delivery, verification), by backend and by day; and the average cost of finished features. To do: the product metrics of §11 (lead time, approval wait, review rounds, first-pass rates) |
 
+A coder's spec problem (4.1): the feature's other tasks hold, **Change the spec** opens with
+every waiting task's problem as one reason, and the plan from the new spec starts those tasks
+again (ARCHITECTURE §4.3).
+
 **Exit:** a spec change or re-plan during delivery keeps shipped work and changes only tasks
 that aren't in flight (it waits until none is, by choice: 4.1, 4.2), and a delivered feature is
 verified against its ACs and planned follow-ups close the gaps on their own.

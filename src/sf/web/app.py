@@ -244,6 +244,23 @@ def _digest(file: Path, mtime_ns: int) -> str:
     return hashlib.sha256(file.read_bytes()).hexdigest()[:10]
 
 
+def spec_problems(tasks: list[Any]) -> str | None:
+    """The reason for one spec change that settles every problem the coder reported on
+    the tasks waiting for it (§5.5), or None when no task waits."""
+    waiting = [
+        t for t in tasks
+        if t.state == TaskState.SPEC_CHANGE_REQUESTED and t.data.get("spec_problem")
+    ]  # fmt: skip
+    if not waiting:
+        return None
+    lines = ["The coder found problems with the spec:", ""]
+    for t in waiting:
+        problem = " ".join(str(t.data["spec_problem"]).split())
+        lines.append(f"- {t.key} ({t.title}): {problem}")
+    lines += ["", "Change the spec so these tasks can be done as written."]
+    return "\n".join(lines)
+
+
 def task_retryable(task: object) -> bool:
     state = getattr(task, "state", None)
     data = getattr(task, "data", {}) or {}
@@ -757,6 +774,8 @@ def create_app(
             "followups": followups(verification)
             if verification and feature.blocked_from == S.VERIFYING
             else None,
+            # The coder's spec problems: Change the spec opens with them as its reason.
+            "spec_problems": spec_problems(feature_tasks),
         }
         return await page_for(request, session, "feature.html", context)
 

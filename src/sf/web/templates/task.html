@@ -28,6 +28,14 @@
   {% if task.data.get("merge_sha") %}<div><dt>Merged</dt><dd><code>{{ task.data.merge_sha[:10] }}</code></dd></div>{% endif %}
 </dl>
 
+{% if task.state.value == "spec_change_requested" and task.data.get("spec_problem") %}
+<section class="card spec-problem" aria-labelledby="problem-h">
+  <h2 id="problem-h">The coder found a problem with the spec</h2>
+  <div class="prose">{{ task.data.spec_problem|markdown }}</div>
+  <p class="muted small">The feature's other tasks don't start until it's settled. {% if may_act %}<a href="/features/{{ feature.number }}#spec_change">Change the spec…</a> has it filled in; once the new plan is applied, {{ task.key }} starts again. Or <strong>Retry</strong> if the spec is right as it is.{% else %}The feature's owner decides: change the spec, or retry.{% endif %}</p>
+</section>
+{% endif %}
+
 {% set sups = [] %}{% set many = false %}{% set t = task %}
 {%- for s in t.data.get("supersedes") or [] -%}
 {%- set rv = t.data.get("review") or {} -%}

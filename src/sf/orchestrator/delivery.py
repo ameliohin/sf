@@ -283,6 +283,10 @@ class DeliveryFlow:
             )
         ):
             return held
+        waiting = [t.key for t in await self.tasks.for_feature(task.repo, task.feature)
+                   if t.state == T.SPEC_CHANGE_REQUESTED]  # fmt: skip
+        if waiting:
+            return f"waits for the spec change {', '.join(waiting)} asked for"
         planned = await self._planned(task)
         held = [t.ref for t, p in locks
                 if t.repo == task.repo and overlap(p.touches, planned.touches)]  # fmt: skip
@@ -412,14 +416,20 @@ class DeliveryFlow:
 
     async def _not_done(self, task: Task, result: CodeResult) -> dict[str, Any]:
         if result.status == "spec_problem":
+            feature = await self.features.get(task.repo, task.feature)
+            sha = (feature.data.get("spec_approved") or {}).get("merge_sha") if feature else None
             task = await self.tasks.move(
-                task, T.SPEC_CHANGE_REQUESTED, data={"spec_problem": result.notes}
-            )
+                task, T.SPEC_CHANGE_REQUESTED,
+                data={"spec_problem": result.notes, "spec_problem_sha": sha},
+            )  # fmt: skip
+            quoted = "\n".join(f"> {line}" for line in result.notes.splitlines())
             await self.notes.post(
                 task.repo, task.feature,
                 f"The coder found a problem with the spec while working on {task.key}:\n\n"
-                f"> {result.notes}\n\nUse **Change the spec** on the feature page to have the spec "
-                "and plan revised, or press **Retry** if the spec is right as it is.",
+                f"{quoted}\n\nThe feature's other tasks don't start until it's settled. "
+                "**Change the spec** on the feature page has the problem filled in (with any "
+                "other task's), and once the new plan is applied the task starts again. Or press "
+                "**Retry** if the spec is right as it is.",
                 kind="question", task_key=task.key,
             )  # fmt: skip
         else:
@@ -969,7 +979,9 @@ class DeliveryFlow:
         elif task.state == T.BLOCKED_HUMAN:
             task = await self.tasks.force(task, back)
         else:
-            task = await self.tasks.move(task, T.READY)
+            task = await self.tasks.move(
+                task, T.READY, data={"spec_problem": None, "spec_problem_sha": None}
+            )
         if back == T.IN_REVIEW and (number := task.pr):
             # More rounds: the open feedback on the head commit counts as new again.
             pending = task.data.get("pending_feedback")

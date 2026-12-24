@@ -410,6 +410,6 @@ input.grow { flex: 1; }
 .list th[scope="rowgroup"], table.routes th[scope="row"] { font-size: inherit; color: var(--text); vertical-align: top; }
 
 /* Supersessions (§5.7) */
-.superseded { margin-bottom: 16px; border-left: 3px solid var(--accent); }
-.superseded h2 { font-size: 15px; margin: 0 0 6px; }
+.superseded, .spec-problem { margin-bottom: 16px; border-left: 3px solid var(--accent); }
+.superseded h2, .spec-problem h2 { font-size: 15px; margin: 0 0 6px; }
 .superseded ul { margin: 6px 0 0; padding-left: 18px; }

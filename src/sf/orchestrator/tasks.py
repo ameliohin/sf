@@ -214,13 +214,25 @@ def topological(tasks: list[PlannedTask]) -> list[PlannedTask]:
     return out
 
 
+def _spec_changed(task: Task, plan: TaskPlan) -> bool:
+    """A task waiting on a spec change, and the plan comes from a newer spec. Without the
+    spec it stopped on (stopped before this was recorded): any later plan revision."""
+    if task.state is not TaskState.SPEC_CHANGE_REQUESTED:
+        return False
+    stopped = task.data.get("spec_problem_sha")
+    if stopped:
+        return not str(stopped).startswith(plan.spec_sha)
+    return plan.revision > task.plan_revision
+
+
 class PlanApplier:
     """Make a feature's tasks match a merged plan.
 
     A later revision never resets a task's progress, and never cancels a task that is
     merged or deployed: shipped work can't be taken back by a plan (§5.5). A task whose
     dependencies are all merged starts ready, also when they were merged before this
-    revision (a follow-up task)."""
+    revision (a follow-up task). A task waiting on a spec change (`spec_change_requested`)
+    starts again once a plan made from a newer spec than the one it stopped on is applied."""
 
     def __init__(self, store: TaskStore) -> None:
         self.store = store
@@ -231,8 +243,9 @@ class PlanApplier:
         out: list[Task] = []
         for task in topological(plan.active_tasks):
             existing = known.get(task.key)
+            resumed = existing is not None and _spec_changed(existing, plan)
             if existing is not None and existing.state is not TaskState.CANCELLED:
-                state = existing.state
+                state = TaskState.READY if resumed else existing.state
             else:
                 state = TaskState.READY
             if state is TaskState.READY or state is TaskState.BLOCKED:
@@ -241,16 +254,17 @@ class PlanApplier:
             if existing is None:
                 log.info("F-%s: new task %s", feature, task.key)
             states[task.key] = state
-            out.append(
-                await self.store.record(
-                    repo,
-                    feature,
-                    task.key,
-                    title=task.title,
-                    state=state,
-                    plan_revision=plan.revision,
-                )
-            )
+            recorded = await self.store.record(
+                repo, feature, task.key, title=task.title, state=state,
+                plan_revision=plan.revision,
+            )  # fmt: skip
+            if resumed:
+                log.info("F-%s: %s resumes on the new spec", feature, task.key)
+                recorded = await self.store.update(recorded, data={
+                    "spec_problem": None, "spec_problem_sha": None,
+                    "settled_spec_problem": existing.data.get("spec_problem") if existing else None,
+                })  # fmt: skip
+            out.append(recorded)
         for task in plan.tasks:
             if task.active or task.key not in known:
                 continue

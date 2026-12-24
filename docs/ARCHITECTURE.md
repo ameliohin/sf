@@ -225,9 +225,10 @@ A task cancelled by re-planning moves to `cancelled` and its PR, if any, is clos
   - A failed deployment is reported on the task once. The task stays `merged` until a later deployment succeeds.
   - If no CD applies to the task, `merged` counts as final.
 - **spec_change_requested:**
-  - Raised by the coder agent through structured output (`{"status": "spec_problem", "reason": …}`), or by a human in the UI.
-  - The feature goes back to `spec_drafting`.
-  - Tasks the change affects are paused until the new plan is approved.
+  - Raised by the coder agent through structured output (`{"status": "spec_problem", "notes": …}`), only for the feature's own spec: an earlier feature's AC is superseded instead (§5.7). The task records the problem and the spec commit it stopped on.
+  - While any task of the feature waits here, its other ready tasks don't start: they'd build on a spec that's about to change. Tasks already in flight go on, and may report problems of their own.
+  - **Change the spec** on the feature page opens with every waiting task's problem as its reason, so one spec change settles them all. The task screen shows the problem and links there. **Retry** instead sends the task back to `ready` when the spec is right as it is.
+  - The feature goes back to `spec_drafting`. Once a plan made from the new spec is applied, each waiting task goes back to `ready` (or `blocked` behind its dependencies), unless the plan cancels it. A re-plan on the same spec leaves it waiting.
 
 ## 5. Planning flow in detail
 

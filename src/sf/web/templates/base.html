@@ -39,6 +39,9 @@
     {% for h in budget_holds or [] %}
     <p class="notice" role="status">Daily budget used up{% if multi %} in <strong>{{ h.repo }}</strong>{% endif %}: ${{ "%.2f"|format(h.spent_usd) }} of ${{ "%.2f"|format(h.limit_usd) }} today. No new drafting or coding starts there until tomorrow; work already running finishes.</p>
     {% endfor %}
+    {% if off_repos and feature is defined and feature and feature.repo in off_repos %}
+    <p class="notice" role="status">SF is off for <strong>{{ feature.repo }}</strong>: nothing runs for this feature until an admin turns it on again. What you do here is kept and acted on then.</p>
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
   </div>

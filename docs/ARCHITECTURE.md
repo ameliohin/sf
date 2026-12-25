@@ -812,6 +812,7 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 - Feature numbers come from one sequence, so `F-<n>` is unique across repos.
 - The coder limit is global (it protects the agents' quota). The repo with the fewest busy tasks starts next; between equals, the one that started a task longest ago. Path locks and dependencies stay within a repo. Daily budgets are per repo (§11).
 - Which repos: every repo the App's installation covers, re-read every 10 minutes, unless `--repo` or `SF_REPOS` names them. A repo that leaves the installation stops being polled; its features stay in the database.
+- **Turned off:** an admin can turn SF off for a repo the App covers (Admin page, `disabled_repos`). SF then stops polling it at once, runs none of its jobs (they stay queued) and doesn't check its protection; an agent already running finishes. Its features stay readable, and what people do on them is acted on once the repo is turned on again. New features can't be created in it.
 - A feature belongs to exactly one repo. Work that spans two repos is two features: a merge can't be atomic across repos, and the spec, plan and gate each assume one repo.
 - Run `sf serve` from a release or a separate checkout, never from a working copy the factory itself is changing.
 

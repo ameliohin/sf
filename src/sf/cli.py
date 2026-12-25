@@ -273,6 +273,10 @@ async def doctor_cmd(repo_name: list[str] | None) -> int:
         else:
             checks += permission_checks(app_permissions(await auth.get_app()))
             repos = _served(auth, settings.github_installation_id, repo_name, settings.repos)
+            if migrated:  # a repo an admin turned off isn't checked
+                from sf.repos import DisabledRepos
+
+                repos.disabled = DisabledRepos(pool).names
             await repos.refresh()
             if not repos():
                 checks.append(Check(status="fail", text="the installation covers no repo",

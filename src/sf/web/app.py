@@ -90,6 +90,7 @@ from sf.pipelines.planning.critic import CritiqueStore
 from sf.pipelines.planning.decomposer import PlanDraftStore
 from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
 from sf.pipelines.planning.spec_writer import SpecDraftStore
+from sf.repos import DisabledRepos
 from sf.telegram import TelegramStore
 from sf.web.review import (
     anchors,
@@ -356,12 +357,15 @@ def create_app(
     live: LiveSettings | None = None,
     runs_dir: Path | None = None,
     transcript_days: int = 90,
+    installed: Callable[[], list[str]] | None = None,
 ) -> FastAPI:
     """The factory UI. `repos` are the repos new features can be created in: the ones
-    `sf serve` serves now (a callable, since the set changes while it runs)."""
+    `sf serve` serves now (a callable, since the set changes while it runs). `installed`
+    adds the ones the App covers that an admin turned off."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     fixed = list(repos) if not callable(repos) else []
     served: Callable[[], list[str]] = repos if callable(repos) else (lambda: fixed)
+    disabled = DisabledRepos(pool)
     notifications = NotificationStore(pool)
     passkey_store = PasskeyStore(pool)
     passkeys = Passkeys(passkey_store, UserStore(pool))
@@ -438,16 +442,25 @@ def create_app(
         Visiting a page reads the notifications that point to it."""
         await notifications.mark_visited(session.user.username, request.url.path)
         known = await known_repos()
+        off = await disabled.names()
         badges = {"inbox_count": await inbox.count(session.user),
                   "unread": await notifications.unread(session.user.username),
                   "live": changes is not None, "repos": known, "multi": len(known) > 1,
                   "repo_filter": shown_repo(request, known), "path": request.url.path,
-                  "can_create": bool(served()), "budget_holds": await ledger.holds()}  # fmt: skip
+                  "can_create": any(r not in off for r in served()), "off_repos": off,
+                  "budget_holds": await ledger.holds()}  # fmt: skip
         return page(request, name, {**badges, **context})
 
     async def known_repos() -> list[str]:
-        """The repos served now, and those with features from before (§8.6)."""
-        return sorted(set(served()) | await features.repo_names())
+        """The repos served now or turned off, and those with features from before (§8.6)."""
+        return sorted(set(served()) | set(installed() if installed else [])
+                      | await features.repo_names())  # fmt: skip
+
+    async def creatable() -> list[str]:
+        """The served repos new features can go to: not one turned off (read here, so it
+        holds before `sf serve` re-reads its repos)."""
+        off = await disabled.names()
+        return [r for r in served() if r not in off]
 
     def shown_repo(request: Request, known: list[str]) -> str | None:
         """`?repo=owner/name` narrows a list to one repo; anything else shows them all."""
@@ -736,7 +749,7 @@ def create_app(
     @app.get("/features/new", response_class=HTMLResponse)
     async def new_feature_form(request: Request) -> Response:
         session = await require(request)
-        names = served()
+        names = await creatable()
         wanted = request.query_params.get("repo")
         chosen = wanted if wanted in names else (names[0] if len(names) == 1 else "")
         context = {"choices": names, "chosen": chosen, "title": "", "description": ""}
@@ -753,9 +766,9 @@ def create_app(
     ) -> Response:
         session = await require(request)
         check_csrf(request, session.csrf_token, csrf_token)
-        names = served()
+        names = await creatable()
         if not names:
-            raise HTTPException(409, "this UI isn't connected to a repository")
+            raise HTTPException(409, "this UI isn't connected to a repository SF is on for")
         if not repo and len(names) == 1:
             repo = names[0]
         error = ("Give the feature a title." if not title.strip() else
@@ -1425,8 +1438,11 @@ def create_app(
         session = await require(request)
         require_admin(session)
         protections = await statuses.all()
+        known, off = await known_repos(), await disabled.all()
+        installed_now = set(served()) | set(installed() if installed else [])
         context = {
-            "protections": [(r, protections.get(r)) for r in await known_repos()],
+            "repo_switches": [(r, off.get(r), r in installed_now) for r in known],
+            "protections": [(r, protections.get(r)) for r in known if r not in off],
             "foreign": await foreign.recent(),
             "merges": await merges.recent(),
             "users": await users.list(),
@@ -1535,6 +1551,26 @@ def create_app(
         log.info("settings version %s restored by %s as %s", version,
                  session.user.username, saved)  # fmt: skip
         return RedirectResponse(settings_url(scope, f"saved={saved}"), status_code=303)
+
+    @app.post("/admin/repos/switch")
+    async def switch_repo(
+        request: Request,
+        repo: Annotated[str, Form()] = "",
+        on: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        """An admin turns SF off for a repo (no polling, its jobs wait) or on again."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        require_admin(session)
+        if repo not in await known_repos():
+            raise HTTPException(404, "no such repo")
+        if on == "1":
+            if await disabled.enable(repo):
+                log.warning("SF turned on for %s by %s", repo, session.user.username)
+        elif await disabled.disable(repo, by=session.user.username):
+            log.warning("SF turned off for %s by %s", repo, session.user.username)
+        return RedirectResponse("/admin#repos-h", status_code=303)
 
     @app.post("/admin/foreign/{sha}/acknowledge")
     async def acknowledge(

@@ -108,6 +108,8 @@ class JobQueue:
                 " WHERE id = ("
                 f"   SELECT id FROM jobs WHERE ({_RECLAIMABLE})"
                 "    AND (%(kinds)s::text[] IS NULL OR kind = ANY(%(kinds)s::text[]))"
+                # A repo SF is off for: its jobs wait until it is on again.
+                "    AND coalesce(payload->>'repo', '') <> ALL(SELECT repo FROM disabled_repos)"
                 "   ORDER BY priority DESC, run_after, id"
                 "   FOR UPDATE SKIP LOCKED LIMIT 1"
                 " ) RETURNING *",

@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from sf.db import Pool
+from sf.gate.watch import Protected, StatusStore
 from sf.jobs.queue import JobQueue
 from sf.models.plan import PlannedTask, TaskKind, TaskPlan, TaskSize
 from sf.orchestrator.delivery import DeliveryFlow, TaskRunStore
@@ -18,7 +19,7 @@ from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.pulls import PullStore
 from sf.orchestrator.tasks import TaskState, TaskStore
-from sf.repos import Repos, parse_repos, supervise
+from sf.repos import DisabledRepos, Repos, parse_repos, supervise
 from sf.web import create_app
 from tests.db_fixtures import new_feature
 from tests.test_feature_actions import act, as_user, put
@@ -170,6 +171,102 @@ async def test_a_busy_repo_doesnt_starve_another(pool: Pool) -> None:
         )
     second = await flow.schedule(act("task.schedule", 0, repo=A))
     assert second == {"started": ["F-3/T1"], "waiting": {"F-2/T1": LIMIT}}
+
+
+# ---- turned off -------------------------------------------------------------------------
+
+
+async def test_a_repo_turned_off_isnt_served_and_its_poller_stops_at_once() -> None:
+    off: set[str] = set()
+
+    async def lister() -> list[str]:
+        return [A, B]
+
+    async def disabled() -> set[str]:
+        return set(off)
+
+    repos = Repos(lister=lister, disabled=disabled)
+    assert await repos.refresh() == ([A, B], [])
+    off.add(A)
+    assert await repos.refresh() == ([], [A])
+    assert repos() == [B] and repos.installed() == [A, B]
+    fixed = Repos(fixed=[A, B], disabled=disabled)
+    await fixed.refresh()
+    assert fixed() == [B] and fixed.installed() == [A, B]
+
+    running: set[str] = set()
+
+    async def run(repo: str) -> None:
+        running.add(repo)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            running.discard(repo)
+
+    off.clear()
+    stop, wake = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(supervise(repos, run, stop, every_s=60, grace_s=0.01, wake=wake))
+    await asyncio.sleep(0.05)
+    assert running == {A, B}
+    off.add(B)
+    wake.set()  # no waiting for the next refresh
+    await asyncio.sleep(0.05)
+    assert running == {A} and not wake.is_set()
+    stop.set()
+    await asyncio.wait_for(task, 1)
+
+
+async def test_jobs_of_a_repo_turned_off_wait_until_it_is_on(pool: Pool) -> None:
+    queue, switches = JobQueue(pool), DisabledRepos(pool)
+    await queue.enqueue("task.schedule", {"repo": A}, key="a")
+    await queue.enqueue("digest.daily", {"day": "x"}, key="d")  # no repo: never held
+    await StatusStore(pool).save(A, Protected(mode="ruleset", problems=["no sf/gate"]))
+    assert await switches.disable(A, by="alexander")
+    assert await StatusStore(pool).all() == {}  # nothing left to fix in a repo SF is off for
+    assert not await switches.disable(A, by="alexander")  # off already
+    assert await switches.names() == {A}
+    first = await queue.claim("w")
+    assert first is not None and first.kind == "digest.daily"
+    assert await queue.claim("w") is None
+    assert await switches.enable(A) and not await switches.enable(A)
+    held = await queue.claim("w")
+    assert held is not None and held.payload == {"repo": A}
+
+
+async def test_an_admin_turns_a_repo_off_and_on(pool: Pool) -> None:
+    app = create_app(pool, repos=[A, B], installed=lambda: [A, B])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://testserver") as client:  # fmt: skip
+        csrf = await as_user(pool, client, "alexander", admin=True)
+        await new_feature(pool, 1, "In alpha", repo=A)
+        page = (await client.get("/admin")).text
+        assert 'id="repos-h"' in page and page.count("Turn off") == 2
+        switched = await client.post("/admin/repos/switch",
+                                     data={"csrf_token": csrf, "repo": A})  # fmt: skip
+        assert switched.status_code == 303
+        off = await DisabledRepos(pool).all()
+        assert off[A].disabled_by == "alexander"
+        page = (await client.get("/admin")).text
+        assert "Turn on" in page and "by alexander" in page
+        assert "SF is off for" in (await client.get("/features/1")).text
+        form = (await client.get("/features/new")).text
+        assert "<select" not in form and f'value="{B}"' in form and f'value="{A}"' not in form
+        refused = await client.post("/features", data={"csrf_token": csrf, "title": "X",
+                                                        "repo": A})  # fmt: skip
+        assert refused.status_code == 400
+        unknown = await client.post("/admin/repos/switch",
+                                    data={"csrf_token": csrf, "repo": "o/elsewhere"})  # fmt: skip
+        assert unknown.status_code == 404
+        await client.post("/admin/repos/switch", data={"csrf_token": csrf, "repo": A, "on": "1"})
+        assert await DisabledRepos(pool).names() == set()
+        assert "SF is off for" not in (await client.get("/features/1")).text
+
+
+async def test_only_an_admin_turns_a_repo_off(pool: Pool) -> None:
+    async with ui(pool, [A]) as client:
+        csrf = await as_user(pool, client, "dana")
+        denied = await client.post("/admin/repos/switch", data={"csrf_token": csrf, "repo": A})
+        assert denied.status_code == 403 and await DisabledRepos(pool).names() == set()
 
 
 # ---- the UI -----------------------------------------------------------------------------

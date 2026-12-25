@@ -68,7 +68,7 @@ from sf.pipelines.delivery.verifier import VerificationStore, Verifier
 from sf.pipelines.planning.critic import Critic, CritiqueStore
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
-from sf.repos import Repos, supervise
+from sf.repos import DisabledRepos, Repos, supervise
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
 from sf.telegram import Bot, Telegram, TelegramStore, read_token
@@ -183,6 +183,7 @@ async def serve(
     event_log = PgEventLog(pool)
     states = PgPollStateStore(pool)
     queue = JobQueue(pool)
+    repos.disabled = DisabledRepos(pool).names
     await repos.refresh()  # a GitHub error here fails `sf serve` at once
     if not repos():
         log.warning("the App's installation covers no repo yet: waiting for one")
@@ -353,6 +354,7 @@ async def serve(
 
         handlers["telegram.test"] = telegram_test
     changes = Changes()
+    switched = asyncio.Event()  # a repo turned off or on: re-read the served repos now
 
     async def rescheduled(before: Snapshot, now: Snapshot) -> None:
         """A higher coder limit starts waiting tasks now, not at the next event."""
@@ -362,7 +364,8 @@ async def serve(
                                     key=f"task.schedule:{repo}:settings-{now.version}")  # fmt: skip
 
     tasks = [
-        asyncio.create_task(supervise(repos, poll_repo, stop), name="repos"),
+        asyncio.create_task(supervise(repos, poll_repo, stop, wake=switched), name="repos"),
+        asyncio.create_task(wake_on_switch(changes, switched, stop), name="switches"),
         asyncio.create_task(
             run_reconciler(
                 features,
@@ -418,6 +421,7 @@ async def web(
         changes = Changes()
         helper = asyncio.create_task(listen(settings.database_url, changes, stop), name="web-live")
     app = create_app(pool, repos=repos, secure_cookies=settings.web_secure_cookies,
+                     installed=repos.installed if isinstance(repos, Repos) else None,
                      session_ttl=ttl, changes=changes,
                      public_url=settings.web_public_url,
                      live=live or live_settings(settings, pool),
@@ -449,6 +453,17 @@ class ReminderTimes:
         times = Times(remind_after=r.remind_after, escalate_after=r.escalate_after)
         self._cache[repo] = (time.monotonic(), times)
         return times
+
+
+async def wake_on_switch(changes: Changes, wake: asyncio.Event, stop: asyncio.Event) -> None:
+    """An admin turned a repo off or on: the supervisor re-reads the repos at once."""
+    async with changes.subscribe() as updates:
+        while not stop.is_set():
+            table = await updates.get()
+            if table == "":
+                return
+            if table == "disabled_repos":
+                wake.set()
 
 
 async def notify_on_changes(changes: Changes, queue: JobQueue, stop: asyncio.Event) -> None:

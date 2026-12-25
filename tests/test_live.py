@@ -61,6 +61,11 @@ async def test_database_changes_reach_the_hub(pool: Pool, database_url: str) -> 
         assert seen == {"features"}
         await NoteStore(pool).say(REPO, 100, "hello", author="alexander")
         assert await asyncio.wait_for(updates.get(), timeout=5) == "notes"
+        # An update that changes nothing (a page marking its notifications read) is no
+        # change: else every open page reloads, marks again, and wakes the others.
+        assert await NotificationStore(pool).mark_visited("alexander", "/features/100") == 0
+        await NoteStore(pool).say(REPO, 100, "again", author="alexander")
+        assert await asyncio.wait_for(updates.get(), timeout=5) == "notes"
         stop.set()
         await asyncio.wait_for(listener, timeout=5)
         assert hub.closed and await updates.get() == ""

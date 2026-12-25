@@ -8,6 +8,35 @@
   var timer = null;
   var pending = false;
 
+  // Sections you opened or closed on this page stay that way when it reloads in place.
+  // Keyed by the section's id, else its summary text without numbers (counts change).
+  var toggled = {};
+  var toggledPath = location.pathname;
+
+  function key(details) {
+    if (details.id) return "#" + details.id;
+    var summary = details.querySelector(":scope > summary");
+    return summary ? summary.textContent.replace(/[0-9]+/g, "").replace(/\s+/g, " ").trim() : null;
+  }
+
+  document.addEventListener("click", function (event) {
+    var summary = event.target.closest && event.target.closest("summary");
+    var details = summary && summary.parentElement;
+    if (!details || details.tagName !== "DETAILS" || !document.getElementById("main").contains(details)) return;
+    if (toggledPath !== location.pathname) { toggled = {}; toggledPath = location.pathname; }
+    var k = key(details);
+    if (k) toggled[k] = !details.open;  // the click hasn't toggled it yet
+  });
+
+  function restore() {
+    if (toggledPath !== location.pathname) { toggled = {}; toggledPath = location.pathname; return; }
+    var all = document.querySelectorAll("#main details");
+    for (var i = 0; i < all.length; i++) {
+      var k = key(all[i]);
+      if (k && Object.prototype.hasOwnProperty.call(toggled, k)) all[i].open = toggled[k];
+    }
+  }
+
   function busy() {
     var active = document.activeElement;
     if (active && active.matches("textarea, select, input:not([type=hidden]):not([type=submit])")) {
@@ -53,7 +82,8 @@
     }
     // Header (badges) and content, without touching history or scroll position.
     window.htmx.ajax("GET", location.pathname + location.search,
-                     { target: "#page", select: "#page", swap: "outerHTML show:none" });
+                     { target: "#page", select: "#page", swap: "outerHTML show:none" })
+      .then(restore);
   }
 
   var source = new EventSource(url);

@@ -6,3 +6,13 @@
 # sf/gate and CI, and `sf doctor` checks it. `unprotected`: for a private repo on GitHub
 # Free, which can't enforce rulesets; SF then detects foreign commits on main instead.
 main_protection: ruleset
+
+# Where smoke checks reach each deploy environment (ARCHITECTURE.md §5.6), by its GitHub
+# environment name. Left out, an environment is reached at the URL its deployment reports
+# to GitHub. `${SF_SMOKE_…}` in a header is read from the factory's environment.
+# environments:
+#   staging:
+#     url: https://staging.example.com
+#     headers: {Authorization: "Bearer ${SF_SMOKE_STAGING_TOKEN}"}
+#   production:
+#     smoke: false                  # no smoke checks here

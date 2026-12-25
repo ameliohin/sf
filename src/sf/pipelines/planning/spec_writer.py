@@ -53,6 +53,7 @@ Given …
 When …
 Then …
 ## Contracts
+## Smoke checks
 ## Affected packages
 ## Risks and rollout
 ## Open questions
@@ -96,6 +97,20 @@ Rules:
   and `Then` lines. Each must be observable and testable.
 - Contracts: the exact shapes later tasks implement: CLI flags and output, HTTP routes with
   request and response bodies, function signatures, schemas.
+- Smoke checks: HTTP requests SF sends to each environment the feature deploys to, once it
+  is deployed, to see the change live. Write them only when the feature changes what a
+  deployed service answers (a package with deploy targets in the repo graph table);
+  otherwise leave the section empty. One fenced YAML list, a few checks at most:
+  ```yaml
+  - id: SC-1
+    title: <what it shows>
+    request: GET /path           # method and path only: SF knows each environment's address
+    expect:
+      status: 200
+      json: {{field: value}}      # optional: these fields with these values
+      contains: <text>           # optional: text in the body
+  ```
+  Prefer GET. A request that writes data must name test environments in `envs: [staging]`.
 - Affected packages: one bullet per package, saying what changes in it.
 - Risks and rollout: compatibility, migrations, flags, and every assumption you made.
 - Open questions: leave the section empty. Where the request is unclear, choose the simplest

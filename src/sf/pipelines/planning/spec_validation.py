@@ -8,6 +8,8 @@ from collections.abc import Collection
 
 from sf.markdown import is_blank
 from sf.models.common import ValidationIssue
+from sf.models.smoke import SECTION as SMOKE_SECTION
+from sf.models.smoke import parse_smoke
 from sf.models.spec import Spec
 from sf.supersede import planned
 
@@ -71,6 +73,7 @@ def validate_spec(
             )
 
     issues += planned(spec)[1]
+    issues += parse_smoke(spec.sections.get(SMOKE_SECTION))[1]
 
     if previous is None and spec.front.version != 1:
         add("spec.version", f"a new spec starts at version 1, got {spec.front.version}")

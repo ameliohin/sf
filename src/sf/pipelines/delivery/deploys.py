@@ -36,6 +36,7 @@ class EnvDeploy(BaseModel):
     deployment: int | None = None  # the deployment the state comes from
     sha: str | None = None
     url: str | None = None  # the environment's URL, else the deployment's log
+    env_url: str | None = None  # the environment's URL alone: where smoke checks go
 
     def link(self, env: str) -> str:
         return f"[{env}]({self.url})" if self.url else f"`{env}`"
@@ -57,7 +58,9 @@ async def env_status(repo: Repo, env: str, merge_sha: str, merged_at: datetime) 
         statuses = await repo.deployment_statuses(dep["id"])  # newest first
         url = next((s.get("environment_url") or s.get("log_url") for s in statuses
                     if s.get("environment_url") or s.get("log_url")), None)  # fmt: skip
-        found = EnvDeploy(deployment=dep["id"], sha=dep["sha"], url=url)
+        env_url = next((s["environment_url"] for s in statuses if s.get("environment_url")),
+                       None)  # fmt: skip
+        found = EnvDeploy(deployment=dep["id"], sha=dep["sha"], url=url, env_url=env_url)
         if any(s["state"] == "success" for s in statuses):
             return found.model_copy(update={"state": "success"})
         latest = statuses[0]["state"] if statuses else "pending"

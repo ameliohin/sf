@@ -62,6 +62,10 @@ Check:
 - `## Supersedes` lists every earlier feature's criterion this spec contradicts (look at
   `specs/` for earlier specs), and nothing else.
 - Risk and packages in the front matter match what the change touches.
+- `## Smoke checks`, if any: each request is safe to send to a live environment (reads, or
+  writes limited by `envs` to a test environment), checks something this feature makes
+  visible once deployed, and expects what the spec's contracts say. A feature that changes
+  a deployed service's behaviour and has none may deserve one (a suggestion).
 """
 )
 

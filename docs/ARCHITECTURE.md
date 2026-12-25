@@ -255,6 +255,7 @@ packages: [apps/web, services/export]
 Given … When … Then …
 ### AC-2: …
 ## Contracts            <!-- API, events, DB schema; exact shapes -->
+## Smoke checks         <!-- optional: HTTP checks SF sends once deployed (§5.6) -->
 ## Affected packages    <!-- generated from the impact map -->
 ## Risks and rollout    <!-- flags, migrations, backward compatibility -->
 ## Open questions       <!-- must be empty before approval -->
@@ -414,9 +415,19 @@ When all tasks are delivered, SF checks each AC of the approved spec on `main`:
 1. **Find its tests.** Tests name the ACs they check in a marker comment on the line above the test function: `# covers: F-14/AC-2` (several: `# covers: F-14/AC-1, F-14/AC-3`). The coder is told to write them, and the reviewer treats a missing marker for an AC the task implements as blocking. A marker belongs to the next test function within a few lines, else to the function around it, else to its whole file.
 2. **Run them.** SF runs an AC's tests in the sandbox at `main` (`uv run pytest <node IDs>`). All green: the AC **passed**. Any red: it **failed**. CI can't be asked instead: it reports jobs, not single tests.
 3. **Judge the rest.** The ACs no test covers go to the verifier agent (read only), which reads the code and says for each whether it's met, with evidence. Met: **judged**. Otherwise: **not met**. A judged AC counts as met, but the report says no test backs it.
-4. Later: post-deploy smoke checks that the spec defines.
+4. **Smoke checks.** When the feature changes what a deployed service answers, its spec can hold a `## Smoke checks` section: one fenced YAML list, approved with the spec and checked by validation (`spec.smoke`) and the spec critic.
 
-The result is an AC table on the feature page and a note in the conversation. Every AC passed or judged: the feature is **done**. Otherwise SF starts a plan-only revision (§5.5) itself, its reason drafted from the failing ACs; the plan goes to its gate like any other, its new tasks are delivered, and the feature is verified again. It does this at most `limits.max_followup_rounds` times (2 by default) and only with money left in the feature's budget. After that the feature goes to `blocked_human` and a person decides: **Retry** verifies again (after a fix on `main`), and **Plan follow-ups** starts the same revision by hand, its reason prefilled. A retried verifier job reuses its stored result instead of running again.
+   ```yaml
+   - id: SC-1
+     title: DB status answers
+     request: GET /db/status      # a method and a path, never an address
+     expect: {status: 200, json: {db: ok}}   # json: these fields with these values; contains: text
+     envs: [staging]              # optional: only there
+   ```
+
+   SF sends each check itself (no agent, no sandbox, no cost) to every environment the feature's tasks deployed to, as GitHub reports them. The address comes from `environments.<name>.url` in `.factory/config.yaml`, else from the URL the deployment reported. A header may read `${SF_SMOKE_…}` from the factory's environment, so a token stays out of the repo; `smoke: false` keeps SF away from an environment. A check that fails is tried again twice, 10 s apart, since a deploy may still be warming up; redirects aren't followed. A failed check fails the verification like an AC that isn't met. A check that can't run (no address, a missing variable, smoke off, an environment the feature didn't deploy to) is **skipped** and shown, but doesn't fail it.
+
+The result is an AC table, with the smoke checks under it, on the feature page and a note in the conversation. Every AC passed or judged and no smoke check failed: the feature is **done**. Otherwise SF starts a plan-only revision (§5.5) itself, its reason drafted from the failing ACs; the plan goes to its gate like any other, its new tasks are delivered, and the feature is verified again. It does this at most `limits.max_followup_rounds` times (2 by default) and only with money left in the feature's budget. After that the feature goes to `blocked_human` and a person decides: **Retry** verifies again (after a fix on `main`), and **Plan follow-ups** starts the same revision by hand, its reason prefilled. A retried verifier job reuses its stored result instead of running again.
 
 ### 5.7 Superseded criteria
 
@@ -647,6 +658,17 @@ GitHub enforces rulesets on private repos only on paid plans (Pro, Team or Enter
 ```yaml
 # .factory/config.yaml
 main_protection: unprotected      # ruleset (default) | unprotected
+```
+
+The same file says where smoke checks (§5.6) reach each deploy environment:
+
+```yaml
+environments:
+  staging:
+    url: https://staging.example.com          # else the URL the deployment reports
+    headers: {Authorization: "Bearer ${SF_SMOKE_STAGING_TOKEN}"}
+  production:
+    smoke: false
 ```
 
 - `sf doctor` then accepts a missing or unenforced ruleset. It reports the repo as unprotected, and every review screen shows that too.
@@ -899,7 +921,7 @@ How the factory settings work:
 - **Pins:** `SF_WORKERS`, `SF_MAX_PARALLEL_TASKS`, `SF_DIGEST_HOUR` (and `sf serve --workers`) pin their value: the page shows it read-only, useful for Phase 6 cells.
 - **First version:** seeded from the older variables (`SF_AGENTS`, `SF_AGENT_FALLBACK`, `SF_*_MODEL`, the per-run budgets) or the defaults; after that those variables are ignored, with a warning in the log.
 - **Spending by model:** the ledger records the model each run actually used: the version Claude reports (an alias resolved, e.g. `opus` → `claude-opus-5-5`), else the one asked for (Codex). The Spending page compares models by role (cost per first run, repeats, failures).
-- The repo's `.factory/config.yaml` keeps only `main_protection`; an old `agents:` key there is ignored.
+- The repo's `.factory/config.yaml` keeps only `main_protection` and the `environments` smoke checks reach (§5.6); an old `agents:` key there is ignored.
 
 ### 9.2 Roles
 
@@ -997,7 +1019,7 @@ sf/
 
 ```
 .factory/
-├─ config.yaml        # main_protection (agent routing: factory settings, §9.1)
+├─ config.yaml        # main_protection, environments for smoke checks (agent routing: factory settings, §9.1)
 ├─ policy.yaml        # planning mode, roles, owners, gates, risk, limits
 ├─ cd.md              # CD conventions for pipeline tasks
 └─ prompts/           # optional prompt additions per role

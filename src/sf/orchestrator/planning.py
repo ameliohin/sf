@@ -25,8 +25,10 @@ from sf.agents.ledger import Ledger
 from sf.gate.evaluator import Verdict
 from sf.gate.keeper import Gatekeeper
 from sf.gate.store import Item, ThreadStore, content_hash
+from sf.gate.watch import CONFIG_PATH
 from sf.github.repo import Repo
 from sf.jobs.queue import Job, JobQueue
+from sf.models.config import FactoryConfig
 from sf.orchestrator.feature import (
     TERMINAL,
     Feature,
@@ -36,6 +38,8 @@ from sf.orchestrator.feature import (
 )
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.tasks import BUSY, DONE, PlanApplier, Task, TaskState, TaskStore
+from sf.pipelines.delivery.deploys import EnvDeploy
+from sf.pipelines.delivery.smoke import SmokeTarget, targets
 from sf.pipelines.delivery.verifier import Verifier, followups, render_report
 from sf.pipelines.planning.critic import Critic, Critique, CritiqueStore
 from sf.pipelines.planning.decomposer import Decomposer, LiveTask, PlanDraft, PlanDraftStore
@@ -456,7 +460,7 @@ class PlanningFlow:
                 raise LookupError(f"F-{feature.number}: {spec_path} is not on main")
             v = await self.verifier.verify(
                 job.id, feature.repo, feature=feature.number, spec_path=spec_path,
-                spec_text=found[0],
+                spec_text=found[0], smoke_targets=await self._smoke_targets(feature),
             )  # fmt: skip
             feature = await self.store.add_cost(feature, v.cost_usd)
 
@@ -481,7 +485,7 @@ class PlanningFlow:
             )  # fmt: skip
             feature = await self.store.transition(
                 feature, S.DECOMPOSING,
-                reason="verification: " + ", ".join(r.id for r in v.failing)
+                reason="verification: " + ", ".join(v.failing_ids())
                 + " not met; planning follow-ups",
                 data={"verification": info, "followup_rounds": rounds, "revision": None,
                       "replan": {"by": None, "reason": followups(v), "auto": True}},
@@ -501,8 +505,9 @@ class PlanningFlow:
             feature = await self.store.transition(
                 feature, S.BLOCKED_HUMAN,
                 reason="verification: " + ", ".join(
-                    f"{r.id} {'tests fail' if r.status == 'failed' else 'not met'}"
-                    for r in v.failing
+                    [f"{r.id} {'tests fail' if r.status == 'failed' else 'not met'}"
+                     for r in v.failing]
+                    + [f"smoke check {s.id} fails in {s.env}" for s in v.failing_smoke]
                 ),
                 data={"blocked_from": S.VERIFYING.value, "verification": info},
             )  # fmt: skip
@@ -1136,6 +1141,25 @@ class PlanningFlow:
             return None
         policy = await self.policy(repo)
         return await self.ledger.over_daily_budget(repo, policy.limits.budget_usd_per_day)
+
+    async def _smoke_targets(self, feature: Feature) -> list[SmokeTarget]:
+        """The environments the feature's tasks deployed to, and how smoke checks reach
+        each: the repo's `.factory/config.yaml`, else the deployment's URL."""
+        if self.tasks is None or self.repos is None:
+            return []
+        deploys = [
+            {env: EnvDeploy.model_validate(d) for env, d in t.data.get("deploy", {}).items()}
+            for t in await self.tasks.for_feature(feature.repo, feature.number)
+            if t.state != TaskState.CANCELLED
+        ]
+        if not any(deploys):
+            return []
+        found = await self.repos(feature.repo).file(CONFIG_PATH, "main")
+        try:
+            config = FactoryConfig.from_yaml(found[0]) if found else None
+        except Exception as exc:  # broken YAML or settings: say so on each environment
+            return targets(deploys, None, config_error=str(exc).splitlines()[0][:200])
+        return targets(deploys, config)
 
     async def _auto_followups(self, feature: Feature) -> str | None:
         """Whether a failed verification plans follow-ups by itself: how many rounds it

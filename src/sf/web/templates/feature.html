@@ -90,6 +90,25 @@
       {% endfor %}
     </tbody>
   </table>
+  {% if verification.smoke %}
+  <h3>Smoke checks</h3>
+  <p class="muted small">The spec's HTTP checks, sent by SF to each environment the feature deployed to. A skipped check couldn't run there and doesn't fail the feature.</p>
+  <table class="list">
+    <thead><tr><th>Check</th><th>Environment</th><th>Result</th><th>Request and answer</th></tr></thead>
+    <tbody>
+      {% for s in verification.smoke %}
+      <tr>
+        <td><strong>{{ s.id }}</strong> {{ s.title }}</td>
+        <td>{{ s.env }}</td>
+        <td>{% if s.status == "passed" %}<span class="state state-done">passed</span>{% elif s.status == "failed" %}<span class="state state-blocked_human">failed</span>{% else %}<span class="state">skipped</span>{% endif %}</td>
+        <td><code>{{ s.request }}</code>{% if s.url %} <span class="muted small">{{ s.url }}</span>{% endif %}{% if s.code %} → <strong>{{ s.code }}</strong>{% endif %}{% if s.ms is not none %} <span class="muted small">{{ s.ms }} ms</span>{% endif %}{% if s.attempts > 1 %} <span class="muted small">after {{ s.attempts }} tries</span>{% endif %}
+          {% if s.detail %}<br><span class="small">{{ s.detail }}</span>{% endif %}
+          {% if s.body %}<details><summary class="small">Answer</summary><pre class="small">{{ s.body }}</pre></details>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
 </section>
 {% endif %}
 

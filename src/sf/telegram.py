@@ -346,10 +346,14 @@ class Telegram:
                 "new one on your account page in the factory.",
             )
             return
+        log.info(
+            "Telegram: a message without a code (%s)", "/start" if text == "/start" else "text"
+        )
         await self._reply(
             chat_id,
-            "To get your factory notifications here, open your account "
-            "page in the factory and press Connect Telegram.",
+            "I need your code to know who you are. On your account page in the factory, "
+            "press Connect Telegram, then send me the message it shows "
+            "(<code>/start</code> and the code), or paste just the code.",
         )
 
     async def _reply(self, chat_id: int, text: str) -> None:

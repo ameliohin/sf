@@ -1,0 +1,22 @@
+{# Agent runs for a feature, task, spec or plan (5.3). Needs `runs`; `runs_title` optional. #}
+{% if runs %}
+<details class="card runs" id="runs"{% if runs|selectattr("running")|list %} open{% endif %}>
+  <summary><h2>{{ runs_title or "Agent runs" }} ({{ runs|length }})</h2></summary>
+  <table class="list">
+    <thead><tr><th scope="col">When</th><th scope="col">Agent</th>{% if show_task %}<th scope="col">Task</th>{% endif %}<th scope="col">Backend · model</th><th scope="col">Result</th><th scope="col" class="num">Cost</th><th scope="col" class="num">Time</th></tr></thead>
+    <tbody>
+      {% for r in runs %}
+      <tr>
+        <td>{% if r.url %}<a href="{{ r.url }}">{{ r.at|when }}</a>{% else %}{{ r.at|when }}{% endif %}</td>
+        <td>{{ r.label }}</td>
+        {% if show_task %}<td>{% if r.task %}<a href="/features/{{ r.feature }}/tasks/{{ r.task }}">{{ r.task }}</a>{% endif %}</td>{% endif %}
+        <td class="small">{{ r.backend }}{% if r.model %} · {{ r.model }}{% endif %}</td>
+        <td>{% if r.running %}<span class="tag run-live">running</span>{% elif r.ok %}<span class="tag run-ok">ok</span>{% else %}<span class="tag warn" title="{{ r.error or '' }}">failed</span>{% endif %}</td>
+        <td class="num">{% if not r.running %}${{ "%.2f"|format(r.cost_usd) }}{% endif %}</td>
+        <td class="num">{% if not r.running %}{{ duration(r.duration_s) }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</details>
+{% endif %}

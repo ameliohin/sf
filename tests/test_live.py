@@ -79,22 +79,22 @@ async def setup(pool: Pool) -> tuple[Notifier, NotificationStore, UserStore]:
 async def test_new_inbox_items_notify_once(pool: Pool) -> None:
     notifier, store, _ = await setup(pool)
     await new_feature(pool, 2, started=False)  # a draft: nothing new for anyone
-    assert await notifier.scan() == {"notified": 0}
+    assert (await notifier.scan())["notified"] == 0
     feature = await put(pool, await new_feature(pool, 3), S.NEEDS_INFO)
     await NoteStore(pool).post(REPO, 3, "Which tags?", kind="question")
-    assert await notifier.scan() == {"notified": 1}
-    assert await notifier.scan() == {"notified": 0}  # already told
+    assert (await notifier.scan())["notified"] == 1
+    assert (await notifier.scan())["notified"] == 0  # already told
     [n] = await store.recent("alexander")
     assert n.title == "F-3 The factory has questions" and n.url == "/features/3"
     assert n.body == "Which tags?" and await store.unread("alexander") == 1
 
     # It leaves the inbox: read, nothing to look at. It comes back: that is news again.
     await put(pool, feature, S.SPEC_DRAFTING)
-    assert await notifier.scan() == {"notified": 0}
+    assert (await notifier.scan())["notified"] == 0
     assert await store.unread("alexander") == 0
     await asyncio.sleep(0.01)
     await put(pool, feature, S.NEEDS_INFO)
-    assert await notifier.scan() == {"notified": 1}
+    assert (await notifier.scan())["notified"] == 1
     assert await store.mark_read("alexander") == 1 and await store.unread("alexander") == 0
 
 
@@ -117,7 +117,7 @@ async def test_the_daily_digest(pool: Pool) -> None:
     await users.create("dana", PASSWORD)  # nothing waits on dana: no digest
     await put(pool, await new_feature(pool, 3), S.NEEDS_INFO)
     assert await notifier.digest(job("digest.daily", day="2026-12-23")) == {
-        "day": "2026-12-23", "digests": 1}  # fmt: skip
+        "day": "2026-12-23", "digests": 1, "delivered": 0}  # fmt: skip
     assert (await notifier.digest(job("digest.daily", day="2026-12-23")))["digests"] == 0
     digest = await store.latest_digest("alexander")
     assert digest and digest.title == "Daily digest: 1 item waiting on you"

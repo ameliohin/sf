@@ -98,6 +98,9 @@ class ClaudeBackend:
             raise AgentError("shell access needs an isolated sandbox (use the Docker sandbox)")
         env = self.auth_env() if (self.sandbox.isolated and self.auth_env) else {}
         run_id = f"{request.role.value}-{uuid.uuid4().hex[:10]}"
+        live = self.runs_dir / f"{run_id}.jsonl"
+        if request.started is not None:
+            await request.started(live)
         result = await self.sandbox.exec(
             self.argv(request),
             workdir=request.workdir,
@@ -105,6 +108,7 @@ class ClaudeBackend:
             env=env,
             mounts=request.mounts,
             timeout_s=request.timeout_s,
+            stdout_path=live,
         )
         transcript = self._save(run_id, result.stdout, result.stderr)
         if result.timed_out:

@@ -94,7 +94,7 @@ IDs never change and are never reused:
 | **Spec review** | The rendered spec, critic findings, `sf/validate` results, a diff from the previous revision, threaded comments anchored to sections and ACs, approval status per role | Comment, edit (creates a new revision), request changes, approve |
 | **Plan review** | Tasks as a dependency graph, AC coverage, sizes and `touches` paths, the keep/modify/cancel/add table for amendments | Comment on a task, edit tasks, request changes, approve |
 | **Task** | State, attempts, the coder's notes, the diff with the reviewer agent's findings on lines, CI results, deploy status, transcripts | Comment on lines, request changes, approve (when the policy wants a human), retry, pause, cancel |
-| **Runs** | Every agent run: role, backend, cost, duration, transcript | — |
+| **Runs** | Every agent run: role, backend, model, cost, duration, and its transcript as readable steps (what the agent said and thought, commands with output, files read and edited, the final answer), live while it runs. Listed on the task, spec, plan and feature screens | Download the transcript |
 | **Spending** | The cost ledger by role, feature, model, backend and day (§11) | — |
 | **Settings** | Admins: the backend, model and budget per run of each agent role (with per-repo overrides), the fallback, the coder limit, workers, the digest hour; warnings (a backend without login, a reviewer on the coder's backend); every version with author and changes (§9.1) | Save |
 
@@ -820,7 +820,8 @@ SF doesn't use `GET /repos/{o}/{r}/events`: GitHub documents it as delayed by 30
 
 - **Stack:** FastAPI with Jinja templates and HTMX (vendored), served by `sf serve`. No separate JavaScript build. Diffs, the plan's dependency graph (SVG) and Markdown are rendered on the server. Two small scripts of our own: live updates and passkeys.
 - **Live updates:** triggers on the tables the UI shows send a Postgres `NOTIFY`. One connection listens and streams the changes to open pages over server-sent events. A page then reloads its content in place, or offers a reload while someone is typing.
-- **Notifications:** the inbox is the primary channel. When an item enters someone's inbox, SF records a notification (a badge and a list). It turns read when the person opens it, visits the page it points to, or the item leaves their inbox, so the badge counts only what still needs looking at. Once a day each person gets a digest of what is waiting, oldest first, with anything past the escalation time flagged. Email or a chat message (Telegram, Slack) can be added for both later (§14).
+- **Notifications:** the inbox is the primary channel. When an item enters someone's inbox, SF records a notification (a badge and a list). It turns read when the person opens it, visits the page it points to, or the item leaves their inbox, so the badge counts only what still needs looking at. Once a day each person gets a digest of what is waiting, oldest first, with anything past the escalation time flagged. An item that waits past the repo's `reminders.remind_after` (24 h) gets a reminder; past `escalate_after` (72 h) every other active admin is told what waits on whom (with no other admin, the digest's flag is the escalation). **Telegram** is the channel besides the inbox: the factory has one bot (its token in `~/.config/sf/telegram-token`), each person links their chat from the account page with a one-time code, and every notification made after that (new items, reminders, escalations, the digest) goes there too. SF reads the bot's messages by long polling, so no public address is needed; a failed send is retried for a day and shown on the account page.
+- **Agent transcripts:** each run's transcript is written to a file as it runs (`~/.local/state/sf/runs/<run>.jsonl`). The screens list a feature's runs, the running ones first, from `running_agents` (a row from a run's start to its ledger record) and the ledger. A run's page turns Claude's and Codex's formats into one list of steps and reloads it every few seconds while the run goes on. Anything that looks like a secret (token formats, `NAME_TOKEN=…`, bearer headers, private keys) is shown as `[hidden]`, in the download too. Every signed-in user can read transcripts; they are kept `SF_TRANSCRIPT_DAYS` (90) and then deleted with the daily digest, while the ledger row stays.
 - **The same actions as the API:** every button calls an endpoint that writes an event. Nothing in the UI changes state directly, so the orchestrator stays the only writer of transitions.
 
 ## 9. Agent layer
@@ -1018,7 +1019,7 @@ Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves w
 
 ## 14. Open questions
 
-1. **Notifications:** which channel besides the inbox: email, Telegram or Slack?
+1. ~~**Notifications:**~~ decided: Telegram besides the inbox (roadmap 5.4). Email and Slack only if someone needs them.
 2. **Deploy approval:** keep it in the repo's CD (GitHub Environments), or bring it into the factory UI as a fifth gate?
 3. ~~**Migration:**~~ decided: start fresh. The playground's GitHub-based features and tasks were dropped; feature numbers continue from the highest one used.
 4. **Agy permissions:** check how `--mode` values map to `ToolPolicy`. Headless mode and structured output are confirmed (`agy -p --output-format json --json-schema`).

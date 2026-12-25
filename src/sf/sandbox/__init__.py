@@ -55,14 +55,21 @@ class Sandbox(Protocol):
         mounts: list[Mount] | None = None,
         timeout_s: float = 1800,
         read_only: bool = False,
+        stdout_path: Path | None = None,
     ) -> ExecResult: ...
 
-    """`read_only`: the workspace is mounted read-only (where the sandbox can enforce it)."""
+    """`read_only`: the workspace is mounted read-only (where the sandbox can enforce it).
+    `stdout_path`: the output is also written there as it comes (a transcript to watch)."""
 
 
 async def _communicate(
-    proc: asyncio.subprocess.Process, stdin: bytes | None, timeout_s: float
+    proc: asyncio.subprocess.Process,
+    stdin: bytes | None,
+    timeout_s: float,
+    stdout_path: Path | None = None,
 ) -> tuple[bytes, bytes, bool]:
+    if stdout_path is not None:
+        return await _stream(proc, stdin, timeout_s, stdout_path)
     try:
         out, err = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout_s)
         return out, err, False
@@ -70,6 +77,48 @@ async def _communicate(
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         out, err = await proc.communicate()
+        return out, err, True
+
+
+async def _stream(
+    proc: asyncio.subprocess.Process, stdin: bytes | None, timeout_s: float, path: Path
+) -> tuple[bytes, bytes, bool]:
+    """Like `communicate`, writing stdout to `path` as it arrives."""
+    assert proc.stdin and proc.stdout and proc.stderr
+
+    async def feed() -> None:
+        assert proc.stdin
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            if stdin:
+                proc.stdin.write(stdin)
+                await proc.stdin.drain()
+            proc.stdin.close()
+
+    async def pump() -> bytes:
+        assert proc.stdout
+        chunks = []
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as out:
+            while chunk := await proc.stdout.read(65536):
+                chunks.append(chunk)
+                out.write(chunk)
+                out.flush()
+        return b"".join(chunks)
+
+    async def run() -> tuple[bytes, bytes]:
+        assert proc.stderr
+        _, out, err = await asyncio.gather(feed(), pump(), proc.stderr.read())
+        await proc.wait()
+        return out, err
+
+    task = asyncio.ensure_future(run())
+    try:
+        out, err = await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+        return out, err, False
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        out, err = await task
         return out, err, True
 
 
@@ -86,6 +135,7 @@ class LocalSandbox:
         mounts: list[Mount] | None = None,
         timeout_s: float = 1800,
         read_only: bool = False,
+        stdout_path: Path | None = None,
     ) -> ExecResult:
         base = {k: v for k, v in os.environ.items() if k in _LOCAL_PASSTHROUGH}
         proc = await asyncio.create_subprocess_exec(
@@ -96,7 +146,7 @@ class LocalSandbox:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err, timed_out = await _communicate(proc, stdin, timeout_s)
+        out, err, timed_out = await _communicate(proc, stdin, timeout_s, stdout_path)
         return ExecResult(proc.returncode or 0, out, err, timed_out)
 
 
@@ -152,6 +202,7 @@ class DockerSandbox:
         mounts: list[Mount] | None = None,
         timeout_s: float = 1800,
         read_only: bool = False,
+        stdout_path: Path | None = None,
     ) -> ExecResult:
         env = env or {}
         name = f"sf-run-{uuid.uuid4().hex[:12]}"
@@ -166,7 +217,7 @@ class DockerSandbox:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err, timed_out = await _communicate(proc, stdin, timeout_s)
+        out, err, timed_out = await _communicate(proc, stdin, timeout_s, stdout_path)
         if timed_out:  # killing the docker CLI doesn't stop the container
             killer = await asyncio.create_subprocess_exec(
                 self.docker, "kill", name,

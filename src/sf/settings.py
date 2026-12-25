@@ -54,6 +54,9 @@ class Settings(BaseModel):
     web_secure_cookies: bool = False  # True: cookies only over HTTPS
     web_public_url: str | None = None  # e.g. https://sf.example.ts.net: links in PRs to the UI
     session_days: int = Field(default=30, gt=0)
+    transcript_days: int = Field(default=90, gt=0)  # agent transcripts are kept this long
+    # Telegram (5.4): the bot's token from @BotFather, saved here (chmod 600). No file: off.
+    telegram_token_path: Path = Path("~/.config/sf/telegram-token")
     digest_hour: int = Field(default=8, ge=0, le=23)  # local time of the daily digest
     # Backups (§8.6): a daily dump, verified by a restore into a scratch database. Put
     # backup_dir on storage off the machine. backup_hour -1 turns the daily backup off.
@@ -92,4 +95,5 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> Settings:
     settings.state_dir = settings.state_dir.expanduser()
     settings.claude_token_path = settings.claude_token_path.expanduser()
     settings.codex_home = settings.codex_home.expanduser()
+    settings.telegram_token_path = settings.telegram_token_path.expanduser()
     return settings

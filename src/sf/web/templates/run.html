@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ run.label|capitalize }} run · Software Factory{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/board">Board</a>{% if run.feature %} / <a href="/features/{{ run.feature }}">F-{{ run.feature }}</a>{% if run.task %} / <a href="/features/{{ run.feature }}/tasks/{{ run.task }}">{{ run.task }}</a>{% elif where %} / <a href="/features/{{ run.feature }}/{{ where }}">{{ where }}</a>{% endif %}{% endif %} / run</p>
+<div class="heading">
+  <h1>{{ run.label|capitalize }} run{% if run.feature %} <span class="id">F-{{ run.feature }}{% if run.task %}/{{ run.task }}{% endif %}</span>{% endif %}</h1>
+  {% if has_file %}<a class="button secondary" href="{{ run.url }}/raw" hx-boost="false">Download the transcript</a>{% endif %}
+</div>
+
+<dl class="facts">
+  <div><dt>Result</dt><dd>{% if run.running %}<span class="tag run-live">running</span>{% elif run.ok %}<span class="tag run-ok">ok</span>{% else %}<span class="tag warn">failed</span>{% endif %}</dd></div>
+  <div><dt>Backend · model</dt><dd>{{ run.backend }}{% if run.model %} · {{ run.model }}{% endif %}</dd></div>
+  <div><dt>{% if run.running %}Started{% else %}Ended{% endif %}</dt><dd>{{ run.at|when }}</dd></div>
+  {% if not run.running %}
+  <div><dt>Time</dt><dd>{{ duration(run.duration_s) }}</dd></div>
+  <div><dt>Cost</dt><dd>${{ "%.2f"|format(run.cost_usd) }}</dd></div>
+  <div><dt>Tokens</dt><dd>{{ "{:,}".format(run.input_tokens) }} in · {{ "{:,}".format(run.output_tokens) }} out</dd></div>
+  {% endif %}
+  <div><dt>Repo</dt><dd>{{ run.repo }}</dd></div>
+</dl>
+
+{% if run.error %}
+<section class="card problems"><h2>Why it failed</h2><pre>{{ run.error }}</pre></section>
+{% endif %}
+
+<section aria-labelledby="steps-h">
+  <h2 id="steps-h">Transcript</h2>
+  <p class="muted small">What looks like a secret (tokens, keys, passwords) is shown as [hidden].{% if run.running %} The run is going on: new steps appear by themselves.{% endif %}</p>
+  {% include "_run_steps.html" %}
+</section>
+{% endblock %}

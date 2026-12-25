@@ -149,6 +149,8 @@
 </section>
 {% endif %}
 
+{% set show_task = true %}{% include "_runs.html" %}
+
 <section id="activity">
   <h2>Activity</h2>
   <form method="post" action="/features/{{ feature.number }}/comment" class="stack comment-form">

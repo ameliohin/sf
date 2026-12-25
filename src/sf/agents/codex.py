@@ -139,6 +139,9 @@ class CodexBackend:
             raise AgentError("Codex runs without its own sandbox: it needs the Docker sandbox")
         auth = self.auth() if self.auth else CodexAuth()
         run_id = f"{request.role.value}-codex-{uuid.uuid4().hex[:10]}"
+        live = self.runs_dir / f"{run_id}.jsonl"
+        if request.started is not None:
+            await request.started(live)
         tmp = Path(tempfile.mkdtemp(prefix="sf-codex-"))
         started = time.monotonic()
         try:
@@ -156,6 +159,7 @@ class CodexBackend:
                 env=auth.env,
                 mounts=[*request.mounts, *auth.mounts, Mount(tmp, RUN_DIR)],
                 timeout_s=request.timeout_s,
+                stdout_path=live,
                 read_only=request.tools == ToolPolicy.READ_ONLY,
             )
         finally:

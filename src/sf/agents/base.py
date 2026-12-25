@@ -7,6 +7,7 @@ never get a GitHub token.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -46,6 +47,9 @@ class AgentRequest(BaseModel):
     repo: str = ""
     feature: int | None = None
     task: str | None = None
+    started: Callable[[Path], Awaitable[None]] | None = Field(default=None, exclude=True)
+    """Called with the transcript's path before the agent starts, so the screens can show
+    the run while it is written (the router sets it)."""
 
 
 class Usage(BaseModel):

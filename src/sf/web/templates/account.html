@@ -35,4 +35,44 @@
   <p class="muted small" data-passkey-unsupported hidden>This browser doesn't support passkeys here.</p>
   <p class="muted small">Your password is set with <code>sf user passwd</code> on the factory's machine.</p>
 </section>
+
+<section class="card" aria-labelledby="tg-h" id="telegram">
+  <h2 id="tg-h">Telegram</h2>
+  <p class="muted">Get your notifications in a Telegram chat too: what enters your inbox, reminders when something waits on you too long, and the daily digest.</p>
+  {% if not bot_name %}
+  <p class="empty">Not set up in this factory. An admin creates a bot with @BotFather and saves its token to <code>~/.config/sf/telegram-token</code> on the factory's machine (chmod 600), then restarts <code>sf serve</code>.</p>
+  {% elif telegram and telegram.linked %}
+  <p>Connected{% if telegram.chat_name %} to <strong>{{ telegram.chat_name }}</strong>{% endif %} since {{ telegram.linked_at|when }} through <a href="https://t.me/{{ bot_name }}">@{{ bot_name }}</a>.</p>
+  {% if telegram.error %}<p class="error" role="alert">The last message didn't go through: {{ telegram.error }}</p>{% endif %}
+  {% if tested %}<p class="notice" role="status">A test message is on its way.</p>{% endif %}
+  <div class="row">
+    <form method="post" action="/account/telegram/test">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="secondary">Send a test message</button>
+    </form>
+    <form method="post" action="/account/telegram/disconnect">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="link">Disconnect</button>
+    </form>
+  </div>
+  {% endif %}
+  {% if bot_name %}
+  {% if telegram and telegram.code and telegram_code_valid %}
+  <div class="notice" role="status">
+    <p><a class="button" href="https://t.me/{{ bot_name }}?start={{ telegram.code }}" target="_blank" rel="noopener">Open @{{ bot_name }} in Telegram</a> and press <strong>Start</strong>.</p>
+    <p class="small muted">Or send the bot this message: <code>/start {{ telegram.code }}</code>. The code works once, for 30 minutes (until {{ telegram.code_until|when }}). This page updates when the chat is connected.</p>
+  </div>
+  {% elif not (telegram and telegram.linked) %}
+  <form method="post" action="/account/telegram/connect">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Connect Telegram</button>
+  </form>
+  {% else %}
+  <form method="post" action="/account/telegram/connect">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="link">Move to another chat…</button>
+  </form>
+  {% endif %}
+  {% endif %}
+</section>
 {% endblock %}

@@ -1,0 +1,29 @@
+{# A transcript's steps (5.3). While the run goes on, this part reloads every few seconds. #}
+<div id="run-steps"{% if run.running %} hx-get="{{ run.url }}/steps" hx-trigger="every 3s" hx-swap="outerHTML" hx-select="#run-steps"{% endif %}>
+{% if transcript is none %}
+  <p class="muted">{% if run.running %}The agent is starting: its transcript appears here in a moment.{% elif run.transcript %}The transcript is gone: transcripts are kept {{ keep_days }} days.{% else %}This run left no transcript.{% endif %}</p>
+{% elif not transcript.steps %}
+  <p class="muted">{% if run.running %}The agent is starting…{% else %}Nothing readable in this transcript.{% endif %}</p>
+{% else %}
+  <ol class="run-steps">
+    {% for s in transcript.steps %}
+    <li class="step step-{{ s.kind }}{% if s.failed %} step-failed{% endif %}{% if s.running and run.running %} step-running{% endif %}">
+      {% set body = s.text or s.diff or (s.detail and s.detail != s.title[2:]) %}
+      {% if body %}
+      <details{% if s.kind in ("message", "output", "error", "result") or (s.lines <= 12 and not s.diff and s.kind != "read") %} open{% endif %}>
+        <summary><span class="step-kind">{{ kinds[s.kind] }}</span> <span class="step-title">{{ s.title }}</span>{% if s.lines > 12 %} <span class="muted small">{{ s.lines }} lines</span>{% endif %}{% if s.running and run.running %} <span class="tag run-live">running</span>{% endif %}</summary>
+        {% if s.detail and s.detail != s.title[2:] %}<pre class="step-detail">{{ s.detail }}</pre>{% endif %}
+        {% if s.diff %}<pre class="diff">{% for kind, line in s.diff %}<span class="d-{{ kind }}">{{ {"add": "+", "del": "-", "ctx": " ", "hunk": ""}[kind] }}{{ line }}</span>
+{% endfor %}</pre>{% endif %}
+        {% if s.text %}{% if s.kind in ("message", "thinking") %}<div class="prose">{{ s.text|markdown }}</div>{% else %}<pre>{{ s.text }}</pre>{% endif %}{% endif %}
+      </details>
+      {% else %}
+      <div class="step-line"><span class="step-kind">{{ kinds[s.kind] }}</span> <span class="step-title">{{ s.title }}</span>{% if s.running and run.running %} <span class="tag run-live">running</span>{% endif %}</div>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% if transcript.truncated %}<p class="muted">The transcript is longer than this page shows: download it for the rest.</p>{% endif %}
+  {% if not run.running and not transcript.finished %}<p class="muted">The transcript ends here: the run was stopped before it finished.</p>{% endif %}
+{% endif %}
+</div>

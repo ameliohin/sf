@@ -16,9 +16,11 @@ import contextlib
 import functools
 import hashlib
 import logging
+import re
 import socket
+import time
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 from urllib.parse import quote, urlsplit
@@ -41,6 +43,9 @@ from pydantic import ValidationError
 
 from sf.accounts import Session, SessionStore, User, UserStore
 from sf.agents.ledger import Ledger, spending_report
+from sf.agents.runs import Run, RunStore, transcript_file
+from sf.agents.transcript import read as read_transcript
+from sf.agents.transcript import redact
 from sf.backup import BackupLog
 from sf.db import Pool
 from sf.factory_settings import (
@@ -84,6 +89,7 @@ from sf.pipelines.delivery.verifier import VerificationStore, followups
 from sf.pipelines.planning.decomposer import PlanDraftStore
 from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
 from sf.pipelines.planning.spec_writer import SpecDraftStore
+from sf.telegram import TelegramStore
 from sf.web.review import (
     anchors,
     coverage,
@@ -297,6 +303,24 @@ def _parse_spec_or_none(markdown: str) -> Spec | None:
         return None
 
 
+RUN_NAME = re.compile(r"[a-z_]+(?:-codex)?-[0-9a-f]{6,32}")
+DOC_ROLES = {"spec": ("spec_writer", "spec_critic"), "plan": ("decomposer", "plan_critic")}
+STEP_KINDS = {
+    "start": "Start", "message": "Said", "thinking": "Thought", "command": "Ran",
+    "read": "Read", "edit": "Edited", "search": "Searched", "tool": "Tool",
+    "output": "Answer", "result": "End", "error": "Error",
+}  # fmt: skip
+
+
+def duration(seconds: float) -> str:
+    s = round(seconds or 0)
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60} s"
+    return f"{s // 3600} h {s % 3600 // 60} min"
+
+
 def create_app(
     pool: Pool,
     *,
@@ -308,6 +332,8 @@ def create_app(
     heartbeat_s: float = 25,
     public_url: str | None = None,
     live: LiveSettings | None = None,
+    runs_dir: Path | None = None,
+    transcript_days: int = 90,
 ) -> FastAPI:
     """The factory UI. `repos` are the repos new features can be created in: the ones
     `sf serve` serves now (a callable, since the set changes while it runs)."""
@@ -329,6 +355,8 @@ def create_app(
     pulls, foreign, statuses = PullStore(pool), ForeignCommitStore(pool), StatusStore(pool)
     merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
     verifications = VerificationStore(pool)
+    runs = RunStore(pool)
+    telegram = TelegramStore(pool)
     live = live or LiveSettings(SettingsStore(pool))
     inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
                   statuses=statuses, backups=backups)  # fmt: skip
@@ -343,6 +371,8 @@ def create_app(
     templates.env.globals["planning_states"] = PLANNING
     templates.env.globals["action_labels"] = ACTION_LABELS
     templates.env.globals["needs_reason"] = NEEDS_REASON
+    templates.env.globals["duration"] = duration
+    templates.env.globals["kinds"] = STEP_KINDS
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     app.middleware("http")(security_headers)
 
@@ -519,9 +549,35 @@ def create_app(
     @app.get("/account", response_class=HTMLResponse)
     async def account_page(request: Request) -> Response:
         session = await require(request)
+        link = await telegram.get(session.user.username)
         context = {"passkeys": await passkey_store.for_user(session.user),
-                   "added": request.query_params.get("added")}  # fmt: skip
+                   "added": request.query_params.get("added"),
+                   "bot_name": await telegram.bot_name(), "telegram": link,
+                   "telegram_code_valid": bool(link and link.code_until
+                                               and link.code_until > datetime.now(UTC)),
+                   "tested": request.query_params.get("tested")}  # fmt: skip
         return await page_for(request, session, "account.html", context)
+
+    @app.post("/account/telegram/{op}")
+    async def telegram_op(
+        request: Request, op: str, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        """Connect (a one-time code for the bot), disconnect, or send a test message."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        name = session.user.username
+        if op == "connect":
+            await telegram.new_code(name)
+        elif op == "disconnect":
+            await telegram.unlink(username=name)
+            log.info("%s disconnected Telegram", name)
+        elif op == "test":
+            await queue.enqueue("telegram.test", {"username": name},
+                                key=f"telegram.test:{name}:{int(time.time() // 10)}")  # fmt: skip
+            return RedirectResponse("/account?tested=1#telegram", status_code=303)
+        else:
+            raise HTTPException(404)
+        return RedirectResponse("/account#telegram", status_code=303)
 
     @app.post("/account/passkeys/options")
     async def passkey_options(request: Request) -> Response:
@@ -776,6 +832,7 @@ def create_app(
             else None,
             # The coder's spec problems: Change the spec opens with them as its reason.
             "spec_problems": spec_problems(feature_tasks),
+            "runs": await runs.for_feature(feature.repo, feature.number),
         }
         return await page_for(request, session, "feature.html", context)
 
@@ -983,6 +1040,8 @@ def create_app(
             "committed": committed_doc
             if (committed_doc := feature.data.get(f"{kind}_approved") or {}).get("draft")
             == chosen.id and feature.state != approval_state else None,
+            "runs": await runs.for_feature(feature.repo, feature.number,
+                                           roles=DOC_ROLES[kind]),
         }  # fmt: skip
         if kind == "plan":
             plan = _parse_plan_or_none(chosen.markdown)
@@ -1172,8 +1231,54 @@ def create_app(
             "pending": request.query_params.get("queued"),
             "in_flight": [t for t in await tasks.for_feature(feature.repo, number)
                           if t.state in BUSY],
+            "runs": await runs.for_feature(feature.repo, feature.number, task=key),
         }  # fmt: skip
         return await page_for(request, session, "task.html", context)
+
+    # ---- agent runs and their transcripts (5.3) --------------------------------------
+
+    async def find_run(run: str) -> Run:
+        if not RUN_NAME.fullmatch(run):
+            raise HTTPException(404, "no such run")
+        found = await runs.find(run)
+        if found is None:
+            raise HTTPException(404, "no such run")
+        return found
+
+    def run_context(found: Run) -> dict[str, Any]:
+        path = transcript_file(found, runs_dir)
+        where = next((k for k, roles in DOC_ROLES.items() if found.role in roles), None)
+        return {"run": found, "transcript": read_transcript(path) if path else None,
+                "has_file": path is not None, "keep_days": transcript_days,
+                "where": where}  # fmt: skip
+
+    @app.get("/runs/{run}", response_class=HTMLResponse)
+    async def run_page(request: Request, run: str) -> Response:
+        session = await require(request)
+        found = await find_run(run)
+        context = await asyncio.to_thread(run_context, found)
+        return await page_for(request, session, "run.html", context)
+
+    @app.get("/runs/{run}/steps", response_class=HTMLResponse)
+    async def run_steps(request: Request, run: str) -> Response:
+        """The transcript alone, which a page reloads while the run goes on."""
+        await require(request)
+        found = await find_run(run)
+        context = await asyncio.to_thread(run_context, found)
+        return page(request, "_run_steps.html", context)
+
+    @app.get("/runs/{run}/raw")
+    async def run_raw(request: Request, run: str) -> Response:
+        """The transcript file, with what looks like a secret hidden."""
+        await require(request)
+        found = await find_run(run)
+        path = transcript_file(found, runs_dir)
+        if path is None:
+            raise HTTPException(404, "the transcript is gone")
+        text = await asyncio.to_thread(lambda: redact(path.read_text(errors="replace")))
+        return PlainTextResponse(
+            text, headers={"Content-Disposition": f'attachment; filename="{found.run}.jsonl"'}
+        )
 
     @app.post("/features/{number}/tasks/{key}/{op}")
     async def task_post(

@@ -99,7 +99,8 @@ class SandboxTests:
 
     async def exec(self, argv: list[str], *, workdir: Path, stdin: bytes | None = None,
                    env: dict[str, str] | None = None, mounts: list[Mount] | None = None,
-                   timeout_s: float = 1800, read_only: bool = False) -> ExecResult:  # fmt: skip
+                   timeout_s: float = 1800, read_only: bool = False,
+                   stdout_path: Path | None = None) -> ExecResult:  # fmt: skip
         self.commands.append(argv)
         if self.failing and any(self.failing in a for a in argv):
             return ExecResult(1, f"FAILED {self.failing} - assert 2 == 1".encode(), b"")

@@ -8,12 +8,21 @@ page it points to, or the item leaves their inbox (someone else acted, the work 
 the unread badge counts only what still needs looking at. The daily digest lists what has
 been waiting on each person, and flags what has waited past the escalation time: in solo
 mode there is no one else to escalate to (§6.7).
+
+Reminders (roadmap 4.5): an item that has waited past the repo's `reminders.remind_after`
+(24 h by default) gets a second notification, a reminder. One past `escalate_after` (72 h)
+is escalated: every other active admin is told what waits on whom. With no other admin
+(solo mode) the digest's overdue flag is the escalation. Reminders and escalations turn
+read like the item's own notification.
+
+Channels (roadmap 5.4): after each pass, `deliver` sends what is new to the people who
+linked a chat (Telegram).
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -26,8 +35,12 @@ from sf.orchestrator.inbox import Inbox, InboxItem
 
 log = logging.getLogger(__name__)
 
-Kind = Literal["waiting", "digest"]
+Kind = Literal["waiting", "reminder", "escalation", "digest"]
+ITEM_KINDS = ("waiting", "reminder", "escalation")
+"""Notifications about one inbox item: read when the item is visited or leaves."""
 ESCALATE_AFTER = timedelta(hours=72)  # policy.yaml's default `escalate_after`
+REMIND_AFTER = timedelta(hours=24)  # policy.yaml's default `remind_after`
+NO_REMINDERS = ("draft", "paused")  # waiting on nobody but their owner's choice
 
 
 class Notification(BaseModel):
@@ -113,9 +126,9 @@ class NotificationStore:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "UPDATE notifications SET read_at = now() WHERE username = %s"
-                " AND read_at IS NULL AND kind = 'waiting'"
+                " AND read_at IS NULL AND kind = ANY(%s)"
                 " AND split_part(split_part(url, '#', 1), '?', 1) = %s",
-                (username, path),
+                (username, list(ITEM_KINDS), path),
             )
             return cur.rowcount
 
@@ -125,8 +138,8 @@ class NotificationStore:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "UPDATE notifications SET read_at = now() WHERE username = %s"
-                " AND read_at IS NULL AND kind = 'waiting' AND NOT (key = ANY(%s))",
-                (username, waiting),
+                " AND read_at IS NULL AND kind = ANY(%s) AND NOT (key = ANY(%s))",
+                (username, list(ITEM_KINDS), waiting),
             )
             return cur.rowcount
 
@@ -159,6 +172,13 @@ def digest_body(items: list[InboxItem], now: datetime, escalate_after: timedelta
     return "\n".join(lines)
 
 
+class Times(BaseModel):
+    """When a repo's waiting items are reminded and escalated (`reminders` in its policy)."""
+
+    remind_after: timedelta = REMIND_AFTER
+    escalate_after: timedelta = ESCALATE_AFTER
+
+
 class Notifier:
     def __init__(
         self,
@@ -167,31 +187,86 @@ class Notifier:
         store: NotificationStore,
         *,
         escalate_after: timedelta = ESCALATE_AFTER,
+        times: Callable[[str], Awaitable[Times]] | None = None,
+        deliver: Callable[[], Awaitable[int]] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        """`times(repo)`: the repo's reminder times (its policy); without it, the defaults.
+        `deliver()`: sends new notifications to linked chats after each pass."""
         self.inbox, self.users, self.store = inbox, users, store
         self.escalate_after = escalate_after
+        self.times = times
+        self.deliver = deliver
         self._clock = clock or (lambda: datetime.now().astimezone())
 
+    async def _times(self, repo: str, cache: dict[str, Times]) -> Times:
+        if repo not in cache:
+            try:
+                cache[repo] = await self.times(repo) if self.times and repo else Times()
+            except Exception:
+                log.exception("couldn't read the reminder times of %s: using the defaults", repo)
+                cache[repo] = Times()
+        return cache[repo]
+
     async def scan(self, job: Job | None = None) -> dict[str, Any]:
-        """`notify.scan`: tell each person about the items new in their inbox."""
-        sent = 0
-        for user in await self.users.list():
-            if user.disabled:
-                continue
-            keys = []
+        """`notify.scan`: tell each person about the items new in their inbox, remind
+        them of what waited too long, and escalate what is overdue to the other admins."""
+        now = self._clock()
+        sent = reminded = escalated = 0
+        active = [u for u in await self.users.list() if not u.disabled]
+        admins = [u.username for u in active if u.is_admin]
+        keys: dict[str, list[str]] = {u.username: [] for u in active}
+        escalations: list[tuple[str, str, InboxItem, str]] = []  # (to, key, item, on whom)
+        times: dict[str, Times] = {}
+        for user in active:
+            name = user.username
             for item in await self.inbox.for_user(user):
                 if item.kind == "draft":  # their own unstarted drafts: nothing new
                     continue
-                keys.append(f"item:{item.key}")
+                keys[name].append(f"item:{item.key}")
                 sent += await self.store.add(
-                    user.username, keys[-1], kind="waiting",
+                    name, keys[name][-1], kind="waiting",
                     title=f"{item.ref} {item.what}", body=item.detail[:2000], url=item.url,
                 )  # fmt: skip
-            await self.store.mark_gone(user.username, keys)
-        if sent:
-            log.info("notified %d new inbox item(s)", sent)
-        return {"notified": sent}
+                if item.kind in NO_REMINDERS:
+                    continue
+                t = await self._times(item.repo, times)
+                waited = now - item.since
+                if waited >= t.remind_after:
+                    keys[name].append(f"remind:{item.key}")
+                    reminded += await self.store.add(
+                        name, keys[name][-1], kind="reminder",
+                        title=f"Reminder: {item.ref} {item.what}",
+                        body=f"Waiting on you for {_age(item.since, now)}.", url=item.url,
+                    )  # fmt: skip
+                if waited >= t.escalate_after:
+                    for admin in admins:
+                        if admin != name:
+                            escalations.append((admin, f"escalate:{item.key}:{name}", item, name))
+        for admin, key, item, whom in escalations:
+            keys[admin].append(key)
+            escalated += await self.store.add(
+                admin, key, kind="escalation",
+                title=f"Overdue: {item.ref} {item.what}",
+                body=f"Waiting on {whom} for {_age(item.since, now)}.", url=item.url,
+            )  # fmt: skip
+        for name, waiting in keys.items():
+            await self.store.mark_gone(name, waiting)
+        if sent or reminded or escalated:
+            log.info("notified %d new inbox item(s), %d reminder(s), %d escalation(s)",
+                     sent, reminded, escalated)  # fmt: skip
+        delivered = await self._deliver()
+        return {"notified": sent, "reminded": reminded, "escalated": escalated,
+                "delivered": delivered}  # fmt: skip
+
+    async def _deliver(self) -> int:
+        if self.deliver is None:
+            return 0
+        try:
+            return await self.deliver()
+        except Exception:  # a chat being down must not stop notifications
+            log.exception("couldn't deliver notifications to chats")
+            return 0
 
     async def digest(self, job: Job) -> dict[str, Any]:
         """`digest.daily`: one digest per person with something waiting, once a day."""
@@ -211,4 +286,4 @@ class Notifier:
                 body=digest_body(items, now, self.escalate_after), url="/",
             )  # fmt: skip
         await self.store.purge()
-        return {"day": day, "digests": sent}
+        return {"day": day, "digests": sent, "delivered": await self._deliver()}

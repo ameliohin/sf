@@ -6,9 +6,10 @@ import asyncio
 import logging
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import psycopg
 from psycopg_pool import PoolTimeout
@@ -19,6 +20,7 @@ from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.agents.codex import CodexBackend, codex_auth
 from sf.agents.ledger import Ledger
 from sf.agents.router import RoutingBackend
+from sf.agents.runs import RunStore, purge_transcripts
 from sf.backup import BackupLog, Backups, PgTools
 from sf.checks.validate import Validator
 from sf.db import Pool, migrate
@@ -44,7 +46,7 @@ from sf.gate.store import (
 from sf.gate.watch import ForeignCommitStore, MainWatch, StatusStore
 from sf.github.client import GitHubClient
 from sf.github.repo import Repo
-from sf.jobs.queue import JobQueue
+from sf.jobs.queue import Job, JobQueue
 from sf.jobs.worker import run_workers
 from sf.live import Changes, listen
 from sf.models.config import AgentRole, Backend
@@ -53,7 +55,7 @@ from sf.orchestrator.feature import FeatureStore
 from sf.orchestrator.handlers import make_handlers
 from sf.orchestrator.inbox import Inbox
 from sf.orchestrator.notes import NoteStore
-from sf.orchestrator.notify import NotificationStore, Notifier
+from sf.orchestrator.notify import NotificationStore, Notifier, Times
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.pulls import PullFlow, PullStore
 from sf.orchestrator.reconciler import run_reconciler
@@ -68,6 +70,7 @@ from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.repos import Repos, supervise
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
+from sf.telegram import Bot, Telegram, TelegramStore, read_token
 from sf.web import bind, create_app, run_web
 from sf.workspace import Mirrors
 
@@ -77,7 +80,11 @@ STATUS_EVERY_S = 300
 
 
 def build_agent(
-    settings: Settings, *, ledger: Ledger | None = None, live: LiveSettings | None = None
+    settings: Settings,
+    *,
+    ledger: Ledger | None = None,
+    live: LiveSettings | None = None,
+    runs: RunStore | None = None,
 ) -> RoutingBackend:
     """The agent backends in the configured sandbox, routed per role by the factory
     settings in force (`live`, 5.6). Fails early without Claude credentials; Codex is
@@ -106,7 +113,8 @@ def build_agent(
             auth=lambda: codex_auth(settings.codex_home),
         )
     live = live or LiveSettings.fixed()
-    return RoutingBackend(backends, sandbox=sandbox, plan=live.routes, ledger=ledger)
+    return RoutingBackend(backends, sandbox=sandbox, plan=live.routes, ledger=ledger,
+                          runs=runs)  # fmt: skip
 
 
 def live_settings(settings: Settings, pool: Pool, *, workers: int | None = None) -> LiveSettings:
@@ -188,7 +196,10 @@ async def serve(
     ledger = Ledger(pool)
     live = live_settings(settings, pool, workers=workers)
     await live.start(settings)
-    agent = build_agent(settings, ledger=ledger, live=live)
+    runs = RunStore(pool)
+    if cleared := await runs.clear():
+        log.info("cleared %d run(s) a stop left listed as running", cleared)
+    agent = build_agent(settings, ledger=ledger, live=live, runs=runs)
     live.status = lambda: backend_status(settings, agent)
     log_routes(live)
 
@@ -305,13 +316,39 @@ async def serve(
     inbox = Inbox(features, TaskStore(pool), notes, users, pulls=PullStore(pool),
                   foreign=ForeignCommitStore(pool), statuses=StatusStore(pool),
                   backups=BackupLog(pool))  # fmt: skip
-    notifier = Notifier(inbox, users, NotificationStore(pool))
+    telegram = None
+    if bot_token := read_token(settings.telegram_token_path):
+        local = f"http://{settings.web_host}:{settings.web_port}"
+        telegram = Telegram(Bot(bot_token), TelegramStore(pool),
+                            base_url=settings.web_public_url, local_url=local)  # fmt: skip
+        log.info("Telegram: on (token in %s)", settings.telegram_token_path)
+    reminder_times = ReminderTimes(planning.policy)
+    notifier = Notifier(inbox, users, NotificationStore(pool), times=reminder_times,
+                        deliver=telegram.deliver if telegram else None)  # fmt: skip
     backups = Backups(PgTools(settings.pg_tools, settings.pg_image), settings.database_url,
                       settings.backup_dir, settings.backup_keep, BackupLog(pool))  # fmt: skip
     handlers = make_handlers(
         planning=planning, validator=validator, delivery=delivery, pulls=pulls, watch=watch,
         notifier=notifier, backups=backups,
     )  # fmt: skip
+    digest = handlers["digest.daily"]
+    runs_dir = settings.state_dir / "runs"
+
+    async def daily(job: Job) -> dict[str, Any]:
+        """The digest, then the transcripts past their keeping time (5.3)."""
+        result = await digest(job)
+        days = settings.transcript_days
+        removed = await asyncio.to_thread(purge_transcripts, runs_dir, days=days)
+        return {**(result or {}), "transcripts_deleted": removed}
+
+    handlers["digest.daily"] = daily
+    if telegram is not None:
+        bot = telegram
+
+        async def telegram_test(job: Job) -> dict[str, Any]:
+            return {"reached": await bot.test(job.payload["username"])}
+
+        handlers["telegram.test"] = telegram_test
     changes = Changes()
 
     async def rescheduled(before: Snapshot, now: Snapshot) -> None:
@@ -335,6 +372,7 @@ async def serve(
             name="reconciler",
         ),
         asyncio.create_task(listen(settings.database_url, changes, stop), name="live"),
+        *([asyncio.create_task(telegram.run(stop), name="telegram")] if telegram else []),
         asyncio.create_task(notify_on_changes(changes, queue, stop), name="notify"),
         asyncio.create_task(live.follow(changes, stop, on_change=rescheduled), name="settings"),
         asyncio.create_task(
@@ -379,7 +417,9 @@ async def web(
     app = create_app(pool, repos=repos, secure_cookies=settings.web_secure_cookies,
                      session_ttl=ttl, changes=changes,
                      public_url=settings.web_public_url,
-                     live=live or live_settings(settings, pool))  # fmt: skip
+                     live=live or live_settings(settings, pool),
+                     runs_dir=settings.state_dir / "runs",
+                     transcript_days=settings.transcript_days)  # fmt: skip
     try:
         await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl), changes=changes)
     finally:
@@ -388,6 +428,24 @@ async def web(
 
 
 NOTIFY_EVERY_S = 10
+TIMES_FOR_S = 600
+
+
+class ReminderTimes:
+    """Each repo's `reminders` from its policy on main, re-read every 10 minutes."""
+
+    def __init__(self, policy: Callable[[str], Awaitable[Any]]) -> None:
+        self.policy = policy
+        self._cache: dict[str, tuple[float, Times]] = {}
+
+    async def __call__(self, repo: str) -> Times:
+        cached = self._cache.get(repo)
+        if cached and time.monotonic() - cached[0] < TIMES_FOR_S:
+            return cached[1]
+        r = (await self.policy(repo)).reminders
+        times = Times(remind_after=r.remind_after, escalate_after=r.escalate_after)
+        self._cache[repo] = (time.monotonic(), times)
+        return times
 
 
 async def notify_on_changes(changes: Changes, queue: JobQueue, stop: asyncio.Event) -> None:

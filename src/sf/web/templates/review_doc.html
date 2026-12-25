@@ -197,4 +197,5 @@
   </form>
 </details>
 {% endif %}
+{% set runs_title = ("Spec writer runs" if kind == "spec" else "Decomposer runs") %}{% include "_runs.html" %}
 {% endblock %}

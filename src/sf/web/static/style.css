@@ -413,3 +413,30 @@ input.grow { flex: 1; }
 .superseded, .spec-problem { margin-bottom: 16px; border-left: 3px solid var(--accent); }
 .superseded h2, .spec-problem h2 { font-size: 15px; margin: 0 0 6px; }
 .superseded ul { margin: 6px 0 0; padding-left: 18px; }
+
+/* Agent runs and transcripts (5.3) */
+details.runs > summary { list-style: none; }
+details.runs > summary h2 { display: inline; margin: 0; }
+details.runs > summary::after { content: " ▸"; color: var(--muted); }
+details.runs[open] > summary::after { content: " ▾"; }
+details.runs table { margin-top: 10px; }
+.tag.run-ok { color: var(--muted); }
+.tag.run-live { color: var(--accent); border-color: var(--accent); }
+.num { text-align: right; white-space: nowrap; }
+ol.run-steps { list-style: none; padding: 0; margin: 0; }
+ol.run-steps > li { border-left: 3px solid var(--border); padding: 4px 0 4px 12px; margin: 0 0 6px; }
+ol.run-steps > li > details > summary, .step-line { color: var(--text); }
+ol.run-steps pre { margin: 6px 0 0; max-height: 32em; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12.5px; }
+ol.run-steps .prose { margin-top: 4px; }
+.step-kind { display: inline-block; min-width: 5.5em; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+.step-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-word; }
+.step-message .step-title, .step-thinking .step-title, .step-output .step-title, .step-result .step-title, .step-start .step-title, .step-error .step-title { font-family: inherit; }
+.step-message { border-left-color: var(--accent) !important; }
+.step-thinking { opacity: 0.85; }
+.step-thinking .prose { font-style: italic; }
+.step-edit { border-left-color: #3a8f5c !important; }
+.step-output { border-left-color: var(--accent) !important; }
+.step-failed, .step-error { border-left-color: var(--error) !important; }
+.step-failed .step-title { color: var(--error); }
+.step-running { border-left-style: dashed !important; }
+.step-detail { color: var(--muted); }

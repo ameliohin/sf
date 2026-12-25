@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from sf.agents.base import AgentRequest, Usage
 from sf.db import Pool
@@ -53,6 +54,11 @@ class Hold:
     since: datetime
 
 
+def run_name(transcript: str | Path | None) -> str | None:
+    """A run's name in the UI: its transcript file's name without `.jsonl`."""
+    return Path(transcript).stem if transcript else None
+
+
 class Ledger:
     def __init__(self, pool: Pool) -> None:
         self.pool = pool
@@ -72,12 +78,12 @@ class Ledger:
         async with self.pool.connection() as conn, conn.transaction():
             await conn.execute(
                 "INSERT INTO agent_runs (repo, feature, task, role, backend, model, ok, error,"
-                " input_tokens, output_tokens, cost_usd, duration_s, transcript)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                " input_tokens, output_tokens, cost_usd, duration_s, transcript, run)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     request.repo, request.feature, request.task, request.role.value,
                     backend, model, error is None, error, u.input_tokens, u.output_tokens,
-                    cost, u.duration_s, transcript,
+                    cost, u.duration_s, transcript, run_name(transcript),
                 ),
             )  # fmt: skip
             if error is None or not cost or request.feature is None:

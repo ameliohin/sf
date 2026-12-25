@@ -312,6 +312,27 @@ STEP_KINDS = {
 }  # fmt: skip
 
 
+class PdfUnavailable(RuntimeError):
+    pass
+
+
+def _no_fetch(url: str, *args: Any, **kwargs: Any) -> Any:
+    """PDFs are made from the document alone: no image or stylesheet is fetched."""
+    raise ValueError(f"not fetched: {url[:80]}")
+
+
+def to_pdf(html: str) -> bytes:
+    """HTML to PDF with WeasyPrint (it needs Pango on the machine)."""
+    try:
+        from weasyprint import HTML
+    except (ImportError, OSError) as exc:
+        raise PdfUnavailable(
+            "PDF export needs WeasyPrint and its system libraries (Pango) on the factory's "
+            f"machine: {exc}"
+        ) from None
+    return HTML(string=html, url_fetcher=_no_fetch).write_pdf() or b""
+
+
 def duration(seconds: float) -> str:
     s = round(seconds or 0)
     if s < 60:
@@ -997,6 +1018,36 @@ def create_app(
 
     def current_id(feature: Feature, kind: str) -> int | None:
         return (feature.data.get(f"{kind}_draft") or {}).get("id")
+
+    @app.get("/features/{number}/{kind}/pdf")
+    async def doc_pdf(request: Request, number: int, kind: str, rev: int | None = None) -> Response:
+        """The spec or plan revision as a PDF to download: the document, with a header
+        saying which revision it is and whether it was approved."""
+        if kind not in ("spec", "plan"):
+            raise HTTPException(404)
+        await require(request)
+        feature = await load(number)
+        drafts = await doc_drafts(feature, kind)
+        current = current_id(feature, kind) or (drafts[-1].id if drafts else None)
+        chosen = next((d for d in drafts if d.id == (rev or current)), None)
+        if chosen is None:
+            raise HTTPException(404, f"F-{number} has no such {kind} revision")
+        approved = feature.data.get(f"{kind}_approved") or {}
+        label = f"v{chosen.version}" if kind == "spec" else f"revision {chosen.revision}"
+        html = templates.get_template("doc_pdf.html").render(
+            feature=feature, kind=kind, draft=chosen, label=label,
+            document=render_document(chosen.markdown), is_current=chosen.id == current,
+            committed=approved if approved.get("draft") == chosen.id else None,
+            generated=datetime.now().astimezone(),
+        )  # fmt: skip
+        try:
+            pdf = await asyncio.to_thread(to_pdf, html)
+        except PdfUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
+        name = f"F-{feature.number}-{kind}-{label.replace('revision ', 'rev')}.pdf"
+        disposition = f'attachment; filename="{name}"'
+        return Response(pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": disposition})  # fmt: skip
 
     @app.get("/features/{number}/{kind}", response_class=HTMLResponse)
     async def doc_page(

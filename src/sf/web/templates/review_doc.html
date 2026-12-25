@@ -9,6 +9,7 @@
   <div class="row small">
     {% if kind == "spec" and feature.data.get("plan_draft") %}<a href="/features/{{ feature.number }}/plan">Plan →</a>{% endif %}
     {% if kind == "plan" %}<a href="/features/{{ feature.number }}/spec">← Spec</a>{% endif %}
+    <a class="button secondary" href="/features/{{ feature.number }}/{{ kind }}/pdf?rev={{ draft.id }}" hx-boost="false" download>Download PDF</a>
   </div>
 </div>
 

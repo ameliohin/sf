@@ -361,3 +361,19 @@ async def test_an_approved_spec_shows_its_commit_until_it_is_in_main(
     page = (await client.get("/features/3/spec")).text
     assert "Approved by alexander and committed to main</strong> in PR #7" in page
     assert "<code>6330d2b</code>" in page and "isn't waiting for review" not in page
+
+
+async def test_spec_and_plan_download_as_pdf(pool: Pool, client: httpx.AsyncClient) -> None:
+    await as_user(pool, client, "alexander")
+    _, first, second = await at_spec_approval(pool)
+    page = (await client.get("/features/3/spec")).text
+    assert f'href="/features/3/spec/pdf?rev={second.id}"' in page
+    pdf = await client.get("/features/3/spec/pdf")
+    assert pdf.status_code == 200 and pdf.headers["content-type"] == "application/pdf"
+    assert pdf.content.startswith(b"%PDF-")
+    assert pdf.headers["content-disposition"] == 'attachment; filename="F-3-spec-v1.pdf"'
+    older = await client.get(f"/features/3/spec/pdf?rev={first.id}")
+    assert older.status_code == 200 and older.content != pdf.content
+    assert (await client.get("/features/3/spec/pdf?rev=999")).status_code == 404
+    assert (await client.get("/features/3/plan/pdf")).status_code == 404  # no plan yet
+    assert (await client.get("/features/3/tasks/pdf")).status_code == 404

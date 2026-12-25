@@ -65,6 +65,7 @@ from sf.pipelines.delivery.coder import Coder
 from sf.pipelines.delivery.deploys import DeployTracker
 from sf.pipelines.delivery.reviewer import Reviewer
 from sf.pipelines.delivery.verifier import VerificationStore, Verifier
+from sf.pipelines.planning.critic import Critic, CritiqueStore
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.repos import Repos, supervise
@@ -285,6 +286,8 @@ async def serve(
         plan_drafts=decomposer.drafts,
         tasks=TaskStore(pool),
         ledger=ledger,
+        critic=Critic(agent, mirrors, budget_usd=budget[AgentRole.SPEC_CRITIC]),
+        critiques=CritiqueStore(pool),
         # The verifier runs tests, so like the coder only in the docker sandbox.
         verifier=Verifier(
             agent,

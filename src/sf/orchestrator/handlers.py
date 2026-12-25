@@ -59,6 +59,8 @@ def make_handlers(
             handlers["gate.check"] = planning.gate_check
             handlers["spec.edit"] = planning.edit
             handlers["plan.edit"] = planning.edit
+        if planning.critic is not None:
+            handlers["doc.critique"] = planning.critique
         if planning.tasks is not None:
             handlers["plan.apply"] = planning.apply_plan
         if planning.verifier is not None:

@@ -20,6 +20,7 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import Any, Literal, NamedTuple
 
+from sf.agents.base import AgentError
 from sf.agents.ledger import Ledger
 from sf.gate.evaluator import Verdict
 from sf.gate.keeper import Gatekeeper
@@ -36,6 +37,7 @@ from sf.orchestrator.feature import (
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.tasks import BUSY, DONE, PlanApplier, Task, TaskState, TaskStore
 from sf.pipelines.delivery.verifier import Verifier, followups, render_report
+from sf.pipelines.planning.critic import Critic, Critique, CritiqueStore
 from sf.pipelines.planning.decomposer import Decomposer, LiveTask, PlanDraft, PlanDraftStore
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.pipelines.planning.spec_writer import (
@@ -77,6 +79,28 @@ PLAN = Doc("plan", S.DECOMPOSING, S.PLAN_REVIEW, S.PLAN_APPROVAL)
 DOCS = {d.kind: d for d in (SPEC, PLAN)}
 
 
+def critic_lines(critique: Critique | None, kind: str) -> tuple[str, str]:
+    """What the critic found, for the transition's reason and the review note."""
+    if critique is None:
+        return "no critic", ""
+    if critique.error:
+        return "the critic failed", (f"The {kind} critic couldn't run, so nobody checked this "
+                                     "revision before you. ")  # fmt: skip
+    blocking, suggestions = len(critique.blocking), len(critique.suggestions)
+    rounds = f" after {critique.round - 1} revision{'s' if critique.round > 2 else ''}" if (
+        critique.round > 1) else ""  # fmt: skip
+    if blocking:
+        said = f"the critic still sees {blocking} blocking problem{'s' if blocking > 1 else ''}"
+        return said + rounds, (f"The {kind} critic still sees **{blocking} blocking "
+                               f"problem{'s' if blocking > 1 else ''}**{rounds}: see them on "
+                               "the screen. ")  # fmt: skip
+    extra = f", {suggestions} suggestion{'s' if suggestions > 1 else ''}" if suggestions else ""
+    return f"critic: no blocking problems{extra}{rounds}", (
+        f"The {kind} critic found no blocking problems{rounds}"
+        + (f" and has {suggestions} suggestion{'s' if suggestions > 1 else ''} on the screen"
+           if suggestions else "") + ". ")  # fmt: skip
+
+
 def feature_link(feature: Feature, ui_url: str | None) -> str:
     """`F-<n>`, linked to its page in the factory UI when the UI's address is known."""
     label = f"F-{feature.number}"
@@ -101,6 +125,8 @@ class PlanningFlow:
         tasks: TaskStore | None = None,
         ledger: Ledger | None = None,
         verifier: Verifier | None = None,
+        critic: Critic | None = None,
+        critiques: CritiqueStore | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
@@ -116,6 +142,9 @@ class PlanningFlow:
         self.tasks = tasks
         self.ledger = ledger
         self.verifier = verifier
+        self.critic = critic
+        self.critiques = critiques
+        assert critic is None or critiques is not None, "a critic needs somewhere to save"
 
     # ---- job handlers ----------------------------------------------------------------
 
@@ -499,23 +528,88 @@ class PlanningFlow:
             f"/{doc.kind}" if doc else ""
         )
 
-    async def _to_approval(self, feature: Feature, doc: Doc) -> Feature:
-        """`*_review` → `*_approval`: critics will run in between (roadmap 1.6, 1.8); for
-        now the revision goes straight to the people the gate names."""
+    async def critique(self, job: Job) -> dict[str, Any]:
+        """`doc.critique`: the critic reviews the revision in `*_review` (§5.2). Blocking
+        findings send it back to the writer, up to `limits.max_critic_rounds` times; then,
+        or when it finds nothing blocking (or fails), the revision goes to people."""
+        assert self.critic is not None and self.critiques is not None
+        p = job.payload
+        doc = DOCS[p["kind"]]
+        feature = await self.store.get(p["repo"], p["number"])
+        if feature is None or feature.state != doc.review:
+            return {"ignored": f"not in {doc.kind} review"}
+        draft = await self.current_draft(feature, doc)
+        assert draft is not None
+        found = await self.critiques.for_job(job.id)  # a retried job doesn't pay twice
+        if found is None:
+            found = await self._run_critic(job, feature, doc, draft)
+            feature = await self.store.add_cost(feature, found.cost_usd)
+        policy = await self.policy(feature.repo)
+        if found.blocking and found.round <= policy.limits.max_critic_rounds:
+            n = len(found.blocking)
+            feature = await self.store.transition(
+                feature, doc.drafting,
+                reason=f"the {doc.kind} critic found {n} blocking problem{'s' if n > 1 else ''}"
+                f" (round {found.round})",
+                data={"critic_rounds": found.round,
+                      "revision": {"from": draft.id, "kind": doc.kind, "critique": found.id}},
+            )  # fmt: skip
+        else:
+            feature = await self._to_approval(feature, doc, found)
+        feature = await self.advance(feature)
+        return {"state": feature.state.value, "critique": found.id,
+                "blocking": len(found.blocking), "cost_usd": float(found.cost_usd)}  # fmt: skip
+
+    async def _run_critic(
+        self, job: Job, feature: Feature, doc: Doc, draft: SpecDraft | PlanDraft
+    ) -> Critique:
+        assert self.critic is not None and self.critiques is not None
+        writer_role = "spec_writer" if doc is SPEC else "decomposer"
+        writer = (await self.ledger.last_backend(feature.repo, feature.number, writer_role)
+                  if self.ledger else None)  # fmt: skip
+        spec = ""
+        if doc is PLAN and (spec_draft := await self.current_draft(feature, SPEC)):
+            spec = spec_draft.markdown
+        fields: dict[str, Any] = {
+            "repo": feature.repo, "feature": feature.number, "kind": doc.kind,
+            "draft_id": draft.id, "job_id": job.id,
+            "round": feature.data.get("critic_rounds", 0) + 1, "writer_backend": writer,
+        }  # fmt: skip
+        try:
+            out, backend, cost = await self.critic.review(
+                doc.kind, feature.repo, number=feature.number, title=feature.title,
+                request=feature.description, path=draft.path, document=draft.markdown,
+                ref=draft.base_sha, spec=spec, writer_backend=writer,
+            )  # fmt: skip
+        except AgentError as exc:
+            log.warning("F-%s %s critic failed: %s", feature.number, doc.kind, exc)
+            cost = Decimal(str(exc.usage.cost_usd)) if exc.usage else Decimal(0)
+            return await self.critiques.save(**fields, backend="", summary="", findings=[],
+                                             cost_usd=cost, error=str(exc)[:1000])  # fmt: skip
+        return await self.critiques.save(**fields, backend=backend.value, summary=out.summary,
+                                         findings=out.findings, cost_usd=cost,
+                                         error=None)  # fmt: skip
+
+    async def _to_approval(
+        self, feature: Feature, doc: Doc, critique: Critique | None = None
+    ) -> Feature:
+        """`*_review` → `*_approval`: the revision goes to the people the gate names, with
+        what the critic found (if a critic ran)."""
         draft = await self.current_draft(feature, doc)
         assert draft is not None
         await self._reply_in_threads(feature, doc, draft)
         label = f"spec v{draft.version}" if doc is SPEC else f"plan rev {draft.revision}"  # type: ignore[union-attr]
+        said, line = critic_lines(critique, doc.kind)
         feature = await self.store.transition(
-            feature, doc.approval,
-            reason=f"{label} ready for review (critics not built yet)",
+            feature, doc.approval, reason=f"{label} ready for review ({said})",
+            data={"critic_rounds": 0},
         )  # fmt: skip
         link = f"[review it]({self.page_url(feature, doc)})" if self.ui_url else "review it"
         await self.notes.post(
             feature.repo, feature.number,
             f"The {label} is ready for review: {link} on the **{doc.kind.capitalize()}** "
-            f"screen.\n\n> {draft.summary}\n\nApprove it, or comment and request changes to "
-            "have it revised.",
+            f"screen.\n\n> {draft.summary}\n\n{line}Approve it, or comment and request "
+            "changes to have it revised.",
             kind="question", marker=f"{doc.kind}-review:{feature.repo}:{draft.id}",
         )  # fmt: skip
         return feature
@@ -627,6 +721,9 @@ class PlanningFlow:
             for a in await self.gatekeeper.approvals.for_item(self.item(feature, doc)):
                 if a.subject == subject and a.verdict == "request_changes" and a.body:
                     notes.append(ReviewNote(author=a.username, body=a.body))
+        if info.get("critique") and self.critiques is not None:
+            critique = await self.critiques.get(info["critique"])
+            notes.append(ReviewNote(author=f"{doc.kind} critic (agent)", body=critique.notes()))
         if self.threads is not None:
             for t in await self.threads.open_threads(self.item(feature, doc)):
                 said = [t.root, *t.replies]
@@ -941,7 +1038,13 @@ class PlanningFlow:
                 log.info("feature #%s: spec.draft job %s", feature.number, job_id)
         for doc in (SPEC, PLAN):
             if feature.state == doc.review and self.gatekeeper is not None:
-                feature = await self._to_approval(feature, doc)
+                if self.critic is not None:
+                    info = feature.data.get(doc.draft_key) or {}
+                    await self._enqueue("doc.critique", feature, payload={"kind": doc.kind},
+                                        suffix=f"{doc.kind}-{info.get('id')}:"
+                                        f"{feature.updated_at.isoformat()}")  # fmt: skip
+                else:
+                    feature = await self._to_approval(feature, doc)
             if feature.state == doc.approval and self.gatekeeper is not None:
                 # The gate runs on every new revision, approval and change request; the
                 # reconciler's tick re-runs it (a commit PR waiting on CI, a policy change).
@@ -971,13 +1074,19 @@ class PlanningFlow:
         return feature
 
     async def _enqueue(
-        self, kind: str, feature: Feature, *, suffix: str | None = None, max_attempts: int = 5
+        self,
+        kind: str,
+        feature: Feature,
+        *,
+        suffix: str | None = None,
+        max_attempts: int = 5,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         """A job for the state the feature is in, once per entry into that state."""
         when = suffix or feature.updated_at.isoformat()
         job_id = await self.queue.enqueue(
             kind,
-            {"repo": feature.repo, "number": feature.number},
+            {"repo": feature.repo, "number": feature.number, **(payload or {})},
             key=f"{kind}:{feature.repo}#{feature.number}:{when}",
             max_attempts=max_attempts,
         )

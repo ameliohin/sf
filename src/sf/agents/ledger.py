@@ -100,6 +100,17 @@ class Ledger:
                     (cost, request.repo, request.feature, request.task),
                 )
 
+    async def last_backend(self, repo: str, feature: int, role: str) -> str | None:
+        """The backend of the feature's latest successful run of `role`."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT backend FROM agent_runs WHERE repo = %s AND feature = %s AND role = %s"
+                " AND ok ORDER BY id DESC LIMIT 1",
+                (repo, feature, role),
+            )
+            row = await cur.fetchone()
+        return row["backend"] if row else None
+
     async def spent_today(self, repo: str, *, now: datetime | None = None) -> Decimal:
         async with self.pool.connection() as conn:
             cur = await conn.execute(

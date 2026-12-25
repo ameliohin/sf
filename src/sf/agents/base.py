@@ -47,6 +47,8 @@ class AgentRequest(BaseModel):
     repo: str = ""
     feature: int | None = None
     task: str | None = None
+    avoid_backend: Backend | None = None
+    """Run on another backend if one is offered: the author's, for a critic (the router)."""
     started: Callable[[Path], Awaitable[None]] | None = Field(default=None, exclude=True)
     """Called with the transcript's path before the agent starts, so the screens can show
     the run while it is written (the router sets it)."""

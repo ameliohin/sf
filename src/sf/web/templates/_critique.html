@@ -1,0 +1,31 @@
+{# What the spec or plan critic found in this revision (1.6, 1.8). Needs `critique`, `critique_rounds`. #}
+{% set c = critique %}
+<section class="card critique{% if c.blocking %} critique-blocking{% elif not c.error %} critique-ok{% endif %}" aria-labelledby="critic-h">
+  <h2 id="critic-h">{{ kind|capitalize }} critic</h2>
+  {% if c.error %}
+  <p>The critic couldn't run on this revision, so nobody checked it before you.</p>
+  <details><summary>Why</summary><pre>{{ c.error }}</pre></details>
+  {% else %}
+  <p><strong>{% if c.blocking %}{{ c.blocking|length }} blocking problem{{ "s" if c.blocking|length > 1 }}{% else %}No blocking problems{% endif %}{% if c.suggestions %}, {{ c.suggestions|length }} suggestion{{ "s" if c.suggestions|length > 1 }}{% endif %}</strong>
+    <span class="muted small">· on {{ c.backend }}{% if c.writer_backend %}{% if c.cross_model %}, another model than the writer's ({{ c.writer_backend }}){% else %}, the writer's own backend: no other was available{% endif %}{% endif %} · ${{ "%.2f"|format(c.cost_usd) }}</span></p>
+  {% if c.summary %}<p>{{ c.summary }}</p>{% endif %}
+  {% if c.blocking and reviewing %}<p class="muted small">{% if c.round > 1 %}The writer already revised it {{ c.round - 1 }} time{{ "s" if c.round > 2 }} for the critic: the policy's limit (<code>max_critic_rounds</code>), so the rest is yours to judge.{% else %}Automatic revisions for the critic are off (<code>max_critic_rounds: 0</code>): yours to judge.{% endif %}</p>{% endif %}
+  {% for f in c.blocking + c.suggestions %}
+  <div class="finding finding-{{ f.severity }}">
+    <span class="tag{% if f.severity == 'blocking' %} warn{% endif %}">{{ f.severity }}</span>
+    {% if f.ref %}{% if f.ref in anchors %}<a href="#{{ f.ref|anchor_id }}">{{ f.ref }}</a>{% else %}<strong>{{ f.ref }}</strong>{% endif %}{% endif %}
+    <div class="prose small">{{ f.problem|markdown }}</div>
+    {% if f.fix %}<div class="prose small muted"><strong>Fix:</strong> {{ f.fix|markdown }}</div>{% endif %}
+  </div>
+  {% endfor %}
+  {% endif %}
+  {% if critique_rounds|length > 1 %}
+  <details class="history"><summary>Earlier critic rounds ({{ critique_rounds|length - 1 }})</summary>
+    <ol class="steps">
+      {% for r in critique_rounds if r.id != c.id %}
+      <li><a href="?rev={{ r.draft_id }}">Revision {{ r.draft_id }}</a>: {% if r.error %}the critic failed{% else %}{{ r.blocking|length }} blocking, {{ r.suggestions|length }} suggestion{{ "s" if r.suggestions|length != 1 }}{% endif %} <span class="muted">· {{ r.created_at|when }}</span></li>
+      {% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+</section>

@@ -165,6 +165,8 @@ class Limits(_Strict):
     budget_usd_per_day: float | None = Field(default=None, gt=0)
     # Rounds of follow-up tasks a failed verification plans by itself; then a person decides.
     max_followup_rounds: int = Field(default=2, ge=0)
+    # Revisions a spec or plan critic may send back to the writer before people review it.
+    max_critic_rounds: int = Field(default=2, ge=0)
 
 
 class Reminders(_Strict):

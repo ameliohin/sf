@@ -171,10 +171,10 @@ Every state can also move to `blocked_human` (retries used up, budget exceeded, 
 - **spec_drafting:**
   - The agent builds an impact map (§7) and writes `spec.md` using the template (§5.1). The draft is stored as a new revision.
   - After changes are requested, the writer starts from the latest revision, including any human edits, plus every open comment thread.
-- **spec_review:** Deterministic checks and critic agents (§5.2). Findings go back to the writer, up to `max_review_rounds` times.
+- **spec_review:** Deterministic checks and the spec critic (§5.2). Blocking findings go back to the writer, up to `limits.max_critic_rounds` times. The UI calls this state "spec critic"; people review in `spec_approval`.
 - **spec_approval:** SF notifies the roles the policy names (§6.4) and waits. When the gate passes, SF commits the spec (§6.1).
 - **decomposing:** The decomposer works from the **committed** spec and returns a plan (§5.3).
-- **plan_review:** Deterministic validation (`sf/validate`) and a plan critic agent.
+- **plan_review:** Deterministic validation (`sf/validate`) and the plan critic, with the same loop ("plan critic" in the UI).
 - **plan_approval:** Same as spec approval, with plan reviewers. Once the plan is committed, SF creates or updates the tasks (§5.4).
 - **in_delivery:** Tasks run the delivery flow.
 - **verifying:** See §5.6.
@@ -278,7 +278,9 @@ A failed `sf/validate` blocks approval. A human can't overrule it.
 
 **LLM critics:** completeness, consistency with `docs/adr/*` and existing specs, security and privacy, testability of each AC, and scope creep.
 
-Each critic returns structured findings: `{severity, section, finding, suggestion}`. Blocking findings send the spec back to drafting. The rest are shown on the spec review screen.
+Each critic returns structured findings: `{severity, ref, problem, fix}`, where `ref` is a section, AC or task. Blocking findings send the document back to its writer as review notes (the writer may keep it and say why), up to `limits.max_critic_rounds` times (2); suggestions aren't sent back. Then, or when nothing is blocking, the revision goes to people, and the review screen shows the critique: what is still blocking, the suggestions, the backend it ran on, earlier rounds. One critic per document today (spec, plan) covering all the checks above; a critic runs read-only on the commit the draft was written from.
+
+**Cross-model.** The router runs a critic on another backend than the writer's latest run (the ledger knows it): the critic's own routes on other backends first, else any other backend the factory offers with its default model; the writer's backend only when no other can run. **A critic never stops a feature:** if it fails, the revision goes to people with a note that nobody checked it.
 
 ### 5.3 Plan: `plan.md`
 
@@ -602,6 +604,7 @@ limits:
   budget_usd_per_feature: 40
   budget_usd_per_day: 20          # optional: this repo's agent runs per local day
   max_followup_rounds: 2          # follow-up plans a failed verification starts by itself (0: none)
+  max_critic_rounds: 2            # revisions a spec or plan critic asks for before people review
 
 reminders:
   remind_after: 24h

@@ -50,6 +50,7 @@ limits:
   budget_usd_per_feature: 40
   # budget_usd_per_day: 20       # this repo's agent runs per day; new work waits for tomorrow
   max_followup_rounds: 2          # follow-up plans a failed verification starts by itself
+  # max_critic_rounds: 2          # revisions a spec or plan critic asks for before people review
 
 reminders:
   remind_after: 24h

@@ -54,10 +54,10 @@ DEFAULT_BUDGETS: dict[AgentRole, float] = {
     AgentRole.VERIFIER: 2.0,
 }
 
-# The roles the factory runs today; the others are planned (triage, the critics).
+# The roles the factory runs today; triage is planned (1.5).
 ACTIVE_ROLES = (
-    AgentRole.SPEC_WRITER, AgentRole.DECOMPOSER, AgentRole.CODER,
-    AgentRole.CODE_REVIEWER, AgentRole.VERIFIER,
+    AgentRole.SPEC_WRITER, AgentRole.SPEC_CRITIC, AgentRole.DECOMPOSER, AgentRole.PLAN_CRITIC,
+    AgentRole.CODER, AgentRole.CODE_REVIEWER, AgentRole.VERIFIER,
 )  # fmt: skip
 
 # (author, the role that reviews its work): a reviewer should run on another backend.
@@ -66,6 +66,9 @@ REVIEW_PAIRS = (
     (AgentRole.DECOMPOSER, AgentRole.PLAN_CRITIC),
     (AgentRole.CODER, AgentRole.CODE_REVIEWER),
 )
+
+# Critics the router moves to another backend than the writer's when one is offered.
+CROSS_MODEL = (AgentRole.SPEC_CRITIC, AgentRole.PLAN_CRITIC)
 
 # Model names the backends' CLIs take: aliases or full ids, never anything a shell or a
 # flag parser could read as more than one argument.
@@ -335,6 +338,9 @@ def check(
             if reviewer not in ACTIVE_ROLES:
                 continue
             a, r = snapshot.routes(author, repo)[0], snapshot.routes(reviewer, repo)[0]
+            spare = status is None or any(b != a.backend and not why for b, why in status.items())
+            if reviewer in CROSS_MODEL and spare:
+                continue  # the router runs a critic on another backend by itself
             if a.backend == r.backend:
                 where = f" in {repo}" if repo else ""
                 issues.append(Issue("warning", f"{reviewer.value} reviews {author.value}'s work "

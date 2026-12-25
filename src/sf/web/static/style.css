@@ -440,3 +440,10 @@ ol.run-steps .prose { margin-top: 4px; }
 .step-failed .step-title { color: var(--error); }
 .step-running { border-left-style: dashed !important; }
 .step-detail { color: var(--muted); }
+
+/* Spec and plan critics (1.6, 1.8) */
+.critique-blocking { border-left: 3px solid var(--error); }
+.critique-ok { border-left: 3px solid #3a8f5c; }
+.critique .finding { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+.critique .finding .prose { margin-top: 4px; }
+.critique .finding .prose p { margin: 0 0 4px; }

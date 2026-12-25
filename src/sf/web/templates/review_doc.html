@@ -66,6 +66,14 @@
   {% endif %}
 </section>
 
+{% if critic_running %}
+<p class="notice" role="status" aria-busy="true">The {{ kind }} critic is reviewing this revision. If it finds blocking problems, the {{ "spec writer" if kind == "spec" else "decomposer" }} revises it first; then it comes to you{% if live %}. This page follows{% endif %}.</p>
+{% endif %}
+{% if critic_revising %}
+<p class="notice" role="status" aria-busy="true">The {{ "spec writer" if kind == "spec" else "decomposer" }} is revising this {{ kind }} for the critic's blocking problems below; the new revision comes to you once the critic has checked it{% if live %}. This page follows{% endif %}.</p>
+{% endif %}
+{% if critique %}{% include "_critique.html" %}{% endif %}
+
 {% if draft.issues %}
 <section class="card problems" aria-labelledby="problems-h">
   <h2 id="problems-h">Validation problems ({{ draft.issues|length }})</h2>

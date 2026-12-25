@@ -38,7 +38,9 @@ class FeatureState(StrEnum):
 
     @property
     def display(self) -> str:
-        return self.value.replace("_", " ")
+        # The review states are the critic's: people review in the approval states.
+        named = {"spec_review": "spec critic", "plan_review": "plan critic"}
+        return named.get(self.value, self.value.replace("_", " "))
 
 
 S = FeatureState

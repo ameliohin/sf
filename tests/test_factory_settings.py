@@ -101,7 +101,9 @@ def test_checks_warn_about_backends_that_cant_run_and_a_reviewer_on_the_coders_b
     assert ("warning", "agy isn't offered by this factory (used by "
             f"{A}: verifier): those runs go to the next route") in text  # fmt: skip
     assert any(m.startswith("codex: no Codex credentials. Until then") for _, m in text)
-    assert not any("reviews" in m for _, m in text)  # coder on codex, reviewer on claude
+    assert not any("code_reviewer reviews" in m for _, m in text)  # coder on codex
+    # Codex can't run, so the critics would share the writers' backend: that is said.
+    assert any(m.startswith("spec_critic reviews spec_writer's work") for _, m in text)
 
     same = FactorySettings(fallback=[r(CLAUDE)])
     assert [i.message for i in check(same)] == [

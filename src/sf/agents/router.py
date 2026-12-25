@@ -87,11 +87,23 @@ class RoutingBackend:
             wanted = [Route(backend=b) for b in [*self.routes.get(role, []), *self.fallback]]
         return [r for r in dict.fromkeys(wanted) if r.backend in self.backends]
 
+    def cross_model(self, steps: list[Route], avoid: Backend | None) -> list[Route]:
+        """Another backend than `avoid` first (a critic or reviewer on another model than
+        the author's): the role's own routes on other backends, else any other backend
+        this factory offers, with its default model. `avoid` stays as the last resort."""
+        if avoid is None:
+            return steps
+        others = [r for r in steps if r.backend != avoid]
+        if not others:
+            spare = next((b for b in self.backends if b != avoid), None)
+            others = [Route(backend=spare)] if spare else []
+        return [*others, *(r for r in steps if r.backend == avoid)]
+
     def order(self, role: AgentRole, repo: str = "") -> list[Backend]:
         return list(dict.fromkeys(r.backend for r in self.steps(role, repo)))
 
     async def run(self, request: AgentRequest) -> AgentResult:
-        steps = self.steps(request.role, request.repo)
+        steps = self.cross_model(self.steps(request.role, request.repo), request.avoid_backend)
         if not steps:
             raise AgentUnavailable(f"no backend available for {request.role}")
         reasons = []

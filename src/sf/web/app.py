@@ -86,6 +86,7 @@ from sf.orchestrator.pulls import Pull, PullStore
 from sf.orchestrator.tasks import BUSY, TaskState, TaskStore
 from sf.passkeys import PasskeyError, Passkeys, PasskeyStore, parse_credential
 from sf.pipelines.delivery.verifier import VerificationStore, followups
+from sf.pipelines.planning.critic import CritiqueStore
 from sf.pipelines.planning.decomposer import PlanDraftStore
 from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
 from sf.pipelines.planning.spec_writer import SpecDraftStore
@@ -377,6 +378,7 @@ def create_app(
     merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
     verifications = VerificationStore(pool)
     runs = RunStore(pool)
+    critiques = CritiqueStore(pool)
     telegram = TelegramStore(pool)
     live = live or LiveSettings(SettingsStore(pool))
     inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
@@ -1093,6 +1095,13 @@ def create_app(
             == chosen.id and feature.state != approval_state else None,
             "runs": await runs.for_feature(feature.repo, feature.number,
                                            roles=DOC_ROLES[kind]),
+            "critique": await critiques.for_draft(kind, chosen.id),
+            "critique_rounds": await critiques.for_feature(feature.repo, feature.number, kind),
+            "critic_running": chosen.id == current
+            and feature.state == (S.SPEC_REVIEW if kind == "spec" else S.PLAN_REVIEW),
+            "critic_revising": chosen.id == current
+            and feature.state == (S.SPEC_DRAFTING if kind == "spec" else S.DECOMPOSING)
+            and bool((feature.data.get("revision") or {}).get("critique")),
         }  # fmt: skip
         if kind == "plan":
             plan = _parse_plan_or_none(chosen.markdown)

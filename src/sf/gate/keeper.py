@@ -20,9 +20,12 @@ from sf.models.policy import Policy
 from sf.models.spec import SpecParseError, parse_spec
 from sf.policy import POLICY_PATH, load_policy
 from sf.repo.codeowners import LOCATIONS, CodeOwners
+from sf.repo.paths import allowed
 
 from .evaluator import (
     AGENT,
+    FACTORY_ADMINS,
+    FACTORY_FILES,
     Directory,
     GateKind,
     OwnersOf,
@@ -151,9 +154,17 @@ class Gatekeeper:
             reqs.append(Requirement(role="code_reviewer", members=[AGENT], people=[AGENT],
                                     approved_by=approved_by))  # fmt: skip
         humans: list[Requirement] = []
+        admins = await self._factory_admins(policy, files)
+        if admins:  # `.factory/` isn't a package: its owners are the factory admins
+            packages = [p for p in packages if p != ".factory" and not p.startswith(".factory/")]
         if notes or agent == "none":
             humans = requirements(policy, policy.gates.code.require, feature_owner=feature_owner,
                                   packages=packages, codeowners=codeowners)  # fmt: skip
+        if admins:
+            # The policy and config: `factory_admins` approve. A change to nothing else
+            # needs only them, one that changes code too needs the code's owners as well.
+            only = all(allowed(p, FACTORY_FILES) for p in _paths(files))
+            humans = [admins] if only else [*humans, admins]
         verdict = await evaluate(
             humans, await self.approvals.for_item(item), subject=head_sha,
             solo_mode=policy.solo_mode, directory=self.directory(),
@@ -162,6 +173,20 @@ class Gatekeeper:
         )  # fmt: skip
         verdict.requirements = [*reqs, *verdict.requirements]
         return verdict, policy
+
+    async def _factory_admins(
+        self, policy: Policy, files: list[dict[str, Any]]
+    ) -> Requirement | None:
+        """The `factory_admins` requirement of a change to `.factory/`, judged by the
+        policy on main (a change never approves itself). If its admins match nobody, the
+        factory's admin users decide, so the change can still be approved."""
+        if not any(allowed(p, FACTORY_FILES) for p in _paths(files)):
+            return None
+        members = list(policy.roles.factory_admins)
+        directory = self.directory()
+        if not [m for m in members if await directory.members(m)]:
+            members = [FACTORY_ADMINS]
+        return Requirement(role="factory_admins", members=members)
 
     async def report(
         self, repo_name: str, sha: str, verdict: Verdict, *, merged: bool = False,
@@ -213,6 +238,12 @@ class Gatekeeper:
         )  # fmt: skip
         log.info("#%s merged at %s as %s", pr["number"], head[:7], merge_sha[:7])
         return MergeOutcome(merged=True, merge_sha=merge_sha)
+
+
+def _paths(files: list[dict[str, Any]]) -> list[str]:
+    return [f["filename"] for f in files] + [
+        f["previous_filename"] for f in files if f.get("previous_filename")
+    ]
 
 
 def _self_ok(policy: Policy, author: str | None) -> list[str]:

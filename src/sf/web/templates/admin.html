@@ -8,12 +8,13 @@
   <p class="muted">The repos the GitHub App covers, and those with features from before. Turn SF off for a repo to stop all its work: SF doesn't poll it, merge in it or start agents for it, and its queued jobs wait. An agent already running finishes. Its features stay here; turn it on again to carry on where it stopped.</p>
   {% if not repo_switches %}<p class="empty">No repo yet: the App's installation covers none.</p>{% else %}
   <table class="list">
-    <thead><tr><th scope="col">Repo</th><th scope="col">SF</th><th scope="col"></th></tr></thead>
+    <thead><tr><th scope="col">Repo</th><th scope="col">SF</th><th scope="col">Policy</th><th scope="col"></th></tr></thead>
     <tbody>
       {% for repo, off, installed in repo_switches %}
       <tr>
         <td><a href="https://github.com/{{ repo }}">{{ repo }}</a>{% if not installed %} <span class="muted small">not covered by the App now</span>{% endif %}</td>
         <td>{% if off %}<span class="tag warn">off</span> <span class="small muted">by {{ off.disabled_by }}, {{ off.disabled_at|when }}</span>{% elif installed %}<span class="tag run-ok">on</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td>{% if not off %}<a href="/admin/policy?repo={{ repo|urlencode }}">Edit policy</a>{% endif %}</td>
         <td>{% if off or installed %}
           <form method="post" action="/admin/repos/switch">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

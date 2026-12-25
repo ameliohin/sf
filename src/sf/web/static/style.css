@@ -447,3 +447,8 @@ ol.run-steps .prose { margin-top: 4px; }
 .critique .finding { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
 .critique .finding .prose { margin-top: 4px; }
 .critique .finding .prose p { margin: 0 0 4px; }
+
+/* The policy editor (5.7) */
+textarea.code { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; }
+.numbers { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 16px; }
+.numbers input { width: 8em; }

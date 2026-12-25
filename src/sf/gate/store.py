@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from sf.accounts import TeamStore, UserStore
 from sf.db import Pool
-from sf.gate.evaluator import Approval, GateKind
+from sf.gate.evaluator import FACTORY_ADMINS, Approval, GateKind
 
 
 def content_hash(text: str) -> str:
@@ -296,4 +296,5 @@ class AccountDirectory:
                 table["@" + u.github_login.lower()] = {u.username}
         for team in await self.teams.list():
             table[f"team:{team.name}"] = {m for m in team.members if m in names}
+        table[FACTORY_ADMINS] = {u.username for u in active if u.is_admin}
         return table

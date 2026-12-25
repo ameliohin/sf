@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Policy · Software Factory{% endblock %}
+{% block content %}
+{% macro hidden_state() %}
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="repo" value="{{ repo }}">
+<input type="hidden" name="base_policy" value="{{ base_policy }}">
+<input type="hidden" name="base_config" value="{{ base_config }}">
+<textarea name="original_policy" hidden>
+{{ original_policy }}</textarea>
+<textarea name="original_config" hidden>
+{{ original_config }}</textarea>
+{% endmacro %}
+{% macro diff_block(rows) %}<pre class="diff">{% for kind, line in rows %}<span class="d-{{ kind }}">{{ {"add": "+", "del": "-", "ctx": " ", "hunk": ""}[kind] }}{{ line }}</span>{% endfor %}</pre>{% endmacro %}
+
+<p class="small"><a href="/admin">Admin</a> / Policy</p>
+<h1>Policy</h1>
+<p class="muted">Who approves what in a repo, its limits and reminders live in the repo's <code>{{ policy_path or ".factory/policy.yaml" }}</code> and <code>{{ config_path or ".factory/config.yaml" }}</code>, versioned with its code. Changing them here doesn't change them at once: SF opens a pull request, which <code>factory_admins</code> (as the policy on <code>main</code> names them) approve on its page, and merges it then. Your comments in the files stay as they are.</p>
+
+{% if not repos %}
+<p class="empty">No repo SF is on for.</p>
+{% else %}
+{% if repos|length > 1 %}
+<nav class="periods small" aria-label="Repo">
+  {% for r in repos %}{% if not loop.first %} · {% endif %}<a href="/admin/policy?repo={{ r|urlencode }}"{% if r == repo %} aria-current="page"{% endif %}>{{ r }}</a>{% endfor %}
+</nav>
+{% endif %}
+
+{% if queued %}<p class="notice" role="status">Opening the pull request: it shows here within seconds while <code>sf serve</code> runs.</p>{% endif %}
+{% if last_job and not queued %}
+  {% set r = last_job.result or {} %}
+  {% if last_job.status.value in ("queued", "running") %}<p class="notice" role="status">A policy change is being opened as a pull request.</p>
+  {% elif r.refused %}<p class="error" role="alert">The last proposal wasn't opened: {{ r.refused }}</p>
+  {% elif last_job.status.value in ("failed", "dead") %}<p class="error" role="alert">The last proposal failed: {{ (last_job.last_error or "")[:300] }}</p>{% endif %}
+{% endif %}
+{% if open_pr %}
+<p class="notice" role="status">A policy change waits for approval: <a href="/pulls/{{ open_pr.repo }}/{{ open_pr.number }}">pull request #{{ open_pr.number }}</a>{% if open_pr.data.opened_by %}, by {{ open_pr.data.opened_by }}{% endif %}. The editor starts from its files, and a new proposal updates it.</p>
+{% endif %}
+{% if unavailable %}<p class="error" role="alert">{{ unavailable|markdown_inline }}</p>{% endif %}
+{% for n in notes or [] %}<p class="notice small" role="note">{{ n|markdown_inline }}</p>{% endfor %}
+
+{% if preview %}
+<section class="card" aria-labelledby="preview-h">
+  <h2 id="preview-h">What changes</h2>
+  {% if problems %}
+  <p class="error" role="alert">It can't be proposed yet:</p>
+  <ul>{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul>
+  {% elif not preview.policy and not preview.config and policy_text == original_policy and config_text == original_config %}
+  <p class="muted">Nothing changes.</p>
+  {% else %}
+  {% for label, lines, rows in (("policy.yaml", preview.policy, preview.policy_diff), ("config.yaml", preview.config, preview.config_diff)) %}
+  {% if rows %}
+  <h3><code>{{ label }}</code></h3>
+  {% if lines %}<ul>{% for l in lines %}<li>{{ l|markdown_inline }}</li>{% endfor %}</ul>{% else %}<p class="muted small">Only comments or layout change.</p>{% endif %}
+  <details><summary class="small">The diff</summary>{{ diff_block(rows) }}</details>
+  {% endif %}
+  {% endfor %}
+  <form method="post" action="/admin/policy/propose" class="stack">
+    {{ hidden_state() }}
+    <textarea name="policy_text" hidden>
+{{ policy_text }}</textarea>
+    <textarea name="config_text" hidden>
+{{ config_text }}</textarea>
+    <label>Why (goes in the pull request) <textarea name="note" rows="2" maxlength="2000"></textarea></label>
+    <p><button type="submit">{% if open_pr %}Update pull request #{{ open_pr.number }}{% else %}Open pull request{% endif %}</button></p>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if original_policy is defined and original_policy %}
+{% if form %}
+<form method="post" action="/admin/policy/preview" class="stack card">
+  {{ hidden_state() }}
+  <input type="hidden" name="mode" value="form">
+  <h2>Who approves</h2>
+  {% set member_labels = {"factory_admins": ("Factory admins", "approve changes to this policy and override the factory's decisions"), "product_approvers": ("Product approvers", "approve specs; empty: not used"), "release_approvers": ("Release approvers", "documentation only: the repo's CD enforces releases")} %}
+  {% for key in members %}
+  <label>{{ member_labels[key][0] }} <input name="roles.{{ key }}" value="{{ form['roles.' ~ key] }}" placeholder="alexander, team:platform"> <span class="muted small">{{ member_labels[key][1] }}</span></label>
+  {% endfor %}
+  <label>Owners <textarea name="owners" rows="4" placeholder="*: alexander&#10;services/export/**: team:export">{{ form.owners }}</textarea> <span class="muted small">One line per package path glob: <code>glob: user, team:name</code>. The last line that matches a package wins; its owners are its <code>tech_owners</code>.</span></label>
+  <label><input type="checkbox" name="solo_mode" value="1"{% if form.solo_mode %} checked{% endif %}> Solo mode <span class="muted small">one approval counts for every role the approver holds, and an author may approve their own change for a role nobody else holds</span></label>
+  <label><input type="checkbox" name="forbid_self_approval" value="1"{% if form.forbid_self_approval %} checked{% endif %}> Never let an author approve their own change</label>
+
+  <h2>Limits</h2>
+  <div class="numbers">
+  {% for key, label, hint in limits %}
+  <label>{{ label }} <input name="limits.{{ key }}" value="{{ form['limits.' ~ key] }}" inputmode="decimal"> <span class="muted small">{{ hint }}</span></label>
+  {% endfor %}
+  </div>
+
+  <h2>Reminders</h2>
+  <label>Remind after <input name="reminders.remind_after" value="{{ form['reminders.remind_after'] }}" placeholder="24h"> <span class="muted small">an item waiting this long gets a reminder (<code>30m</code>, <code>24h</code>, <code>2d</code>)</span></label>
+  <label>Escalate after <input name="reminders.escalate_after" value="{{ form['reminders.escalate_after'] }}" placeholder="72h"> <span class="muted small">then the other admins are told</span></label>
+
+  <h2>Protection of main</h2>
+  <label>Main is protected by <select name="main_protection">
+    <option value="ruleset"{% if form.main_protection == "ruleset" %} selected{% endif %}>a GitHub ruleset (SF checks it)</option>
+    <option value="unprotected"{% if form.main_protection == "unprotected" %} selected{% endif %}>nothing: SF detects foreign commits instead</option>
+  </select></label>
+  <p class="muted small">Gates, risk rules and the environments smoke checks reach: in the YAML below.</p>
+  <p><button type="submit">Preview</button></p>
+</form>
+{% else %}
+<p class="error" role="alert">The form can't read these files ({{ form_error }}). Edit them as YAML below.</p>
+{% endif %}
+
+<details class="card"{% if mode == "yaml" or not form %} open{% endif %}>
+  <summary><h2>Edit as YAML</h2></summary>
+  <form method="post" action="/admin/policy/preview" class="stack">
+    {{ hidden_state() }}
+    <input type="hidden" name="mode" value="yaml">
+    <label><code>{{ policy_path }}</code> <textarea name="policy_text" rows="24" class="code" spellcheck="false">
+{{ policy_text }}</textarea></label>
+    <label><code>{{ config_path }}</code> <textarea name="config_text" rows="12" class="code" spellcheck="false">
+{{ config_text }}</textarea></label>
+    <p><button type="submit">Preview</button></p>
+  </form>
+</details>
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -173,6 +173,17 @@ class JobQueue:
             rows = await cur.fetchall()
         return [Job.model_validate(row) for row in rows]
 
+    async def latest(self, kind: str, repo: str) -> Job | None:
+        """The newest job of `kind` for `repo`."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM jobs WHERE kind = %s AND payload->>'repo' = %s"
+                " ORDER BY id DESC LIMIT 1",
+                (kind, repo),
+            )
+            row = await cur.fetchone()
+        return Job.model_validate(row) if row else None
+
     async def _update_owned(
         self, job: Job, worker: str, assignments: str, params: dict[str, Any]
     ) -> None:

@@ -27,6 +27,10 @@ AGENT = "sf:code_reviewer"
 
 # Fixed rule (§6.4): config can't take these out of human review.
 ALWAYS_HUMAN = (".github/workflows/**", ".factory/**")
+FACTORY_FILES = (".factory/**",)  # the policy and config: `factory_admins` approve (§6.3)
+FACTORY_ADMINS = "role:admins"
+"""A member every directory resolves to the factory's admin users: who approves a policy
+change when the policy's own `factory_admins` match nobody (a template's placeholder)."""
 
 
 class Directory(Protocol):

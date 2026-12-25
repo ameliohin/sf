@@ -23,7 +23,7 @@
 {% endmacro %}
 
 <h1>Settings</h1>
-<p class="muted">How the factory runs its agents: which backend and model each role uses and the most a run may spend, the fallback, and how much runs at once. Changes apply at once, with no restart: a run already going finishes as it started. Gates, roles, owners and limits live in each repo's <code>.factory/policy.yaml</code>; the database, the App and API keys in the server's environment.</p>
+<p class="muted">How the factory runs its agents: which backend and model each role uses and the most a run may spend, the fallback, and how much runs at once. Changes apply at once, with no restart: a run already going finishes as it started. Gates, roles, owners and limits live in each repo's <code>.factory/policy.yaml</code> (<a href="/admin/policy">edit it</a>: a pull request admins approve); the database, the App and API keys in the server's environment.</p>
 
 {% if multi or scope %}
 <nav class="periods small" aria-label="Scope">

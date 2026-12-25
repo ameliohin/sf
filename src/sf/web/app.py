@@ -19,13 +19,14 @@ import logging
 import re
 import socket
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 from urllib.parse import quote, urlsplit
 
 import uvicorn
+import yaml
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import (
     HTMLResponse,
@@ -41,7 +42,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup
 from pydantic import ValidationError
 
-from sf.accounts import Session, SessionStore, User, UserStore
+from sf.accounts import Session, SessionStore, TeamStore, User, UserStore
 from sf.agents.ledger import Ledger, spending_report
 from sf.agents.runs import Run, RunStore, transcript_file
 from sf.agents.transcript import read as read_transcript
@@ -82,6 +83,7 @@ from sf.orchestrator.feature import PLANNING, TERMINAL, Feature, FeatureState, F
 from sf.orchestrator.inbox import Inbox, pull_url
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.notify import NotificationStore
+from sf.orchestrator.policy import base_hash, open_policy_pull
 from sf.orchestrator.pulls import Pull, PullStore
 from sf.orchestrator.tasks import BUSY, TaskState, TaskStore
 from sf.passkeys import PasskeyError, Passkeys, PasskeyStore, parse_credential
@@ -90,6 +92,8 @@ from sf.pipelines.planning.critic import CritiqueStore
 from sf.pipelines.planning.decomposer import PlanDraftStore
 from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
 from sf.pipelines.planning.spec_writer import SpecDraftStore
+from sf.policy import POLICY_PATH
+from sf.policy import editor as policy_editor
 from sf.repos import DisabledRepos
 from sf.telegram import TelegramStore
 from sf.web.review import (
@@ -131,6 +135,11 @@ _MD = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table"
 
 def render_markdown(text: str) -> Markup:
     return Markup(_MD.render(text or ""))  # html=False above: the output is escaped
+
+
+def render_markdown_inline(text: str) -> Markup:
+    """One line of Markdown (code spans, emphasis) without the paragraph around it."""
+    return Markup(_MD.renderInline(text or ""))
 
 
 S = FeatureState
@@ -344,6 +353,10 @@ def duration(seconds: float) -> str:
     return f"{s // 3600} h {s % 3600 // 60} min"
 
 
+FileReader = Callable[[str, str, str], Awaitable[str | None]]
+"""(repo, path, ref) → the file's text, or None if it isn't there: GitHub, read only."""
+
+
 def create_app(
     pool: Pool,
     *,
@@ -358,6 +371,7 @@ def create_app(
     runs_dir: Path | None = None,
     transcript_days: int = 90,
     installed: Callable[[], list[str]] | None = None,
+    read_file: FileReader | None = None,
 ) -> FastAPI:
     """The factory UI. `repos` are the repos new features can be created in: the ones
     `sf serve` serves now (a callable, since the set changes while it runs). `installed`
@@ -391,6 +405,7 @@ def create_app(
     templates = Jinja2Templates(directory=HERE / "templates")
     templates.env.filters["when"] = lambda dt: dt.strftime("%Y-%m-%d %H:%M") if dt else ""
     templates.env.filters["markdown"] = render_markdown
+    templates.env.filters["markdown_inline"] = render_markdown_inline
     templates.env.filters["anchor_id"] = slug
     templates.env.globals["task_retryable"] = task_retryable
     templates.env.globals["static"] = static_url
@@ -1551,6 +1566,143 @@ def create_app(
         log.info("settings version %s restored by %s as %s", version,
                  session.user.username, saved)  # fmt: skip
         return RedirectResponse(settings_url(scope, f"saved={saved}"), status_code=303)
+
+    # ---- the policy editor (5.7) ----------------------------------------------------------
+
+    def policy_url(repo: str, extra: str = "") -> str:
+        return f"/admin/policy?repo={quote(repo, safe='/')}" + (f"&{extra}" if extra else "")
+
+    async def policy_repos() -> list[str]:
+        off = await disabled.names()
+        return [r for r in await known_repos() if r not in off]
+
+    async def policy_context(repo: str) -> dict[str, Any]:
+        """The editor's starting point: the open policy PR's files if there is one (a new
+        proposal updates it), else main's."""
+        current = await open_policy_pull(pulls, repo)
+        ref = current.head_ref if current else "main"
+        context: dict[str, Any] = {
+            "repo": repo, "repos": await policy_repos(), "open_pr": current, "ref": ref,
+            "limits": policy_editor.LIMITS, "members": policy_editor.MEMBER_LISTS,
+            "last_job": await queue.latest("policy.propose", repo),
+            "policy_path": POLICY_PATH, "config_path": policy_editor.CONFIG_PATH,
+        }  # fmt: skip
+        if read_file is None:
+            return context | {"unavailable": "The editor reads the files from GitHub: it works "
+                              "while `sf serve` runs the UI."}  # fmt: skip
+        try:
+            policy_raw = await read_file(repo, POLICY_PATH, ref)
+            config_raw = await read_file(repo, policy_editor.CONFIG_PATH, ref)
+        except Exception as exc:
+            log.warning("couldn't read %s's policy: %s", repo, exc)
+            return context | {"unavailable": f"GitHub didn't give the files: {exc}"}
+        policy_text, config_text, notes = policy_editor.starting_texts(policy_raw, config_raw)
+        context |= {"original_policy": policy_text, "original_config": config_text,
+                    "policy_text": policy_text, "config_text": config_text, "notes": notes,
+                    "base_policy": base_hash(policy_raw),
+                    "base_config": base_hash(config_raw)}  # fmt: skip
+        try:
+            context["form"] = policy_editor.form_values(policy_text, config_text)
+        except (ValueError, yaml.YAMLError) as exc:
+            context["form"] = None
+            context["form_error"] = str(exc).splitlines()[0][:300]
+        return context
+
+    def chosen_repo(wanted: str | None, repos: list[str]) -> str | None:
+        return wanted if wanted in repos else (repos[0] if repos else None)
+
+    @app.get("/admin/policy", response_class=HTMLResponse)
+    async def policy_page(request: Request) -> Response:
+        session = await require(request)
+        require_admin(session)
+        repo = chosen_repo(request.query_params.get("repo"), await policy_repos())
+        if repo is None:
+            return await page_for(request, session, "policy.html", {"repos": []})
+        context = await policy_context(repo)
+        context["queued"] = request.query_params.get("queued") == "1"
+        return await page_for(request, session, "policy.html", context)
+
+    async def proposed(form: dict[str, str]) -> tuple[str, str, list[str]]:
+        """The files the form or the YAML tab asks for, and what stops them."""
+        original_p = form.get("original_policy", "").replace("\r\n", "\n")
+        original_c = form.get("original_config", "").replace("\r\n", "\n")
+        if form.get("mode") == "yaml":
+            new_p = form.get("policy_text", "").replace("\r\n", "\n")
+            new_c = form.get("config_text", "").replace("\r\n", "\n")
+            new_p, new_c = (t if t.endswith("\n") or not t else t + "\n" for t in (new_p, new_c))
+        else:
+            try:
+                new_p, new_c = policy_editor.edit(original_p, original_c, form)
+            except (ValueError, yaml.YAMLError) as exc:
+                return original_p, original_c, [str(exc)]
+        users = [u.username for u in await UserStore(pool).list() if not u.disabled]
+        teams = [t.name for t in await TeamStore(pool).list()]
+        return new_p, new_c, policy_editor.check(new_p, new_c, users=users, teams=teams)
+
+    @app.post("/admin/policy/preview", response_class=HTMLResponse)
+    async def policy_preview(request: Request) -> Response:
+        """What the edit changes, checked, before anything goes to GitHub."""
+        session = await require(request)
+        form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+        check_csrf(request, session.csrf_token, form.get("csrf_token", ""))
+        require_admin(session)
+        repo = form.get("repo", "")
+        if repo not in await policy_repos():
+            raise HTTPException(404, "no such repo, or SF is off for it")
+        context = await policy_context(repo)
+        if "original_policy" not in context:
+            return await page_for(request, session, "policy.html", context)
+        new_p, new_c, problems = await proposed(form)
+        original_p = form.get("original_policy", "").replace("\r\n", "\n")
+        original_c = form.get("original_config", "").replace("\r\n", "\n")
+        if form.get("mode") != "yaml":
+            context["form"] = {k: form.get(k, "") for k in (context.get("form") or {})}
+        context |= {
+            # What the page started from, so the proposal is checked against it.
+            "original_policy": original_p, "original_config": original_c,
+            "base_policy": form.get("base_policy", ""), "base_config": form.get("base_config", ""),
+            "policy_text": new_p, "config_text": new_c, "mode": form.get("mode", "form"),
+            "problems": problems,
+            "preview": {
+                "policy": policy_editor.changes(original_p, new_p),
+                "config": policy_editor.changes(original_c, new_c),
+                "policy_diff": policy_editor.diff_rows(
+                    policy_editor.diff(original_p, new_p, POLICY_PATH)),
+                "config_diff": policy_editor.diff_rows(
+                    policy_editor.diff(original_c, new_c,
+                                       policy_editor.CONFIG_PATH)),
+            },
+        }  # fmt: skip
+        return await page_for(request, session, "policy.html", context)
+
+    @app.post("/admin/policy/propose")
+    async def policy_propose(request: Request) -> Response:
+        """Open (or update) the repo's policy PR with the previewed files."""
+        session = await require(request)
+        form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+        check_csrf(request, session.csrf_token, form.get("csrf_token", ""))
+        require_admin(session)
+        repo = form.get("repo", "")
+        if repo not in await policy_repos():
+            raise HTTPException(404, "no such repo, or SF is off for it")
+        new_p, new_c, problems = await proposed(form | {"mode": "yaml"})
+        if problems:
+            raise HTTPException(400, "the files don't pass the checks: " + "; ".join(problems))
+        original_p = form.get("original_policy", "").replace("\r\n", "\n")
+        original_c = form.get("original_config", "").replace("\r\n", "\n")
+        files = {path: text for path, text, was in ((POLICY_PATH, new_p, original_p),
+                 (policy_editor.CONFIG_PATH, new_c, original_c)) if text != was}  # fmt: skip
+        if not files:
+            return RedirectResponse(policy_url(repo), status_code=303)
+        base = {POLICY_PATH: form.get("base_policy", ""),
+                policy_editor.CONFIG_PATH: form.get("base_config", "")}  # fmt: skip
+        payload = {"repo": repo, "by": session.user.username, "files": files,
+                   "base": {p: base[p] for p in files},
+                   "note": form.get("note", "")[:2000]}  # fmt: skip
+        key = "policy.propose:" + content_hash(repr(sorted(payload.items())))
+        await queue.enqueue("policy.propose", payload, key=key, max_attempts=3)
+        log.info("policy change for %s proposed by %s", repo, session.user.username)
+        return RedirectResponse(policy_url(repo, "queued=1"), status_code=303)
 
     @app.post("/admin/repos/switch")
     async def switch_repo(

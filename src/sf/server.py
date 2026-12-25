@@ -57,6 +57,7 @@ from sf.orchestrator.inbox import Inbox
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.notify import NotificationStore, Notifier, Times
 from sf.orchestrator.planning import PlanningFlow
+from sf.orchestrator.policy import PolicyFlow
 from sf.orchestrator.pulls import PullFlow, PullStore
 from sf.orchestrator.reconciler import run_reconciler
 from sf.orchestrator.router import route
@@ -73,6 +74,7 @@ from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
 from sf.telegram import Bot, Telegram, TelegramStore, read_token
 from sf.web import bind, create_app, run_web
+from sf.web.app import FileReader
 from sf.workspace import Mirrors
 
 log = logging.getLogger(__name__)
@@ -346,6 +348,8 @@ async def serve(
         return {**(result or {}), "transcripts_deleted": removed}
 
     handlers["digest.daily"] = daily
+    handlers["policy.propose"] = PolicyFlow(lambda r: Repo(gh, r), PullStore(pool), queue,
+                                            ui_url=settings.web_public_url).propose  # fmt: skip
     if telegram is not None:
         bot = telegram
 
@@ -353,6 +357,12 @@ async def serve(
             return {"reached": await bot.test(job.payload["username"])}
 
         handlers["telegram.test"] = telegram_test
+
+    async def read_file(repo: str, path: str, ref: str) -> str | None:
+        """A file of a repo at a ref, for the policy editor (the UI never writes)."""
+        found = await Repo(gh, repo).file(path, ref)
+        return found[0] if found else None
+
     changes = Changes()
     switched = asyncio.Event()  # a repo turned off or on: re-read the served repos now
 
@@ -389,7 +399,16 @@ async def serve(
     if web_sock is not None:
         tasks.append(
             asyncio.create_task(
-                web(settings, pool, web_sock, stop, repos=repos, changes=changes, live=live),
+                web(
+                    settings,
+                    pool,
+                    web_sock,
+                    stop,
+                    repos=repos,
+                    changes=changes,
+                    live=live,
+                    read_file=read_file,
+                ),
                 name="web",
             )
         )
@@ -412,6 +431,7 @@ async def web(
     repos: Callable[[], list[str]],
     changes: Changes | None = None,
     live: LiveSettings | None = None,
+    read_file: FileReader | None = None,
 ) -> None:
     """The factory UI (§8.7) on an already bound socket, until `stop` is set. New features
     are created in one of `repos()`. Alone (`sf web`), it listens for live updates itself."""
@@ -426,7 +446,8 @@ async def web(
                      public_url=settings.web_public_url,
                      live=live or live_settings(settings, pool),
                      runs_dir=settings.state_dir / "runs",
-                     transcript_days=settings.transcript_days)  # fmt: skip
+                     transcript_days=settings.transcript_days,
+                     read_file=read_file)  # fmt: skip
     try:
         await run_web(app, sock, stop=stop, sessions=SessionStore(pool, ttl=ttl), changes=changes)
     finally:

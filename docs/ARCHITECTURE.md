@@ -564,6 +564,10 @@ Static rules can't express "the owners of the packages this spec touches must ap
 
 The policy lives in the repo, so it is versioned with the code. Changing it is a gated change that needs `factory_admins`.
 
+- **The rule.** A pull request that changes anything under `.factory/` needs a `factory_admins` approval, as the policy on `main` names them (a change never judges itself). If it changes only `.factory/`, that is the only human requirement; with code in it, the code's owners approve too. If the policy's admins match nobody (the template's placeholder in a repo that has no policy yet), the factory's admin users decide, so the change can still pass.
+- **The editor** (Admin → Repos → Edit policy, admins only) edits a repo's `policy.yaml` and `config.yaml`. A form covers who approves (the admin, product and release lists, owners), solo mode, self-approval, the limits, the reminders and how `main` is protected; the rest (gates, risk, smoke-check environments) is edited as YAML on the same page. The form changes only the lines whose value changes, so people's comments, blank lines and columns stay, and a commented-out example (`# budget_usd_per_day: 20`) is uncommented in place. Each edit is read back; a layout the form can't follow is refused, with the YAML tab as the way. Before anything leaves the factory, the preview shows what changes in words and as a diff, checked against the schema and the factory's users and teams.
+- **The proposal.** SF commits the changed files to a branch `sf/policy-<n>` and opens a pull request, which goes through the gate as a person's PR (§6.1) with the rule above; the proposer counts as its author. One policy PR per repo is open at a time: the editor starts from its files, and a new proposal adds a commit to it. A proposal made from files that changed meanwhile, on `main` or on that branch, is refused.
+
 ```yaml
 planning:
   mode: separate                  # accepted for old files; combined mode was dropped (§4.2)

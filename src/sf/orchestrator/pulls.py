@@ -175,7 +175,9 @@ class PullFlow:
         ])  # fmt: skip
         verdict, _ = await self.gatekeeper.code_verdict(
             pull.item, head_sha=head, feature_owner=None,
-            author=await self.author(pull.author), packages=packages_of(files), files=files,
+            # A PR the factory opened for someone (the policy editor) is theirs.
+            author=pull.data.get("opened_by") or await self.author(pull.author),
+            packages=packages_of(files), files=files,
             agent="none", always_human=True,
         )  # fmt: skip
         await self.pulls.update(pull, gate=gate_data(verdict, head))

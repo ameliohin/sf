@@ -35,12 +35,16 @@ from sf.orchestrator.inbox import Inbox, InboxItem
 
 log = logging.getLogger(__name__)
 
-Kind = Literal["waiting", "reminder", "escalation", "digest"]
+Kind = Literal["waiting", "reminder", "escalation", "done", "digest"]
 ITEM_KINDS = ("waiting", "reminder", "escalation")
 """Notifications about one inbox item: read when the item is visited or leaves."""
 ESCALATE_AFTER = timedelta(hours=72)  # policy.yaml's default `escalate_after`
 REMIND_AFTER = timedelta(hours=24)  # policy.yaml's default `remind_after`
 NO_REMINDERS = ("draft", "paused")  # waiting on nobody but their owner's choice
+VISITED_KINDS = (*ITEM_KINDS, "done")
+"""Read when the page they point to is visited."""
+DONE_WITHIN = timedelta(days=1)
+"""A feature done longer ago than this isn't announced (so a first scan doesn't flood)."""
 
 
 class Notification(BaseModel):
@@ -128,7 +132,7 @@ class NotificationStore:
                 "UPDATE notifications SET read_at = now() WHERE username = %s"
                 " AND read_at IS NULL AND kind = ANY(%s)"
                 " AND split_part(split_part(url, '#', 1), '?', 1) = %s",
-                (username, list(ITEM_KINDS), path),
+                (username, list(VISITED_KINDS), path),
             )
             return cur.rowcount
 
@@ -252,12 +256,30 @@ class Notifier:
             )  # fmt: skip
         for name, waiting in keys.items():
             await self.store.mark_gone(name, waiting)
-        if sent or reminded or escalated:
-            log.info("notified %d new inbox item(s), %d reminder(s), %d escalation(s)",
-                     sent, reminded, escalated)  # fmt: skip
+        done = await self._done(now, active)
+        if sent or reminded or escalated or done:
+            log.info("notified %d new inbox item(s), %d reminder(s), %d escalation(s), "
+                     "%d done", sent, reminded, escalated, done)  # fmt: skip
         delivered = await self._deliver()
-        return {"notified": sent, "reminded": reminded, "escalated": escalated,
+        return {"notified": sent, "reminded": reminded, "escalated": escalated, "done": done,
                 "delivered": delivered}  # fmt: skip
+
+    async def _done(self, now: datetime, active: list[Any]) -> int:
+        """Tell each finished feature's owner it is done (admins, if it has no active
+        owner), once."""
+        names = {u.username for u in active}
+        admins = [u.username for u in active if u.is_admin]
+        sent = 0
+        for feature, at in await self.inbox.features.finished_since(now - DONE_WITHIN):
+            to = [feature.owner] if feature.owner and feature.owner in names else admins
+            for name in to:
+                sent += await self.store.add(
+                    name, f"done:F-{feature.number}:{at.isoformat()}", kind="done",
+                    title=f"{feature.ref} {feature.title} is done",
+                    body=f"Every acceptance criterion is met. It cost ${feature.cost_usd:.2f}.",
+                    url=f"/features/{feature.number}",
+                )  # fmt: skip
+        return sent
 
     async def _deliver(self) -> int:
         if self.deliver is None:

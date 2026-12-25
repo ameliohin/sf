@@ -243,7 +243,7 @@ def to_html(markdown: str, base_url: str | None) -> str:
     return _CODE_SPAN.sub(r"<code>\1</code>", text)
 
 
-ICONS = {"waiting": "📥", "reminder": "⏰", "escalation": "⚠️", "digest": "🗞"}
+ICONS = {"waiting": "📥", "reminder": "⏰", "escalation": "⚠️", "done": "✅", "digest": "🗞"}
 
 
 def message(note: dict[str, Any], base_url: str | None, local_url: str | None = None) -> str:

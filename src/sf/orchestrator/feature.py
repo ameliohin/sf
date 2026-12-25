@@ -336,6 +336,19 @@ class FeatureStore:
             rows = await cur.fetchall()
         return [Feature.model_validate(row) for row in rows]
 
+    async def finished_since(self, since: datetime) -> list[tuple[Feature, datetime]]:
+        """Features that are done, with when they got there, if that was after `since`."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT f.*, t.done_at FROM features f JOIN LATERAL (SELECT max(at) AS done_at"
+                " FROM feature_transitions WHERE repo = f.repo AND number = f.number"
+                " AND to_state = 'done') t ON true"
+                " WHERE f.state = 'done' AND t.done_at >= %s ORDER BY t.done_at",
+                (since,),
+            )
+            rows = await cur.fetchall()
+        return [(Feature.model_validate(r), r["done_at"]) for r in rows]
+
     async def repo_names(self) -> set[str]:
         """Every repo with a feature, served now or not."""
         async with self.pool.connection() as conn:

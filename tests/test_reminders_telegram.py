@@ -87,7 +87,35 @@ async def test_drafts_and_paused_features_get_no_reminders(pool: Pool) -> None:
     draft = await new_feature(pool, 2, started=False)
     later = draft.updated_at + timedelta(days=5)
     result = await (await notifier_at(pool, later)).scan()
-    assert result == {"notified": 0, "reminded": 0, "escalated": 0, "delivered": 0}
+    assert result == {"notified": 0, "reminded": 0, "escalated": 0, "done": 0, "delivered": 0}
+
+
+async def test_a_finished_feature_tells_its_owner_once(pool: Pool) -> None:
+    users, store = UserStore(pool), NotificationStore(pool)
+    await users.create("alexander", PASSWORD)
+    await users.create("dana", PASSWORD, is_admin=True)
+    feature = await new_feature(pool, 3)
+    await FeatureStore(pool).set_owner(feature, "alexander")
+    async with pool.connection() as conn:  # done now, through the transitions log
+        await conn.execute("UPDATE features SET state = 'done', cost_usd = 4.5 WHERE number = 3")
+        await conn.execute(
+            "INSERT INTO feature_transitions (repo, number, from_state, to_state, reason)"
+            " VALUES (%s, 3, 'verifying', 'done', 'verified')",
+            (REPO,),
+        )
+    now = datetime.now().astimezone()
+    assert (await (await notifier_at(pool, now)).scan())["done"] == 1
+    assert (await (await notifier_at(pool, now)).scan())["done"] == 0  # once
+    [n] = await store.recent("alexander")
+    assert (n.kind, n.title, n.url) == ("done", "F-3 Tags is done", "/features/3")
+    assert n.body == "Every acceptance criterion is met. It cost $4.50."
+    assert await store.recent("dana") == []  # the owner is told, not the admins
+    assert await store.mark_visited("alexander", "/features/3") == 1
+    # A day later a first scan says nothing about it.
+    later = now + timedelta(days=2)
+    await users.create("erin", PASSWORD, is_admin=True)
+    await FeatureStore(pool).set_owner(feature, "erin")
+    assert (await (await notifier_at(pool, later)).scan())["done"] == 0
 
 
 # ---- Telegram --------------------------------------------------------------------------

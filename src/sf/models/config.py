@@ -26,6 +26,7 @@ class AgentRole(StrEnum):
     CODER = "coder"
     CODE_REVIEWER = "code_reviewer"
     VERIFIER = "verifier"
+    ROADMAP = "roadmap"
 
 
 SECRET_PREFIX = "SF_SMOKE_"

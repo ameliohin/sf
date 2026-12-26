@@ -70,6 +70,7 @@ from sf.pipelines.planning.critic import Critic, CritiqueStore
 from sf.pipelines.planning.decomposer import Decomposer, PlanDraftStore
 from sf.pipelines.planning.spec_writer import SpecDraftStore, SpecWriter
 from sf.repos import DisabledRepos, Repos, supervise
+from sf.roadmap import RoadmapFlow, RoadmapStore
 from sf.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from sf.settings import Settings
 from sf.telegram import Bot, Telegram, TelegramStore, read_token
@@ -348,6 +349,9 @@ async def serve(
         return {**(result or {}), "transcripts_deleted": removed}
 
     handlers["digest.daily"] = daily
+    roadmap = RoadmapFlow(RoadmapStore(pool), features, queue, agent=agent, mirrors=mirrors,
+                          budget_usd=budget[AgentRole.ROADMAP])  # fmt: skip
+    handlers["roadmap.reply"] = roadmap.reply
     handlers["policy.propose"] = PolicyFlow(lambda r: Repo(gh, r), PullStore(pool), queue,
                                             ui_url=settings.web_public_url).propose  # fmt: skip
     if telegram is not None:

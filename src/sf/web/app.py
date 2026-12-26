@@ -97,6 +97,8 @@ from sf.pipelines.planning.spec_writer import SpecDraftStore
 from sf.policy import POLICY_PATH
 from sf.policy import editor as policy_editor
 from sf.repos import DisabledRepos
+from sf.roadmap import RoadmapFlow, RoadmapStore
+from sf.roadmap import preview as roadmap_preview
 from sf.telegram import TelegramStore
 from sf.web.review import (
     anchors,
@@ -400,6 +402,8 @@ def create_app(
     runs = RunStore(pool)
     critiques = CritiqueStore(pool)
     telegram = TelegramStore(pool)
+    roadmaps = RoadmapStore(pool)
+    roadmap_flow = RoadmapFlow(roadmaps, features, queue)  # the agent answers in a job
     live = live or LiveSettings(SettingsStore(pool))
     inbox = Inbox(features, tasks, notes, users, pulls=pulls, foreign=foreign,
                   statuses=statuses, backups=backups)  # fmt: skip
@@ -757,6 +761,89 @@ def create_app(
                 lines[(f.repo, f.number)] = found
         context = {"columns": board(shown), "task_lines": lines, "legend": BOARD_LEGEND}
         return await page_for(request, session, "board.html", context)
+
+    # ---- the roadmap (Phase 6) --------------------------------------------------------
+
+    def roadmap_url(repo: str, error: str = "", anchor: str = "") -> str:
+        query = f"?repo={quote(repo, safe='/')}" + (f"&error={quote(error)}" if error else "")
+        return f"/roadmap{query}{anchor}"
+
+    @app.get("/roadmap", response_class=HTMLResponse)
+    async def roadmap_page(request: Request) -> Response:
+        session = await require(request)
+        names = await creatable()
+        known = await known_repos()
+        repo = shown_repo(request, known) or (names[0] if len(names) == 1 else None)
+        context: dict[str, Any] = {"repo": repo, "choices": names,
+                                   "error": request.query_params.get("error", "")}  # fmt: skip
+        if repo is not None:
+            version, roadmap = await roadmaps.current(repo)
+            numbers = [f.feature for _, _, f in roadmap.numbered() if f.feature is not None]
+            found = {n: f for n in numbers if (f := await features.by_number(n))}
+            messages = await roadmaps.messages(repo)
+            previews = {}
+            for msg in messages:
+                if msg.proposal is not None and msg.status == "open":
+                    base = await roadmaps.at(repo, msg.base_version)
+                    previews[msg.id] = roadmap_preview(base, msg.proposal)
+            people = [m for m in messages if m.author is not None]
+            answered = {m.id for m in messages if m.author is None}
+            waiting = bool(people) and not any(m.id > people[-1].id for m in messages
+                                               if m.id in answered)  # fmt: skip
+            context |= {"version": version, "roadmap": roadmap, "refs": roadmap.refs(),
+                        "found": found, "messages": messages, "previews": previews,
+                        "waiting": waiting, "next": roadmap.next_to_convert(),
+                        "history": await roadmaps.history(repo, limit=10),
+                        "can_edit": repo in names}  # fmt: skip
+        return await page_for(request, session, "roadmap.html", context)
+
+    async def roadmap_repo(repo: str) -> str:
+        if repo not in await creatable():
+            raise HTTPException(409, "SF isn't on for this repo")
+        return repo
+
+    @app.post("/roadmap/say")
+    async def roadmap_say(
+        request: Request,
+        repo: Annotated[str, Form()] = "",
+        body: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        repo = await roadmap_repo(repo)
+        if not body.strip():
+            return RedirectResponse(roadmap_url(repo, "Write a message first."), status_code=303)
+        await roadmap_flow.say(repo, session.user.username, body)
+        return RedirectResponse(roadmap_url(repo, anchor="#chat-end"), status_code=303)
+
+    @app.post("/roadmap/{op}")
+    async def roadmap_op(
+        request: Request,
+        op: str,
+        repo: Annotated[str, Form()] = "",
+        message: Annotated[int, Form()] = 0,
+        milestone: Annotated[int, Form()] = 0,
+        then: Annotated[str, Form()] = "draft",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        repo = await roadmap_repo(repo)
+        user = session.user.username
+        try:
+            if op == "accept":
+                await roadmap_flow.accept(repo, message, user)
+            elif op == "reject":
+                await roadmap_flow.reject(repo, message, user)
+            elif op == "convert":
+                await roadmap_flow.convert(repo, milestone, user, start=then == "start")
+            else:
+                raise HTTPException(404, "no such action")
+        except ValueError as exc:
+            return RedirectResponse(roadmap_url(repo, str(exc)), status_code=303)
+        anchor = "#chat-end" if op in ("accept", "reject") else ""
+        return RedirectResponse(roadmap_url(repo, anchor=anchor), status_code=303)
 
     @app.get("/features", response_class=HTMLResponse)
     async def features_page(request: Request) -> Response:

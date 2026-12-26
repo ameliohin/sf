@@ -50,7 +50,7 @@ async def pool(database_url: str) -> AsyncIterator[Pool]:
             " approvals, review_comments, merges, code_snapshots, pulls, foreign_commits,"
             " notifications, repo_status, backups, passkeys, agent_runs, settings_versions,"
             " budget_holds, verifications, running_agents, telegram_links, telegram_state,"
-            " critiques, disabled_repos"
+            " critiques, disabled_repos, roadmap_versions, roadmap_messages"
             " RESTART IDENTITY"
         )
         await conn.execute("ALTER SEQUENCE feature_numbers RESTART WITH 1")

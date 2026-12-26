@@ -452,3 +452,15 @@ ol.run-steps .prose { margin-top: 4px; }
 textarea.code { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; }
 .numbers { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 16px; }
 .numbers input { width: 8em; }
+
+/* The roadmap (Phase 6) */
+.milestone { margin-bottom: 14px; }
+.milestone .heading { margin-bottom: 6px; }
+.milestone h3 { margin: 0; }
+.milestone-locked { border-left: 3px solid var(--muted); }
+.roadmap-features { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.roadmap-chat { margin-top: 28px; max-width: 860px; }
+.proposal { margin-top: 10px; border-left: 3px solid var(--accent); }
+.proposal h3 { margin-top: 0; font-size: 15px; }
+.proposal h4 { margin: 12px 0 4px; }
+.roadmap-history { margin-top: 24px; }

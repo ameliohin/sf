@@ -443,6 +443,16 @@ A newer feature wins over older ones. When an AC of the feature being built cont
 
 The earlier feature's spec isn't rewritten: its spec stays the record of what was decided then, and the newer spec's `Supersedes` section and the double marker link the two.
 
+### 5.8 The roadmap
+
+Each repo has a roadmap: the features it plans to build, numbered `M.N` (milestone, feature) with a title and a brief description, grouped into milestones built in order. It is a list, not a source of work: nothing on it becomes a feature request until a person converts a milestone. The **Roadmap** page (before Board in the navigation) shows it, with a chat under it.
+
+- **Changed only through the chat.** A person writes to the roadmap agent (role `roadmap`, read only). It reads the repo at `main`, the roadmap with the state of the features already converted, and the conversation, and answers. When the roadmap should change, its answer carries a **proposal**: every milestone after the converted ones as it should be, each feature by its current number or as `new-k`, with the features it `needs`, and the numbers it removes. The page shows the result marked *new*, *changed*, *moved from …* and *removed*, with **Accept** and **Reject**. Accepting saves the roadmap's next version; a proposal made on an older version is out of date and is refused, and a newer proposal replaces an open one.
+- **Rules SF checks** (`sf.roadmap.apply`): a feature needs only features of its own milestone or earlier ones, and the needs form no circle; every feature of a milestone that isn't converted is either kept or listed as removed, so nothing is dropped by omission; titles aren't empty and no milestone is empty. A refused proposal goes back to the agent with the reasons, up to 3 attempts; then the chat says what was wrong.
+- **Conversion.** Milestones convert in order, the first not converted only, each once: **Convert to feature requests** makes one draft per feature, owned by the person who converts; **Convert and start** starts them at once. A request's description is the feature's, with its place on the roadmap and the features it builds on (and the requests they became). The milestone is then **locked**: its features can't be changed, moved or removed, nothing is added to it, and no milestone goes before it; further work goes into a later milestone. A conversion and an accepted change never run at the same time for one repo (an advisory lock), so a double click makes one set of features.
+- **History.** Every accepted change and every conversion is a version of the whole roadmap, with its author and a one-line summary (`roadmap_versions`); the conversation is kept with it (`roadmap_messages`). The agent's runs go into the cost ledger under the repo, with no feature.
+- **Who.** Anyone signed in, in a repo SF is on for: the same people who can create features.
+
 ## 6. Approvals and risk policy
 
 ### 6.1 One mechanism: approval in the factory UI
@@ -870,7 +880,7 @@ Every model backend is an **agent run**. Backends can edit files and run tools; 
 
 ```python
 class ToolPolicy(StrEnum):
-    READ_ONLY = "read_only"            # triage, critics, decomposer, reviewer, verifier
+    READ_ONLY = "read_only"            # triage, critics, decomposer, reviewer, verifier, roadmap
     EDIT = "edit"                      # spec writer
     EDIT_AND_SHELL = "edit_and_shell"  # coder
 
@@ -947,6 +957,7 @@ How the factory settings work:
 | coder | edit and shell | `CoderResult{status: done \| spec_problem \| blocked, notes}` |
 | code_reviewer | read only | `ReviewComments[]` |
 | verifier | read only | `ACReport[]` |
+| roadmap | read only | `AgentReply{reply, change: Proposal \| null}`. SF validates the proposal (§5.8) |
 
 SF checks after each run that the agent changed only the paths its role allows.
 

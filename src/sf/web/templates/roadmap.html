@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}Roadmap · Software Factory{% endblock %}
+{% macro feature_line(ref, f, refs_of, mark=none) -%}
+<li class="roadmap-feature">
+  <div><span class="id">{{ ref }}</span> <strong>{{ f.title }}</strong>
+    {% if mark and mark.kind == "new" %} <span class="tag change-add">new</span>
+    {% elif mark and mark.kind == "changed" %} <span class="tag change-modify">changed</span>
+    {% elif mark and mark.kind == "moved" %} <span class="tag change-modify">moved from {{ mark.was }}</span>{% endif %}
+    {% if f.feature is not none %}
+      {% set req = found.get(f.feature) %}
+      → <a href="/features/{{ f.feature }}">F-{{ f.feature }}</a>{% if req %} <span class="state state-{{ req.state.value }}">{{ req.state.display }}</span>{% endif %}
+    {% endif %}
+  </div>
+  {% if f.description %}<div class="muted small">{{ f.description }}</div>{% endif %}
+  {% if f.needs %}<div class="muted small">Needs {% for n in f.needs %}{{ refs_of.get(n, "?") }}{% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
+</li>
+{%- endmacro %}
+{% block content %}
+<div class="heading">
+  <h1>Roadmap{% if repo and multi %} <span class="muted">{{ repo }}</span>{% endif %}</h1>
+</div>
+
+{% if not repo %}
+  {% if choices %}
+  <p>Choose the repo whose roadmap to open:</p>
+  <ul>{% for r in choices %}<li><a href="/roadmap?repo={{ r|urlencode }}">{{ r }}</a></li>{% endfor %}</ul>
+  {% else %}
+  <p class="empty">SF isn't on for any repo, so there is no roadmap to show.</p>
+  {% endif %}
+{% else %}
+{% if multi %}<p class="repo-filter">Repo: {% for r in choices %}{% if r == repo %}<strong>{{ r.split("/")[-1] }}</strong>{% else %}<a href="/roadmap?repo={{ r|urlencode }}">{{ r.split("/")[-1] }}</a>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<p class="muted">The features this repo plans to build, numbered <code>M.N</code> (milestone, feature) and grouped into milestones built in order: a feature needs only features of its own milestone or earlier ones. Change it by talking to the roadmap agent below. Nothing here becomes a feature request until a milestone is converted; a converted milestone is locked, and further work goes into a later one.</p>
+
+<section aria-labelledby="milestones-h">
+  <h2 id="milestones-h" class="sr-only">Milestones</h2>
+  {% for milestone in roadmap.milestones %}
+  {% set m = loop.index %}
+  <section class="card milestone{% if milestone.locked %} milestone-locked{% endif %}" aria-labelledby="m{{ m }}-h">
+    <div class="heading">
+      <h3 id="m{{ m }}-h">Milestone {{ m }}: {{ milestone.title }}</h3>
+      {% if milestone.locked %}
+      <span class="muted small"><span class="tag">converted</span> by {{ milestone.converted_by }}, {{ milestone.converted_at|when }}</span>
+      {% elif can_edit and next == loop.index0 and milestone.features %}
+      <form method="post" action="/roadmap/convert" class="row">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="repo" value="{{ repo }}">
+        <input type="hidden" name="milestone" value="{{ m }}">
+        <button type="submit" name="then" value="draft" class="secondary">Convert to feature requests</button>
+        <button type="submit" name="then" value="start">Convert and start</button>
+      </form>
+      {% endif %}
+    </div>
+    {% if milestone.description %}<p class="muted">{{ milestone.description }}</p>{% endif %}
+    <ul class="roadmap-features">
+      {% for f in milestone.features %}{{ feature_line(m ~ "." ~ loop.index, f, refs) }}{% endfor %}
+    </ul>
+    {% if can_edit and next == loop.index0 and milestone.features %}
+    <p class="muted small">Converting makes one feature request per feature, owned by you: drafts to start when you choose, or started at once. The milestone is then locked.</p>
+    {% endif %}
+  </section>
+  {% else %}
+  <p class="empty">No milestones yet. Tell the agent below what you want to build.</p>
+  {% endfor %}
+</section>
+
+<section class="roadmap-chat" aria-labelledby="chat-h">
+  <h2 id="chat-h">Chat with the roadmap agent</h2>
+  <ol class="timeline">
+    {% for msg in messages %}
+    <li class="note{% if msg.failed %} note-warning{% elif msg.author is none %} note-question{% endif %}">
+      <div class="muted small">{% if msg.author %}{{ msg.author }}{% else %}Roadmap agent{% if msg.backend %} · {{ msg.backend }}{% endif %}{% if msg.cost_usd %} · ${{ "%.2f"|format(msg.cost_usd) }}{% endif %}{% endif %} · {{ msg.created_at|when }}</div>
+      <div class="prose">{{ msg.body|markdown }}</div>
+      {% if msg.proposal is not none %}
+      {% set p = previews.get(msg.id) %}
+      {% if p %}
+      <div class="card proposal">
+        <h3>Proposed: {{ msg.proposal.summary }}</h3>
+        {% if p.problems %}
+        <ul class="error-text">{% for problem in p.problems %}<li>{{ problem }}</li>{% endfor %}</ul>
+        {% else %}
+        {% for milestone in p.roadmap.milestones if not milestone.locked %}
+        {% set m = roadmap.locked + loop.index %}
+        <h4>Milestone {{ m }}: {{ milestone.title }}</h4>
+        {% if milestone.description %}<p class="muted small">{{ milestone.description }}</p>{% endif %}
+        <ul class="roadmap-features">
+          {% for f in milestone.features %}{{ feature_line(m ~ "." ~ loop.index, f, p.roadmap.refs(), p.marks.get(f.id)) }}{% endfor %}
+        </ul>
+        {% endfor %}
+        {% if p.removed %}
+        <p><strong>Removed:</strong> {% for ref, title in p.removed %}<span class="change-cancel"><span class="id">{{ ref }}</span> {{ title }}</span>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+        {% endif %}
+        {% endif %}
+        {% if can_edit %}
+        <div class="row">
+          {% if not p.problems %}
+          <form method="post" action="/roadmap/accept">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="repo" value="{{ repo }}">
+            <input type="hidden" name="message" value="{{ msg.id }}">
+            <button type="submit">Accept</button>
+          </form>
+          {% endif %}
+          <form method="post" action="/roadmap/reject">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="repo" value="{{ repo }}">
+            <input type="hidden" name="message" value="{{ msg.id }}">
+            <button type="submit" class="secondary">Reject</button>
+          </form>
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <p class="small"><span class="tag">{{ {"accepted": "accepted", "rejected": "rejected", "stale": "out of date", "superseded": "replaced"}.get(msg.status, msg.status) }}</span> {{ msg.proposal.summary }}{% if msg.decided_by %} <span class="muted">· {{ msg.decided_by }}, {{ msg.decided_at|when }}</span>{% endif %}</p>
+      {% endif %}
+      {% endif %}
+    </li>
+    {% endfor %}
+    {% if waiting %}<li class="note muted" role="status">The roadmap agent is reading the repo and writing its answer{% if live %}; it appears here by itself{% endif %}…</li>{% endif %}
+  </ol>
+  {% if can_edit %}
+  <form method="post" action="/roadmap/say" class="stack comment-form" id="chat-end">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="repo" value="{{ repo }}">
+    <label>Your message <textarea name="body" rows="4" required placeholder="What you want to build, or what to change: add, split, reorder, drop"></textarea></label>
+    <div class="row"><button type="submit">Send</button></div>
+  </form>
+  {% else %}
+  <p class="muted" id="chat-end">SF is off for this repo, so its roadmap can't change.</p>
+  {% endif %}
+</section>
+
+{% if history %}
+<details class="roadmap-history">
+  <summary>History</summary>
+  <ul class="small">{% for v in history %}<li>v{{ v.version }} · {{ v.created_at|when }} · {{ v.author or "—" }}: {{ v.summary }}</li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% endif %}
+{% endblock %}

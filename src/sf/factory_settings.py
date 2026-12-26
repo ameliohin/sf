@@ -52,12 +52,13 @@ DEFAULT_BUDGETS: dict[AgentRole, float] = {
     AgentRole.CODER: 3.0,
     AgentRole.CODE_REVIEWER: 2.0,
     AgentRole.VERIFIER: 2.0,
+    AgentRole.ROADMAP: 1.0,
 }
 
 # The roles the factory runs today; triage is planned (1.5).
 ACTIVE_ROLES = (
     AgentRole.SPEC_WRITER, AgentRole.SPEC_CRITIC, AgentRole.DECOMPOSER, AgentRole.PLAN_CRITIC,
-    AgentRole.CODER, AgentRole.CODE_REVIEWER, AgentRole.VERIFIER,
+    AgentRole.CODER, AgentRole.CODE_REVIEWER, AgentRole.VERIFIER, AgentRole.ROADMAP,
 )  # fmt: skip
 
 # (author, the role that reviews its work): a reviewer should run on another backend.

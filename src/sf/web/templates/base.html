@@ -18,6 +18,7 @@
     {% if session %}
     <nav>
       <a href="/"{% if nav == "/" %} aria-current="page"{% endif %}>Inbox{% if inbox_count %} <span class="badge">{{ inbox_count }}</span>{% endif %}</a>
+      <a href="/roadmap"{% if nav.startswith("/roadmap") %} aria-current="page"{% endif %}>Roadmap</a>
       <a href="/board"{% if nav == "/board" %} aria-current="page"{% endif %}>Board</a>
       <a href="/features"{% if nav.startswith("/features") %} aria-current="page"{% endif %}>Features</a>
       <a href="/pulls"{% if nav.startswith("/pulls") %} aria-current="page"{% endif %}>Pull requests</a>

@@ -76,6 +76,8 @@ from sf.gate.store import (
 from sf.gate.watch import ForeignCommitStore, StatusStore
 from sf.jobs.queue import JobQueue
 from sf.live import Changes
+from sf.metrics import duration as span
+from sf.metrics import product_report
 from sf.models.config import AgentRole, Backend
 from sf.models.plan import TaskPlan
 from sf.models.spec import Spec, SpecParseError, parse_spec
@@ -406,6 +408,7 @@ def create_app(
     templates.env.filters["when"] = lambda dt: dt.strftime("%Y-%m-%d %H:%M") if dt else ""
     templates.env.filters["markdown"] = render_markdown
     templates.env.filters["markdown_inline"] = render_markdown_inline
+    templates.env.filters["span"] = span
     templates.env.filters["anchor_id"] = slug
     templates.env.globals["task_retryable"] = task_retryable
     templates.env.globals["static"] = static_url
@@ -1408,6 +1411,16 @@ def create_app(
         report = await spending_report(pool, repo=await repo_query(request), days=days or None)
         context = {"report": report, "days": days, "periods": SPENDING_PERIODS}
         return await page_for(request, session, "spending.html", context)
+
+    @app.get("/metrics", response_class=HTMLResponse)
+    async def metrics_page(request: Request) -> Response:
+        """Whether planning and delivery work (§11): lead time, waits, first-pass rates."""
+        session = await require(request)
+        wanted = request.query_params.get("days", "30")
+        days = int(wanted) if wanted in SPENDING_PERIODS else 30
+        report = await product_report(pool, repo=await repo_query(request), days=days or None)
+        context = {"report": report, "days": days, "periods": SPENDING_PERIODS}
+        return await page_for(request, session, "metrics.html", context)
 
     @app.get("/pulls/{number}")
     async def old_pull_link(request: Request, number: int) -> Response:

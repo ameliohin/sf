@@ -974,7 +974,7 @@ SF checks after each run that the agent changed only the paths its role allows.
   - Per repo per day: `limits.budget_usd_per_day` (optional), over the server's local day. A repo over it starts no spec draft, plan draft or task until the next day; reviews of work in flight and runs already going finish, so a day can end a little over. Every page shows a notice while a repo is held.
   - Nothing moves to `blocked_human` for a budget: the work waits, and the reconciler starts it once the budget allows.
 
-**Product metrics** (these show whether planning is working):
+**Product metrics** (these show whether planning is working). The Metrics page reports them per repo and period. They are read from the history SF keeps anyway (feature transitions, approvals, critiques, coding runs, verifications), so nothing is recorded for them alone; a period counts what ended in it, and times are wall-clock:
 
 | Metric | What it shows |
 |---|---|

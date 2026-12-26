@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}Metrics · Software Factory{% endblock %}
+{% block content %}
+{% macro pct(x) %}{% if x is not none %}{{ "%.0f"|format(x * 100) }}%{% else %}—{% endif %}{% endmacro %}
+<h1>Metrics</h1>
+<p class="muted">Whether planning and delivery work: how long features take, where they wait for people, and how often a first attempt is good enough. Read from the history SF keeps, so they cover the past too. A period counts what ended in it: a feature verified, a gate passed, a task merged. Times are wall-clock, nights and weekends included. What it costs is on <a href="/spending">Spending</a>.</p>
+{% include "_repo_filter.html" %}
+<nav class="periods small" aria-label="Period">
+  {% for value, label in periods.items() %}{% if not loop.first %} · {% endif %}<a href="/metrics?days={{ value }}{% if repo_filter %}&amp;repo={{ repo_filter|urlencode }}{% endif %}"{% if value == days|string %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+</nav>
+
+{% set lead = report.lead %}
+{% set stages = {} %}{% for s in report.stages %}{% set _ = stages.update({s.name: s}) %}{% endfor %}
+<dl class="spend-totals">
+  <div><dt>Features verified</dt><dd>{{ lead.count }}{% if lead.count %} <small>lead time {{ lead.median|span }} (median)</small>{% endif %}</dd></div>
+  <div><dt>Specs right the first time</dt><dd>{{ pct(stages.Spec.first_pass_rate) }} <small>{{ stages.Spec.first_pass }} of {{ stages.Spec.items }}</small></dd></div>
+  <div><dt>Plans right the first time</dt><dd>{{ pct(stages.Plan.first_pass_rate) }} <small>{{ stages.Plan.first_pass }} of {{ stages.Plan.items }}</small></dd></div>
+  <div><dt>Tasks merged on the first try</dt><dd>{{ pct(stages.Code.first_pass_rate) }} <small>{{ stages.Code.first_pass }} of {{ stages.Code.items }}</small></dd></div>
+  <div><dt>Verified on the first run</dt><dd>{{ pct(stages.Verification.first_pass_rate) }} <small>{{ stages.Verification.first_pass }} of {{ stages.Verification.items }}</small></dd></div>
+</dl>
+
+<section aria-labelledby="lead-h">
+  <h2 id="lead-h">Lead time</h2>
+  <p class="muted small">From <strong>Start planning</strong> to verified. Planning ends when delivery begins (spec and plan approved); delivery ends when every task is delivered.</p>
+  {% if not lead.count %}
+  <p class="empty">No feature verified in this period.</p>
+  {% else %}
+  <table class="list">
+    <thead><tr><th></th><th class="num">Median</th><th class="num">Longest</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Whole feature</th><td class="num"><strong>{{ lead.median|span }}</strong></td><td class="num">{{ lead.longest|span }}</td></tr>
+      {% for name, label in (("planning", "Planning"), ("delivery", "Delivery"), ("verification", "Verification")) %}
+      {% set d = report.phase(name) %}
+      <tr><th scope="row">{{ label }}</th><td class="num">{{ d.median|span }}</td><td class="num">{{ d.longest|span }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <details>
+    <summary class="small">Each feature</summary>
+    <table class="list">
+      <thead><tr><th>Feature</th>{% if multi %}<th>Repo</th>{% endif %}<th>Verified</th><th class="num">Planning</th><th class="num">Delivery</th><th class="num">Verification</th><th class="num">Total</th></tr></thead>
+      <tbody>
+        {% for t in report.lead_times %}
+        <tr>
+          <td><a href="/features/{{ t.number }}"><span class="id">F-{{ t.number }}</span> {{ t.title }}</a></td>
+          {% if multi %}<td class="muted">{{ t.repo }}</td>{% endif %}
+          <td>{{ t.done_at|when }}</td>
+          <td class="num">{{ t.planning|span }}</td>
+          <td class="num">{{ t.delivery|span }}</td>
+          <td class="num">{{ t.verification|span }}</td>
+          <td class="num"><strong>{{ t.total|span }}</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+</section>
+
+<section aria-labelledby="waits-h">
+  <h2 id="waits-h">Waiting for people</h2>
+  <p class="muted small">Spec and plan: the time a feature waited for its approvals. Code: from a task's commit to a person's first approval or change request on it (most tasks pass on the code reviewer alone and never wait).</p>
+  <table class="list">
+    <thead><tr><th>Gate</th><th class="num">Decisions</th><th class="num">Median wait</th><th class="num">Longest</th><th class="num">Waiting now</th></tr></thead>
+    <tbody>
+      {% for g in report.gates %}
+      <tr>
+        <th scope="row">{{ g.name }}</th>
+        <td class="num">{{ g.waits.count or "—" }}</td>
+        <td class="num">{{ g.waits.median|span }}</td>
+        <td class="num">{{ g.waits.longest|span }}</td>
+        <td class="num">{% if g.waiting_now %}{{ g.waiting_now }} <span class="muted small">oldest {{ g.oldest_now|span }}</span>{% elif g.name == "Code" %}<span class="muted small">see the <a href="/">Inbox</a></span>{% else %}—{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="stages-h">
+  <h2 id="stages-h">Rework</h2>
+  <p class="muted small"><strong>First pass</strong>: a spec or plan approved without people requesting changes, a task merged on its first coding run, a feature verified on its first verification. <strong>Agent rounds</strong>: the critic's passes per spec or plan, coding runs per task.</p>
+  <table class="list">
+    <thead><tr><th>Stage</th><th class="num">Done</th><th class="num">First pass</th><th class="num">Agent rounds</th><th class="num">Code reviewer's change requests</th><th class="num">People's change requests</th></tr></thead>
+    <tbody>
+      {% for s in report.stages %}
+      <tr>
+        <th scope="row">{{ s.name }}</th>
+        <td class="num">{{ s.items or "—" }}</td>
+        <td class="num">{% if s.items %}{{ pct(s.first_pass_rate) }} <span class="muted small">{{ s.first_pass }}</span>{% else %}—{% endif %}</td>
+        <td class="num">{{ "%.1f"|format(s.rounds) if s.rounds is not none else "—" }}</td>
+        <td class="num">{{ s.agent_requests if s.name == "Code" else "" }}</td>
+        <td class="num">{{ s.people_requests if s.name != "Verification" else "" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="changes-h">
+  <h2 id="changes-h">Changes of plan</h2>
+  <dl class="spend-totals">
+    <div><dt>Spec amendments</dt><dd>{{ report.spec_amendments }} <small>specs approved again after the first</small></dd></div>
+    <div><dt>Plan revisions</dt><dd>{{ report.plan_revisions }} <small>plans approved again after the first</small></dd></div>
+    <div><dt>Features amended</dt><dd>{{ report.amended_features }}</dd></div>
+    <div><dt>Tasks cancelled</dt><dd>{{ report.tasks_cancelled }} <small>by re-planning or with their feature</small></dd></div>
+    <div><dt>Verifier failures</dt><dd>{{ report.verifier_failures }} <small>of {{ report.verifications }} runs: criteria not met when the feature looked finished</small></dd></div>
+  </dl>
+</section>
+{% endblock %}

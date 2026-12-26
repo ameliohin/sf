@@ -24,6 +24,8 @@ from sf.pipelines.planning.plan_validation import validate_plan
 from sf.pipelines.planning.spec_validation import validate_spec
 from sf.policy import POLICY_PATH, load_policy
 from sf.repo import load_repo_graph
+from sf.repo.cd import workflows_allowed
+from sf.repo.graph import CONFIG_PATH
 from sf.workspace import GitError, RepoMirror, git
 
 log = logging.getLogger(__name__)
@@ -169,6 +171,7 @@ def check_plan_file(
     known_packages: set[str],
     previous_text: str | None,
     max_tasks: int,
+    workflows_allowed: bool | None = None,
 ) -> FileReport:
     """A plan is checked against the merged spec next to it on the base branch."""
     issues: list[ValidationIssue] = []
@@ -211,6 +214,7 @@ def check_plan_file(
         max_tasks=max_tasks,
         known_packages=known_packages,
         previous=previous,
+        workflows_allowed=workflows_allowed,
     )
     return FileReport(
         path=path,
@@ -254,6 +258,7 @@ class Validator:
                 previous = await _show(mirror.path, base_ref, path)
                 reports.append(check_spec(path, text, known_packages=known, previous_text=previous))
             policy = load_policy(await _show(mirror.path, base_ref, POLICY_PATH)) if plans else None
+            allow_workflows = workflows_allowed(await _show(mirror.path, base_ref, CONFIG_PATH))
             for path in plans:
                 spec_path = path.rsplit("/", 1)[0] + "/spec.md"
                 reports.append(
@@ -265,6 +270,8 @@ class Validator:
                         known_packages=known,
                         previous_text=await _show(mirror.path, base_ref, path),
                         max_tasks=policy.limits.max_tasks_per_feature if policy else 15,
+                        # the base branch's opt-in: a PR can't allow itself
+                        workflows_allowed=allow_workflows,
                     )
                 )
         return Report(sha=sha, files=reports)

@@ -696,11 +696,19 @@ class RepoGraph(Protocol):
     def owners(self, path: str) -> list[str]: ...               # from the policy's owners
     def affected(self, changed: list[str]) -> set[str]: ...     # packages touched by these paths
     def test_command(self, pkgs: set[str]) -> list[str]: ...    # how to test only these
+    def node_test_command(self, nodes: list[str]) -> list[str]: ...  # exactly these tests
+    def check_commands(self, files: list[str] | None) -> list[list[str]]: ...  # lint, format
 ```
 
 Packages are identified by their repo-relative path (`apps/web`), the same id specs and plans use. Owners come from the policy's `owners` (last match wins). A package depends on another when one of its requirements names the other's distribution. `affected` returns the touched packages plus everything that depends on them; root build files (`pyproject.toml`, `uv.lock`) affect every package. A package counts as deployable if it lives under `services/` or `apps/`, unless its manifest sets `[tool.sf] deployable`. Its manifest's `[tool.sf] deploy_targets` lists the GitHub environments its CD deploys it to, e.g. `["staging", "production"]`; `deploy_targets(changed)` returns the targets of every affected package.
 
-Each provider detects its workspace format: uv/Poetry workspaces, pnpm/npm workspaces, Nx, Turborepo, Bazel and Go modules. If none is found, the fallback treats each top-level directory as a package.
+Each provider detects its workspace format. If none is found, the fallback treats each top-level directory as a package.
+
+- **uv workspaces:** members from `[tool.uv.workspace]`, tests with `uv run pytest <packages>`, single tests as pytest node IDs, checks from `[tool.sf] checks` or ruff.
+- **npm, pnpm and yarn workspaces:** members from `pnpm-workspace.yaml` or `package.json` `workspaces`; a package depends on another it lists in any dependency field; root manifests, lockfiles and shared `tsconfig` files affect every package. `"sf": {"deployable": …, "deploy_targets": […]}` in a package's `package.json` plays the part of `[tool.sf]`. The package manager comes from `packageManager`, else the lockfile. Commands install from the lockfile first (`pnpm install --frozen-lockfile`, `npm ci`, `yarn install --immutable`; without a lockfile one that writes none), with `CI=true` so watch-mode runners run once. Tests are each affected package's `test` script; a single test runs with Vitest's or Jest's `-t`, or `node --test --test-name-pattern`, when the package's script uses that runner, else the package's tests run. Checks are the root's `lint`, `typecheck` and `format:check` scripts. The sandbox image carries Node with npm, and pnpm and yarn through corepack.
+- **Any repo:** `tests:` in `.factory/config.yaml` overrides the provider: `setup` (run first), `command` (`{packages}`, `{names}`), `single` (`{tests}`, `{files}`, `{pattern}`) and `checks`, each run with `sh -c`. Without `single`, a marker's tests run as their packages' tests. A config that can't be read stops only tests and checks, naming the problem.
+
+`covers:` markers (§5.6) are comments: `# covers: F-21/AC-2` in Python, `// covers: …` in JavaScript, TypeScript and Go. A marker belongs to the test after it (pytest function, `test(…)`/`it(…)` call, `TestXxx` function), else to the test around it, else to its whole file. Installed and built code (`node_modules`, `dist`, `build`, hidden directories) is never searched.
 
 **Uses:**
 - Impact maps for specs
@@ -957,6 +965,12 @@ SF checks after each run that the agent changed only the paths its role allows.
 - SF reads `deployment_status` and `workflow_run` events to move tasks to `deployed`.
 
 **Writing CD:** if an affected deployable package has no pipeline, the plan includes a `pipeline` task. The coder writes `.github/workflows/…` following the conventions in `.factory/cd.md`.
+
+- **The opt-in:** `cd: {write_workflows: true}` in `.factory/config.yaml` (a checkbox in the policy editor). Changing it is a `.factory/` change, so factory admins approve it. Without it, SF writes no workflow: plan validation (in the factory and in `sf/validate`, which reads the opt-in from the base branch, so a PR can't allow itself) rejects a task whose `touches` could reach `.github/workflows/`, and the coder refuses such a task.
+- **What the decomposer sees:** a CD section with the repo's workflows and the environments they deploy to, the deployable packages no workflow seems to cover (none names the package's path or name, and none deploys to all its `deploy_targets`), whether SF may write workflows, and `.factory/cd.md`. Where it may, it adds a `pipeline` task for a package the feature needs deployed and that has no pipeline; where it may not, it says so in the plan's summary. A task that touches workflows must be a `pipeline` task.
+- **The coder** gets the repo's conventions and fixed rules: no secret values in files, deploys through a GitHub Environment, least `permissions:`, pinned actions, no `pull_request_target` running the PR's code. `actionlint` (in the sandbox image) checks the workflow files with the other checks.
+- **The code reviewer** gets a workflow checklist when the diff touches `.github/workflows/`, each item blocking.
+- **The commit:** GitHub refuses workflow files from an App without the Workflows permission. The task then stops with what to grant, and **Retry** starts it again. `sf doctor` fails a repo that opts in while the App lacks `workflows: write`.
 
 **Guardrails:**
 - Workflow changes always need human approval (a fixed rule in §6.4).

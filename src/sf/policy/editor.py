@@ -97,6 +97,7 @@ def form_values(policy_text: str, config_text: str) -> dict[str, str]:
         values[f"reminders.{key}"] = (str(given) if isinstance(given, str) else
                                       _duration(getattr(policy.reminders, key)))  # fmt: skip
     values["main_protection"] = config.main_protection
+    values["write_workflows"] = "1" if config.cd.write_workflows else ""
     return values
 
 
@@ -144,7 +145,10 @@ def wanted(form: dict[str, str]) -> tuple[dict[tuple[str, ...], Any], dict[tuple
         policy[("limits", key)] = int(number) if float(number).is_integer() else number
     for key in ("remind_after", "escalate_after"):
         policy[("reminders", key)] = form.get(f"reminders.{key}", "").strip()
-    config = {("main_protection",): form.get("main_protection", "ruleset")}
+    config: dict[tuple[str, ...], Any] = {
+        ("main_protection",): form.get("main_protection", "ruleset"),
+        ("cd", "write_workflows"): bool(form.get("write_workflows")),
+    }
     return policy, config
 
 

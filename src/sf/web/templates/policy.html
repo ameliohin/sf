@@ -98,7 +98,9 @@
     <option value="ruleset"{% if form.main_protection == "ruleset" %} selected{% endif %}>a GitHub ruleset (SF checks it)</option>
     <option value="unprotected"{% if form.main_protection == "unprotected" %} selected{% endif %}>nothing: SF detects foreign commits instead</option>
   </select></label>
-  <p class="muted small">Gates, risk rules and the environments smoke checks reach: in the YAML below.</p>
+  <h2>CD</h2>
+  <label><input type="checkbox" name="write_workflows" value="1"{% if form.write_workflows %} checked{% endif %}> SF may write workflows <span class="muted small">a plan can add a <code>pipeline</code> task that writes <code>.github/workflows/…</code> for a deployable package that has none, following the repo's <code>.factory/cd.md</code>. The GitHub App needs the Workflows permission; a person approves every workflow change.</span></label>
+  <p class="muted small">Gates, risk rules, test commands and the environments smoke checks reach: in the YAML below.</p>
   <p><button type="submit">Preview</button></p>
 </form>
 {% else %}

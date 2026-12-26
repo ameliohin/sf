@@ -49,6 +49,7 @@ from sf.pipelines.delivery.coder import Coder, CodeResult
 from sf.pipelines.delivery.deploys import DeployTracker, EnvDeploy, ts
 from sf.pipelines.delivery.reviewer import Reviewer, render_feedback, render_review
 from sf.pipelines.planning.plan_md import parse_plan
+from sf.repo.graph import shown
 from sf.repo.paths import overlap
 from sf.supersede import Supersession, breaking, gate_reasons, merge
 
@@ -128,7 +129,7 @@ def render_task_pr_body(task: Task, planned: PlannedTask, result: CodeResult) ->
     if tests.skipped:
         ran = f"none ({tests.skipped})"
     else:
-        ran = f"`{' '.join(tests.command)}` passed in the sandbox"
+        ran = f"`{shown(tests.command)}` passed in the sandbox"
     files = "\n".join(f"- `{f}`" for f in result.changed)
     tries = f"{result.attempts} attempt{'s' if result.attempts > 1 else ''}"
     within = (
@@ -335,9 +336,19 @@ class DeliveryFlow:
                     f"Task {task.ref}\n"
                     f"{JOB_TRAILER}: {job.id}"
                 )
-                commit = await repo.commit_files(
-                    branch, parent=result.base_sha, files=files, message=message
-                )
+                try:
+                    commit = await repo.commit_files(
+                        branch, parent=result.base_sha, files=files, message=message
+                    )
+                except GitHubError as exc:
+                    if "workflow" not in str(exc).lower() or exc.status not in (403, 404, 422):
+                        raise
+                    # GitHub refuses workflow files from an App without that permission.
+                    result = result.model_copy(update={"status": "blocked", "notes": (
+                        f"GitHub refused the commit: the App may not change "
+                        f".github/workflows/ ({exc}). Give the GitHub App the Workflows "
+                        "permission (read and write) in its settings and accept it on the "
+                        "installation, then press **Retry**.")})  # fmt: skip
             await self.runs.save(task, job.id, result, commit)
 
         if commit is None:

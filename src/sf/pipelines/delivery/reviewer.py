@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sf.agents.base import AgentBackend, AgentRequest, ToolPolicy
 from sf.models.config import AgentRole
 from sf.models.plan import PlannedTask
+from sf.repo.cd import CD_PATH, is_workflow
 from sf.supersede import Impact, Supersession
 from sf.workspace import RepoMirror
 
@@ -63,8 +64,9 @@ Review it as a careful senior engineer would:
 - Does it meet every acceptance criterion of the task, as the spec defines the behaviour?
 - Do the tests check that behaviour, and would they fail without the change?
 - Does each test of an acceptance criterion carry a marker comment naming it, such as
-  `# covers: F-{feature}/AC-2`? The verifier finds the criteria's tests by these markers, so
-  a missing or wrong marker for an AC this task implements is `blocking`.
+  `# covers: F-{feature}/AC-2` (`// covers: …` in JavaScript, TypeScript or Go)? The
+  verifier finds the criteria's tests by these markers, so a missing or wrong marker for an
+  AC this task implements is `blocking`.
 - Is it safe (input handling, secrets, injection) and within the task's scope?
 
 Earlier features' acceptance criteria may be superseded: a newer feature wins over older
@@ -155,6 +157,23 @@ def diff_lines(patch: str) -> set[int]:
         lines.add(new)
         new += 1
     return lines
+
+
+WORKFLOW_REVIEW = """
+The change touches `.github/workflows/`: CI/CD that runs with the repo's secrets and can
+deploy. A person approves it after you, but check it closely; each of these is `blocking`:
+- A secret value, token or password in a file, or a secret printed to the log.
+- `pull_request_target` (or `workflow_run`) that checks out or runs the pull request's code.
+- No top-level `permissions:`, or more than the jobs need (`write-all`, `contents: write`
+  for a job that only builds).
+- A deploy job that doesn't go through a GitHub Environment (`environment: …`), so the
+  environment's protection rules (required reviewers) don't apply; or anything that
+  approves or bypasses them.
+- A third-party action not pinned to a commit SHA or to a version the repo's conventions
+  (`{conventions}`, if present) allow.
+- A workflow that deploys something other than what the task is about, or changes
+  existing pipelines the task didn't ask to change.
+"""
 
 
 def render_diff(files: list[dict[str, Any]], limit: int = MAX_DIFF_CHARS) -> str:
@@ -250,6 +269,8 @@ class Reviewer:
                 touches=", ".join(f"`{t}`" for t in task.touches),
                 spec_path=spec_path, spec=spec_text.strip(), diff=render_diff(files),
             )  # fmt: skip
+            if any(is_workflow(f["filename"]) for f in files):
+                prompt += WORKFLOW_REVIEW.format(conventions=CD_PATH)
             if supersedes:
                 prompt += SUPERSEDES.format(rows="\n".join(
                     f"- {s.earlier} by {s.by}: {s.why or '(no reason given)'}"

@@ -25,7 +25,15 @@ from sf.models.config import AgentRole
 from sf.models.plan import PlannedTask
 from sf.models.spec import SpecParseError, parse_spec
 from sf.repo import load_repo_graph
-from sf.repo.graph import GraphError
+from sf.repo.cd import (
+    actionlint,
+    is_workflow,
+    read_config,
+    touches_workflows,
+    workflow_rules,
+    workflows_allowed,
+)
+from sf.repo.graph import GraphError, shown
 from sf.repo.paths import allowed
 from sf.sandbox import Sandbox
 from sf.supersede import Supersession, check_reported
@@ -39,6 +47,7 @@ OUTPUT_TAIL = 4000  # characters of test output kept and shown to the agent
 ARTIFACTS = (
     "**/__pycache__/**", "**/*.pyc", "**/.pytest_cache/**", "**/.ruff_cache/**",
     "**/.mypy_cache/**", "**/.venv/**", "**/node_modules/**", "**/.coverage",
+    "**/.pnpm-store/**", "**/.turbo/**", "**/coverage/**",
 )  # fmt: skip
 
 PROMPT = """\
@@ -70,9 +79,10 @@ Rules:
 - Write or update the tests listed above, and make them pass. Run them with:
   `{test_command}`. Leave `main` green: don't break other tests.
 - Mark every test that checks an acceptance criterion with a comment naming it, on the
-  line above the test function: `# covers: F-{feature}/AC-<n>` (several:
-  `# covers: F-{feature}/AC-1, F-{feature}/AC-3`). The verifier finds each criterion's
-  tests by these markers once the feature is delivered.
+  line above the test: `# covers: F-{feature}/AC-<n>` in Python, `// covers: F-{feature}/AC-<n>`
+  in JavaScript, TypeScript or Go, above the `test(...)`/`it(...)` call or the `TestXxx`
+  function (several: `covers: F-{feature}/AC-1, F-{feature}/AC-3`). The verifier finds each
+  criterion's tests by these markers once the feature is delivered.
 - Your change must also pass the repo's lint and format checks, which CI runs:
   {checks}.
 - Follow the style and patterns of the surrounding code. No unrelated refactoring.
@@ -236,10 +246,22 @@ class Coder:
                 tests="\n".join(f"- {t}" for t in task.tests) or "- (choose fitting tests)",
                 spec_path=spec_path, spec=spec_text.strip(),
                 touches=", ".join(f"`{t}`" for t in task.touches),
-                test_command=" ".join(planned_cmd or ["(the repo's test runner)"]),
-                checks=", ".join(f"`{' '.join(c)}`" for c in _check_commands(ws, None))
+                test_command=shown(planned_cmd) if planned_cmd else "(the repo's test runner)",
+                checks=", ".join(f"`{shown(c)}`" for c in _check_commands(ws, None))
                 or "none configured; keep to the style of the surrounding code",
             )  # fmt: skip
+            if touches_workflows(task.touches):
+                if not workflows_allowed(read_config(ws.path)):
+                    return CodeResult(
+                        status="blocked", summary="", commit_message="", base_sha=ws.sha,
+                        notes=f"{task.key} changes .github/workflows/, which this repo doesn't "
+                        "let SF write. Set `cd: {write_workflows: true}` in "
+                        ".factory/config.yaml (and give the GitHub App the Workflows "
+                        "permission), or make the change yourself and cancel the task.",
+                        changed=[], tests=TestResult(skipped="not run"), problems=[],
+                        attempts=0, cost_usd=Decimal(0), transcripts=[],
+                    )  # fmt: skip
+                prompt += workflow_rules(ws.path)
             if feedback:
                 prompt += FEEDBACK.format(feedback=feedback)
 
@@ -297,7 +319,7 @@ class Coder:
                 if not problems:
                     checks = await self._run_checks(ws, changed)
                     problems = [
-                        f"the check `{' '.join(c.command)}` failed (exit {c.exit_code}); fix "
+                        f"the check `{shown(c.command)}` failed (exit {c.exit_code}); fix "
                         f"the code or apply the formatter. Output, last lines:\n\n```\n"
                         f"{c.output}\n```"
                         for c in checks
@@ -307,7 +329,7 @@ class Coder:
                     tests = await self._run_tests(ws, changed)
                     if not tests.passed:
                         problems = [
-                            f"the tests failed (`{' '.join(tests.command)}`, exit "
+                            f"the tests failed (`{shown(tests.command)}`, exit "
                             f"{tests.exit_code}). Output, last lines:\n\n```\n{tests.output}\n```"
                         ]
                 history += problems
@@ -344,7 +366,10 @@ class Coder:
 
     async def _run_checks(self, ws: Workspace, changed: list[str]) -> list[TestResult]:
         present = [f for f in changed if (ws.path / f).is_file()]  # deleted files: nothing to lint
-        return [await self._exec(ws, c) for c in _check_commands(ws, present)]
+        commands = _check_commands(ws, present)
+        if workflows := [f for f in present if is_workflow(f)]:
+            commands.append(actionlint(workflows))
+        return [await self._exec(ws, c) for c in commands]
 
     async def _run_tests(self, ws: Workspace, changed: list[str]) -> TestResult:
         command, skipped = _test_command(ws, changed)

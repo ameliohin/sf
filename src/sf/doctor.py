@@ -17,6 +17,8 @@ from sf.gate.watch import ForeignCommitStore, MainWatch
 from sf.github.errors import GitHubError
 from sf.github.repo import Repo
 from sf.policy import POLICY_PATH, load_policy
+from sf.repo.cd import workflows_allowed
+from sf.repo.graph import CONFIG_PATH
 
 Status = Literal["ok", "warn", "fail"]
 MARK = {"ok": "✓", "warn": "⚠", "fail": "✗"}
@@ -25,6 +27,7 @@ MARK = {"ok": "✓", "warn": "⚠", "fail": "✗"}
 NEEDED = {"contents": "write", "pull_requests": "write", "checks": "write",
           "actions": "read", "deployments": "read", "metadata": "read"}  # fmt: skip
 NOT_NEEDED = ("issues",)
+# `workflows: write` is needed only where a repo lets SF write CD (§10): checked per repo.
 
 
 class Check(BaseModel):
@@ -66,10 +69,16 @@ async def database_checks(pool: Pool) -> list[Check]:
 
 
 async def repo_checks(
-    pool: Pool, repo: Repo, watch: MainWatch, *, migrated: bool = True
+    pool: Pool,
+    repo: Repo,
+    watch: MainWatch,
+    *,
+    migrated: bool = True,
+    granted: dict[str, str] | None = None,
 ) -> list[Check]:
     """What GitHub and the policy say about `repo`. Before `sf db migrate`, the checks
-    that read the factory's own tables are skipped: the migration check already fails."""
+    that read the factory's own tables are skipped: the migration check already fails.
+    `granted`: the App's permissions, to check what the repo's config asks for."""
     out: list[Check] = []
     try:
         main = await repo.branch_sha("main")
@@ -102,6 +111,18 @@ async def repo_checks(
         out.append(Check(status="fail", text=f"{len(foreign)} foreign commit(s) on main "
                          f"({shas}): SF doesn't merge until an admin acknowledges them",
                          fix="review them on the Admin page of the UI"))  # fmt: skip
+
+    config = await repo.file(CONFIG_PATH, "main")
+    if workflows_allowed(config[0] if config else None):
+        if granted is not None and granted.get("workflows") != "write":
+            out.append(Check(status="fail", text="the repo lets SF write workflows "
+                             "(cd.write_workflows), but the App lacks workflows: write",
+                             fix="add the Workflows permission (read and write) in the App's "
+                             "settings and accept it on the installation, or turn "
+                             "cd.write_workflows off"))  # fmt: skip
+        else:
+            out.append(Check(status="ok", text="SF may write workflows here (cd."
+                             "write_workflows); a person approves each change"))  # fmt: skip
 
     found = await repo.file(POLICY_PATH, "main")
     try:

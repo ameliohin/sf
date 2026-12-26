@@ -15,9 +15,12 @@ from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
-from pydantic import BaseModel
+import yaml
+from pydantic import BaseModel, ValidationError
 
+from sf.models.config import FactoryConfig, TestsConfig, fill
 from sf.repo.codeowners import CodeOwners
+from sf.repo.markers import split_node
 
 DEPLOYABLE_DIRS = frozenset({"services", "apps"})
 # Top-level directories that are never packages in the fallback.
@@ -55,10 +58,19 @@ class GraphError(ValueError):
     pass
 
 
+CONFIG_PATH = ".factory/config.yaml"
+
+
 class BaseGraph:
-    """Everything derivable from the package list and CODEOWNERS."""
+    """Everything derivable from the package list and CODEOWNERS.
+
+    How tests and checks run comes from the provider (pytest in a uv workspace, the
+    packages' `test` scripts in a JS workspace), unless the repo's `.factory/config.yaml`
+    says otherwise under `tests:`."""
 
     kind = "base"
+    tests: TestsConfig | None = None  # `tests:` of the repo's config
+    tests_error: str | None = None  # why that config couldn't be read
 
     def __init__(self, root: Path, packages: list[Package], codeowners: CodeOwners) -> None:
         self.root = root
@@ -130,17 +142,83 @@ class BaseGraph:
     def is_global(self, path: str) -> bool:
         return False
 
+    # ---- tests and checks: the config's, else the provider's --------------------------
+
     def test_command(self, pkgs: set[str]) -> list[str]:
-        raise NotImplementedError
+        """The command running the tests of these packages."""
+        if unknown := pkgs - set(self._packages):
+            raise GraphError(f"unknown packages: {', '.join(sorted(unknown))}")
+        if self.tests_error:
+            raise GraphError(self.tests_error)
+        if self.tests and self.tests.command:
+            paths = sorted(pkgs)
+            names = [self._packages[p].name for p in paths]
+            return self._shell(fill(self.tests.command, {
+                "packages": shlex.join(paths), "names": shlex.join(names)}))  # fmt: skip
+        return self._with_setup(self._tests(pkgs))
 
     def node_test_command(self, nodes: list[str]) -> list[str]:
-        """A command that runs exactly these tests (`path::name` node IDs)."""
-        raise GraphError(f"single tests can't be run in a repo of {self.kind} yet")
+        """A command that runs exactly these tests (`path::name` node IDs). When the
+        runner can't pick single tests: the tests of the packages holding their files."""
+        if self.tests_error:
+            raise GraphError(self.tests_error)
+        files = sorted({split_node(n)[0] for n in nodes})
+        if self.tests and self.tests.single:
+            names = sorted({name for n in nodes if (name := split_node(n)[1])})
+            return self._shell(fill(self.tests.single, {
+                "tests": shlex.join(nodes), "files": shlex.join(files),
+                "pattern": shlex.quote(name_pattern(names)),
+            }))  # fmt: skip
+        try:
+            if self.tests and self.tests.command:
+                raise GraphError("the configured test command runs whole packages")
+            return self._with_setup(self._single(nodes))
+        except GraphError:
+            pkgs = {p.path for f in files if (p := self.owner_of(f))}
+            if not pkgs:
+                raise
+            return self.test_command(pkgs)
 
     def check_commands(self, files: list[str] | None = None) -> list[list[str]]:
         """The repo's lint and format checks that CI runs besides the tests: over
         `files` (repo-relative) when given, else over the whole repo."""
+        if self.tests and self.tests.checks is not None:
+            if files is not None and not files:
+                return []
+            return [self._shell(c) for c in self.tests.checks]
+        return [self._with_setup(c) for c in self._checks(files)]
+
+    def test_runner(self) -> str:
+        """How tests run here, in words, for `sf graph` and the docs."""
+        if self.tests_error:
+            return f"none: {self.tests_error}"
+        if self.tests and self.tests.command:
+            return f"`{self.tests.command}` (.factory/config.yaml)"
+        return self._runner()
+
+    def _shell(self, command: str) -> list[str]:
+        setup = self.tests.setup if self.tests else None
+        return ["sh", "-c", f"{setup} && {command}" if setup else command]
+
+    def _with_setup(self, command: list[str]) -> list[str]:
+        if self.tests and self.tests.setup:
+            if command[:2] == ["sh", "-c"]:
+                return self._shell(command[2])
+            return self._shell(shlex.join(command))
+        return command
+
+    def _tests(self, pkgs: set[str]) -> list[str]:
+        raise GraphError(f"SF doesn't know how to run the tests of a repo of {self.kind}: "
+                         f"set `tests.command` in {CONFIG_PATH}")  # fmt: skip
+
+    def _single(self, nodes: list[str]) -> list[str]:
+        raise GraphError(f"single tests can't be run in a repo of {self.kind}")
+
+    def _checks(self, files: list[str] | None) -> list[list[str]]:
         return []
+
+    def _runner(self) -> str:
+        return f"none known: set `tests.command` in {CONFIG_PATH}"
 
     def describe(self) -> str:
         """A Markdown table of the packages, for agent prompts and comments."""
@@ -257,16 +335,16 @@ class UvWorkspaceGraph(BaseGraph):
     def is_global(self, path: str) -> bool:
         return path in UV_GLOBAL_FILES
 
-    def test_command(self, pkgs: set[str]) -> list[str]:
-        unknown = pkgs - set(self._packages)
-        if unknown:
-            raise GraphError(f"unknown packages: {', '.join(sorted(unknown))}")
+    def _tests(self, pkgs: set[str]) -> list[str]:
         return ["uv", "run", "pytest", *sorted(pkgs)] if pkgs else ["uv", "run", "pytest"]
 
-    def node_test_command(self, nodes: list[str]) -> list[str]:
+    def _single(self, nodes: list[str]) -> list[str]:
         return ["uv", "run", "pytest", *nodes]
 
-    def check_commands(self, files: list[str] | None = None) -> list[list[str]]:
+    def _runner(self) -> str:
+        return "pytest (`uv run pytest <packages>`)"
+
+    def _checks(self, files: list[str] | None) -> list[list[str]]:
         """`[tool.sf] checks` in the root pyproject.toml (commands run over the whole
         repo), else ruff's lint and format checks when the repo configures ruff."""
         root = _read_toml(self.root / "pyproject.toml")
@@ -307,16 +385,41 @@ class DirectoryGraph(BaseGraph):
         ]
         return cls(root, packages, codeowners or CodeOwners.load(root))
 
-    def test_command(self, pkgs: set[str]) -> list[str]:
-        raise GraphError("no test command known for a repo without a workspace format")
+
+def shown(command: list[str]) -> str:
+    """A command as a person would type it: a shell line as itself."""
+    return command[2] if command[:2] == ["sh", "-c"] and len(command) == 3 else shlex.join(command)
 
 
-PROVIDERS: list[type[UvWorkspaceGraph]] = [UvWorkspaceGraph]
+def name_pattern(names: list[str]) -> str:
+    """Test names as one regex, escaped the way JavaScript and Go read it."""
+    return "|".join(re.sub(r"([\\^$.*+?()\[\]{}|/])", r"\\\1", n) for n in names)
+
+
+def _tests_config(root: Path) -> tuple[TestsConfig | None, str | None]:
+    path = root / CONFIG_PATH
+    if not path.is_file():
+        return None, None
+    try:
+        return FactoryConfig.from_yaml(path.read_text()).tests, None
+    except yaml.YAMLError as exc:
+        return None, f"{CONFIG_PATH} isn't valid YAML: {exc}"
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(p) for p in first["loc"])
+        return None, f"{CONFIG_PATH}: {where}: {first['msg']}"
+    except OSError as exc:
+        return None, f"{CONFIG_PATH}: {exc}"
 
 
 def load_repo_graph(root: Path) -> BaseGraph:
+    from sf.repo.js import JsWorkspaceGraph  # it builds on this module
+
     codeowners = CodeOwners.load(root)
-    for provider in PROVIDERS:
-        if provider.detect(root):
-            return provider.load(root, codeowners)
-    return DirectoryGraph.load(root, codeowners)
+    providers: list[type[UvWorkspaceGraph] | type[JsWorkspaceGraph]] = [
+        UvWorkspaceGraph, JsWorkspaceGraph]  # fmt: skip
+    graph: BaseGraph = next(
+        (p.load(root, codeowners) for p in providers if p.detect(root)), None
+    ) or DirectoryGraph.load(root, codeowners)
+    graph.tests, graph.tests_error = _tests_config(root)
+    return graph

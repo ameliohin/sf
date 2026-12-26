@@ -19,10 +19,8 @@ decides: verify again, or plan follow-up tasks.
 from __future__ import annotations
 
 import logging
-import re
 from datetime import datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, Literal
 
 from psycopg.types.json import Jsonb
@@ -34,21 +32,16 @@ from sf.models.config import AgentRole
 from sf.models.smoke import SECTION as SMOKE_SECTION
 from sf.models.smoke import parse_smoke
 from sf.models.spec import AcceptanceCriterion, parse_spec
-from sf.pipelines.delivery.coder import ARTIFACTS, run_command
+from sf.pipelines.delivery.coder import run_command
 from sf.pipelines.delivery.smoke import SmokeResult, SmokeRunner, SmokeTarget
 from sf.repo import load_repo_graph
-from sf.repo.graph import GraphError
-from sf.repo.paths import allowed
+from sf.repo.graph import GraphError, shown
+from sf.repo.markers import find_markers
 from sf.sandbox import Sandbox
 from sf.workspace import RepoMirror, Workspace
 
 log = logging.getLogger(__name__)
 
-_COVERS = re.compile(r"covers:(.*)", re.IGNORECASE)
-_REF = re.compile(r"F-(\d+)/(AC-\d+)", re.IGNORECASE)
-_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test\w*)")
-_CLASS = re.compile(r"^(\s*)class\s+(\w+)")
-LOOK_AHEAD = 6  # lines between a marker and its test (decorators, more comments)
 
 PROMPT = """\
 You are the verifier of Software Factory. Feature F-{feature} has been delivered: all its
@@ -127,56 +120,6 @@ class Verification(BaseModel):
     def failing_ids(self) -> list[str]:
         """What isn't met: AC IDs, then each failing smoke check as `SC-1@staging`."""
         return [a.id for a in self.failing] + [f"{s.id}@{s.env}" for s in self.failing_smoke]
-
-
-# ---- markers ----------------------------------------------------------------------------
-
-
-def _node(path: str, lines: list[str], at: int) -> str:
-    """The test a marker on line `at` belongs to: the next test function within a few
-    lines (the marker above it), else the one around it (the marker inside it), else the
-    whole file."""
-    found: tuple[int, str, int] | None = None
-    for i in range(at, min(at + LOOK_AHEAD + 1, len(lines))):
-        if m := _DEF.match(lines[i]):
-            found = (i, m[2], len(m[1]))
-            break
-    if found is None:
-        indent = len(lines[at]) - len(lines[at].lstrip())
-        for i in range(at - 1, -1, -1):
-            m = _DEF.match(lines[i])
-            if m and len(m[1]) < indent:
-                found = (i, m[2], len(m[1]))
-                break
-    if found is None:
-        return path
-    line, name, indent = found
-    if indent:
-        for i in range(line - 1, -1, -1):
-            m = _CLASS.match(lines[i])
-            if m and len(m[1]) < indent:
-                return f"{path}::{m[2]}::{name}"
-    return f"{path}::{name}"
-
-
-def find_markers(root: Path, feature: int) -> dict[str, list[str]]:
-    """AC ID → the tests marked as covering it, for this feature, in the Python files."""
-    found: dict[str, set[str]] = {}
-    for file in sorted(root.rglob("*.py")):
-        rel = file.relative_to(root).as_posix()
-        if any(part.startswith(".") for part in Path(rel).parts) or allowed(rel, ARTIFACTS):
-            continue
-        try:
-            lines = file.read_text(encoding="utf-8").splitlines()
-        except (UnicodeDecodeError, OSError):
-            continue
-        for i, line in enumerate(lines):
-            if "covers:" not in line.lower() or not (m := _COVERS.search(line)):
-                continue
-            for number, ac in _REF.findall(m[1]):
-                if int(number) == feature:
-                    found.setdefault(ac.upper(), set()).add(_node(rel, lines, i))
-    return {ac: sorted(nodes) for ac, nodes in found.items()}
 
 
 # ---- storage ----------------------------------------------------------------------------
@@ -344,7 +287,7 @@ def render_report(v: Verification) -> str:
     out = [head, "", "| AC | | Result | Tests or evidence |", "|---|---|---|---|", *rows]
     for r in v.failing:
         if r.status == "failed" and r.output:
-            out += ["", f"{r.id}, `{' '.join(r.command)}`:", "", "```", r.output.strip(), "```"]
+            out += ["", f"{r.id}, `{shown(r.command)}`:", "", "```", r.output.strip(), "```"]
     if v.smoke:
         out += ["", "Smoke checks against the deployed environments:", "",
                 "| Check | | Environment | Result | Details |",

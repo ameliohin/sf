@@ -271,7 +271,8 @@ async def doctor_cmd(repo_name: list[str] | None) -> int:
                                 fix="set SF_GITHUB_APP_ID, SF_GITHUB_PRIVATE_KEY_PATH and "
                                 "SF_GITHUB_INSTALLATION_ID (see `sf github check`)"))  # fmt: skip
         else:
-            checks += permission_checks(app_permissions(await auth.get_app()))
+            granted = app_permissions(await auth.get_app())
+            checks += permission_checks(granted)
             repos = _served(auth, settings.github_installation_id, repo_name, settings.repos)
             if migrated:  # a repo an admin turned off isn't checked
                 from sf.repos import DisabledRepos
@@ -284,7 +285,8 @@ async def doctor_cmd(repo_name: list[str] | None) -> int:
             gh = GitHubClient(auth, settings.github_installation_id)
             watch = MainWatch(lambda r: Repo(gh, r), MergeLog(pool), ForeignCommitStore(pool))
             for name in repos():  # each repo on its own: one repo's problem blocks only it
-                found = await repo_checks(pool, Repo(gh, name), watch, migrated=migrated)
+                found = await repo_checks(pool, Repo(gh, name), watch, migrated=migrated,
+                                          granted=granted)  # fmt: skip
                 for c in found:
                     if len(repos()) > 1 and not c.text.startswith(name):
                         c.text = f"{name}: {c.text}"
@@ -459,7 +461,8 @@ def repo_graph_cmd(path: str, as_json: bool, changed: list[str] | None) -> int:
         print(json.dumps([p.model_dump() for p in graph.packages()], indent=2))
     else:
         print(graph.describe())
-        print(f"\nCODEOWNERS: {graph.codeowners.source or 'none'}")
+        print(f"\nTests: {graph.test_runner()}")
+        print(f"CODEOWNERS: {graph.codeowners.source or 'none'}")
     return 0
 
 

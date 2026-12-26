@@ -12,6 +12,7 @@ from collections.abc import Collection
 from sf.models.common import ValidationIssue
 from sf.models.plan import PlannedTask, TaskKind, TaskPlan, TaskSize
 from sf.models.spec import Spec
+from sf.repo.cd import touches_workflows
 
 _NO_AC_KINDS = {TaskKind.PIPELINE, TaskKind.DOCS}
 _FOUNDATION_KINDS = {TaskKind.CONTRACT, TaskKind.MIGRATION}
@@ -28,6 +29,7 @@ def validate_plan(
     previous: TaskPlan | None = None,
     shipped: Collection[str] = (),
     changed_acs: Collection[str] = (),
+    workflows_allowed: bool | None = None,
 ) -> list[ValidationIssue]:
     """Return every problem found. An empty list means the plan passes.
 
@@ -37,6 +39,8 @@ def validate_plan(
     exactly as they are (§5.5), and extends shipped work with new tasks instead.
     `changed_acs` are ACs a spec change added or rewrote: a shipped task built the old
     version, so each needs a task that isn't delivered yet.
+    `workflows_allowed`: whether the repo lets SF write `.github/workflows/` (None: not
+    checked).
     """
     issues: list[ValidationIssue] = []
 
@@ -104,6 +108,18 @@ def validate_plan(
         if not any(ac in t.implements for t in active if t.key not in shipped):
             add("plan.spec_change", "the spec changed this AC and merged tasks built the old "
                 "version: an undelivered task must implement it (add a follow-up)", ac)  # fmt: skip
+
+    # CD (§10): workflows only where the repo allows them, and only in pipeline tasks
+    for t in active:
+        if t.key in shipped or not touches_workflows(t.touches):
+            continue
+        if workflows_allowed is False:
+            add("plan.workflows", "this repo doesn't let SF write .github/workflows/ "
+                "(`cd.write_workflows` in .factory/config.yaml): drop the workflow from "
+                "`touches` and say in the summary that people need to add it", t.key)  # fmt: skip
+        elif t.kind != TaskKind.PIPELINE:
+            add("plan.workflows", f"a task that changes .github/workflows/ is a pipeline task, "
+                f"not {t.kind}", t.key)  # fmt: skip
 
     # Dependency graph
     for t in active:

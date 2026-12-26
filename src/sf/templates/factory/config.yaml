@@ -16,3 +16,20 @@ main_protection: ruleset
 #     headers: {Authorization: "Bearer ${SF_SMOKE_STAGING_TOKEN}"}
 #   production:
 #     smoke: false                  # no smoke checks here
+
+# Whether SF may write this repo's CD (ARCHITECTURE.md §10). With write_workflows, a plan
+# can add a `pipeline` task that writes `.github/workflows/…` for a deployable package that
+# has none, following `.factory/cd.md`. The GitHub App then needs the Workflows permission,
+# and a person approves every workflow change.
+# cd:
+#   write_workflows: true
+
+# How SF runs the tests and checks (ARCHITECTURE.md §7), when it can't tell from the repo:
+# it knows uv workspaces (pytest, ruff) and npm/pnpm/yarn workspaces (each package's
+# `test` script, the root's `lint`/`typecheck`). Each command runs with `sh -c` in the
+# sandbox, from the repo's root.
+# tests:
+#   setup: make deps                # first, before tests and checks
+#   command: make test PKGS="{packages}"   # the affected packages' tests ({names}: names)
+#   single: go test -run {pattern} {files} # a `covers:` marker's tests ({tests}: file::name)
+#   checks: ["make lint"]           # lint and format, over the whole repo

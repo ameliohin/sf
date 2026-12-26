@@ -325,7 +325,7 @@ async def test_pull_request_screens(pool: Pool, client: httpx.AsyncClient) -> No
     assert "nit" in (await client.get("/pulls/o/r/20")).text
 
     inbox = (await client.get("/")).text
-    assert "#20 waits for review" in inbox and 'href="/pulls/o/r/20"' in inbox
+    assert "Pull request waits for your review" in inbox and 'href="/pulls/o/r/20"' in inbox
 
 
 async def test_the_admin_page_and_foreign_commits(pool: Pool, client: httpx.AsyncClient) -> None:

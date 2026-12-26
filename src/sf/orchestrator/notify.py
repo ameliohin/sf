@@ -171,7 +171,7 @@ def digest_body(items: list[InboxItem], now: datetime, escalate_after: timedelta
     for item in sorted(items, key=lambda i: i.since):
         overdue = now - item.since >= escalate_after
         flag = " **overdue**" if overdue else ""
-        lines.append(f"- [{item.ref}]({item.url}) {item.what}: waiting "
+        lines.append(f"- [{item.ref}]({item.url}) {item.summary}, waiting "
                      f"{_age(item.since, now)}{flag}")  # fmt: skip
     return "\n".join(lines)
 
@@ -230,7 +230,7 @@ class Notifier:
                 keys[name].append(f"item:{item.key}")
                 sent += await self.store.add(
                     name, keys[name][-1], kind="waiting",
-                    title=f"{item.ref} {item.what}", body=item.detail[:2000], url=item.url,
+                    title=item.headline, body=item.detail[:2000], url=item.url,
                 )  # fmt: skip
                 if item.kind in NO_REMINDERS:
                     continue
@@ -240,7 +240,7 @@ class Notifier:
                     keys[name].append(f"remind:{item.key}")
                     reminded += await self.store.add(
                         name, keys[name][-1], kind="reminder",
-                        title=f"Reminder: {item.ref} {item.what}",
+                        title=f"Reminder: {item.headline}",
                         body=f"Waiting on you for {_age(item.since, now)}.", url=item.url,
                     )  # fmt: skip
                 if waited >= t.escalate_after:
@@ -251,7 +251,7 @@ class Notifier:
             keys[admin].append(key)
             escalated += await self.store.add(
                 admin, key, kind="escalation",
-                title=f"Overdue: {item.ref} {item.what}",
+                title=f"Overdue: {item.headline}",
                 body=f"Waiting on {whom} for {_age(item.since, now)}.", url=item.url,
             )  # fmt: skip
         for name, waiting in keys.items():

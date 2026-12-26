@@ -90,7 +90,7 @@ async def test_new_inbox_items_notify_once(pool: Pool) -> None:
     assert (await notifier.scan())["notified"] == 1
     assert (await notifier.scan())["notified"] == 0  # already told
     [n] = await store.recent("alexander")
-    assert n.title == "F-3 The factory has questions" and n.url == "/features/3"
+    assert n.title == "F-3 Tags: The factory has questions" and n.url == "/features/3"
     assert n.body == "Which tags?" and await store.unread("alexander") == 1
 
     # It leaves the inbox: read, nothing to look at. It comes back: that is news again.
@@ -112,9 +112,29 @@ def test_digest_body_flags_what_waited_too_long() -> None:
     new = InboxItem(kind="question", feature=4, title="X", what="The factory has questions",
                     since=now - timedelta(minutes=5), url="/features/4")  # fmt: skip
     assert digest_body([new, old], now, timedelta(hours=72)).splitlines() == [
-        "- [F-3](/features/3/spec) The spec waits for review: waiting 4 days **overdue**",
-        "- [F-4](/features/4) The factory has questions: waiting less than an hour",
+        "- [F-3](/features/3/spec) Tags: The spec waits for review, waiting 4 days **overdue**",
+        "- [F-4](/features/4) X: The factory has questions, waiting less than an hour",
     ]
+
+
+def test_a_headline_names_what_waits_once() -> None:
+    from sf.orchestrator.inbox import InboxItem
+
+    now = datetime(2026, 12, 23, 8, tzinfo=UTC)
+
+    def item(**kw: object) -> InboxItem:
+        return InboxItem.model_validate({"kind": "review", "since": now, "url": "/"} | kw)
+
+    pull = item(feature=None, pr=28, repo="o/r", title="Policy change",
+                what="Pull request waits for your review")  # fmt: skip
+    assert pull.headline == "#28 Policy change: Pull request waits for your review"
+    task = item(feature=3, task_key="T1", title="Tags", what="T1 waits for review")
+    assert task.headline == "F-3/T1 Tags: Waits for review"
+    stopped = item(kind="task", feature=3, task_key="T2", title="Tags", what="T2 stopped: CI")
+    assert stopped.headline == "F-3/T2 Tags: Stopped: CI"
+    admin = item(kind="admin", feature=None, repo="o/r", title="Main isn't protected",
+                 what="SF stopped merging in this repo")  # fmt: skip
+    assert admin.headline == "Main isn't protected: SF stopped merging in this repo"
 
 
 async def test_the_daily_digest(pool: Pool) -> None:

@@ -59,6 +59,24 @@ class InboxItem(BaseModel):
             return f"#{self.pr}" if self.pr else "main"
         return f"F-{self.feature}" + (f"/{self.task_key}" if self.task_key else "")
 
+    @property
+    def summary(self) -> str:
+        """What a notification or the digest says after the ref: the title of the feature
+        or pull request, then what waits (a task's key, already in the ref, left out)."""
+        what = self.what
+        if self.task_key and what.startswith(self.task_key):
+            what = what[len(self.task_key) :].lstrip(": ")
+            what = what[:1].upper() + what[1:]
+        return f"{self.title}: {what}"
+
+    @property
+    def headline(self) -> str:
+        """One line naming the item: a notification's title. About the repo or the
+        factory, the title says what it is about, so there is no ref."""
+        if self.feature is None and self.pr is None:
+            return self.summary
+        return f"{self.ref} {self.summary}"
+
 
 class Inbox:
     def __init__(
@@ -101,7 +119,7 @@ class Inbox:
             if user.username in gate.get("waiting_people", []):
                 out.append(InboxItem(kind="review", feature=None, pr=pull.number,
                                      repo=pull.repo, title=pull.title,
-                                     what=f"#{pull.number} waits for review",
+                                     what="Pull request waits for your review",
                                      detail=gate.get("title", ""), since=pull.updated_at,
                                      url=pull_url(pull.repo, pull.number)))  # fmt: skip
         return out

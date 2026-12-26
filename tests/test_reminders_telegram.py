@@ -56,13 +56,13 @@ async def test_a_long_wait_is_reminded_once_then_escalated(pool: Pool) -> None:
     assert (result["reminded"], result["escalated"]) == (1, 0)
     assert (await (await notifier_at(pool, later)).scan())["reminded"] == 0  # once
     reminder = next(n for n in await store.recent("alexander") if n.kind == "reminder")
-    assert reminder.title == "Reminder: F-3 The factory has questions"
+    assert reminder.title == "Reminder: F-3 Tags: The factory has questions"
     assert reminder.body == "Waiting on you for 25 hours." and reminder.url == "/features/3"
 
     overdue = now + timedelta(hours=72)
     assert (await (await notifier_at(pool, overdue)).scan())["escalated"] == 1
     [escalation] = [n for n in await store.recent("dana") if n.kind == "escalation"]
-    assert escalation.title == "Overdue: F-3 The factory has questions"
+    assert escalation.title == "Overdue: F-3 Tags: The factory has questions"
     assert escalation.body == "Waiting on alexander for 3 days."
 
     # Dana visits the feature: her escalation is read. The item leaves: all are read.
@@ -171,7 +171,7 @@ async def test_notifications_go_to_the_linked_chat(pool: Pool) -> None:
     notifier = await notifier_at(pool, now, deliver=tg.deliver)
     assert (await notifier.scan())["delivered"] == 1  # only what came after linking
     [(chat, text)] = bot.sent
-    assert chat == 42 and "<b>F-3 The factory has questions</b>" in text
+    assert chat == 42 and "<b>F-3 Tags: The factory has questions</b>" in text
     assert '<a href="https://sf.example.com/features/3">Open in the factory</a>' in text
     assert (await notifier.scan())["delivered"] == 0  # sent once
 

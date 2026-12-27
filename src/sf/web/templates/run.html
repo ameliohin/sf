@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ run.label|capitalize }} run · Software Factory{% endblock %}
 {% block content %}
-<p class="crumbs"><a href="/board">Board</a>{% if run.feature %} / <a href="/features/{{ run.feature }}">F-{{ run.feature }}</a>{% if run.task %} / <a href="/features/{{ run.feature }}/tasks/{{ run.task }}">{{ run.task }}</a>{% elif where %} / <a href="/features/{{ run.feature }}/{{ where }}">{{ where }}</a>{% endif %}{% endif %} / run</p>
+<p class="crumbs"><a href="/board">Board</a>{% if run.feature %} / <a href="/features/{{ run.feature }}">F-{{ run.feature }}</a>{% if run.task %} / <a href="/features/{{ run.feature }}/tasks/{{ run.task }}">{{ run.task }}</a>{% elif where %} / <a href="/features/{{ run.feature }}/{{ where }}">{{ where }}</a>{% endif %}{% elif run.role == "roadmap" %} / <a href="/roadmap?repo={{ run.repo|urlencode }}">Roadmap</a>{% endif %} / run</p>
 <div class="heading">
   <h1>{{ run.label|capitalize }} run{% if run.feature %} <span class="id">F-{{ run.feature }}{% if run.task %}/{{ run.task }}{% endif %}</span>{% endif %}</h1>
   {% if has_file %}<a class="button secondary" href="{{ run.url }}/raw" hx-boost="false">Download the transcript</a>{% endif %}

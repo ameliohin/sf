@@ -122,6 +122,20 @@ class RunStore:
         ended = {r["run"] for r in done}  # recorded, not yet cleared: shown once
         return [Run(**r) for r in running if r["run"] not in ended] + [Run(**r) for r in done]
 
+    async def for_role(self, repo: str, role: str, *, limit: int = 20) -> list[Run]:
+        """A role's runs in a repo that belong to no feature (the roadmap agent's): running
+        ones first, then newest first."""
+        where = " WHERE repo = %(repo)s AND feature IS NULL AND role = %(role)s"
+        args = {"repo": repo, "role": role, "limit": limit}
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(_RUNNING + where + " ORDER BY started_at DESC", args)
+            running = await cur.fetchall()
+            cur = await conn.execute(_LEDGER + where + " ORDER BY at DESC, id DESC"
+                                     " LIMIT %(limit)s", args)  # fmt: skip
+            done = await cur.fetchall()
+        ended = {r["run"] for r in done}
+        return [Run(**r) for r in running if r["run"] not in ended] + [Run(**r) for r in done]
+
     async def find(self, run: str) -> Run | None:
         """A run by name: in the ledger once it ended, else running."""
         async with self.pool.connection() as conn:

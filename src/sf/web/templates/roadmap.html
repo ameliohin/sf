@@ -116,7 +116,10 @@
       {% endif %}
     </li>
     {% endfor %}
-    {% if waiting %}<li class="note muted" role="status">The roadmap agent is reading the repo and writing its answer{% if live %}; it appears here by itself{% endif %}…</li>{% endif %}
+    {% if waiting %}
+    {% set now_running = runs|selectattr("running")|list %}
+    <li class="note muted" role="status">{% if now_running %}The roadmap agent is reading the repo and writing its answer{% if now_running[0].url %}: <a href="{{ now_running[0].url }}">watch it work</a>{% endif %}{% else %}Waiting for the roadmap agent to start{% endif %}{% if live %}. Its answer appears here by itself{% endif %}.</li>
+    {% endif %}
   </ol>
   {% if can_edit %}
   <form method="post" action="/roadmap/say" class="stack comment-form" id="chat-end">
@@ -129,6 +132,8 @@
   <p class="muted" id="chat-end">SF is off for this repo, so its roadmap can't change.</p>
   {% endif %}
 </section>
+
+{% set runs_title = "Roadmap agent runs" %}{% include "_runs.html" %}
 
 {% if history %}
 <details class="roadmap-history">

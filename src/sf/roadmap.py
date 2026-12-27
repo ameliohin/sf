@@ -575,7 +575,8 @@ class RoadmapFlow:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.store, self.features, self.queue = store, features, queue
-        self.agent, self.mirrors = agent, mirrors or {}
+        # `mirrors` makes its repos on first use: an empty one is still the one to use.
+        self.agent, self.mirrors = agent, mirrors if mirrors is not None else {}
         self.budget_usd, self.timeout_s = budget_usd, timeout_s
         self._clock = clock or (lambda: datetime.now().astimezone())
 
@@ -593,7 +594,18 @@ class RoadmapFlow:
 
     async def reply(self, job: Job) -> dict[str, Any]:
         """`roadmap.reply`: the agent answers the conversation. A later person's message has
-        its own job, which answers both."""
+        its own job, which answers both. When the job fails for good, the chat says so,
+        rather than waiting for an answer that never comes."""
+        try:
+            return await self._reply(job)
+        except Exception as exc:
+            if job.attempts >= job.max_attempts:
+                said = (f"Something went wrong, so I couldn't answer: {exc!r}. "
+                        "Send your message again to retry.")  # fmt: skip
+                await self.store.answer(job.payload["repo"], job.id, said, failed=True)
+            raise
+
+    async def _reply(self, job: Job) -> dict[str, Any]:
         repo, asked = job.payload["repo"], job.payload["message"]
         messages = await self.store.messages(repo)
         people = [m.id for m in messages if m.author is not None]

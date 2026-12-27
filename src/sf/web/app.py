@@ -794,6 +794,7 @@ def create_app(
                         "found": found, "messages": messages, "previews": previews,
                         "waiting": waiting, "next": roadmap.next_to_convert(),
                         "history": await roadmaps.history(repo, limit=10),
+                        "runs": await runs.for_role(repo, "roadmap"),
                         "can_edit": repo in names}  # fmt: skip
         return await page_for(request, session, "roadmap.html", context)
 

@@ -277,7 +277,7 @@ async def test_the_roadmap_screen(pool: Pool, client: httpx.AsyncClient, tmp_pat
                                                    "body": "Plan accounts"})  # fmt: skip
     assert sent.status_code == 303
     [(_, payload)] = [j for j in await jobs(pool) if j[0] == "roadmap.reply"]
-    assert "The roadmap agent is reading the repo" in (await client.get("/roadmap")).text
+    assert "Waiting for the roadmap agent to start" in (await client.get("/roadmap")).text
 
     flow = flow_with(pool, Agent(AgentReply(reply="Here is a plan.", change=FIRST)), tmp_path)
     await flow.reply(reply_job(payload["message"], 7))
@@ -306,3 +306,51 @@ async def test_the_roadmap_screen(pool: Pool, client: httpx.AsyncClient, tmp_pat
     other = await client.post("/roadmap/say", data={"csrf_token": csrf, "repo": "x/y",
                                                     "body": "hi"})  # fmt: skip
     assert other.status_code == 409
+
+
+async def test_repo_copies_made_on_first_use_are_used(pool: Pool, tmp_path: Path) -> None:
+    class Copies(dict[str, FakeMirror]):  # like `Mirrors`: empty until a repo is asked for
+        def __missing__(self, repo: str) -> FakeMirror:
+            mirror = self[repo] = FakeMirror(tmp_path)
+            return mirror
+
+    agent = Agent(AgentReply(reply="Hello.", change=None))
+    flow = RoadmapFlow(RoadmapStore(pool), FeatureStore(pool), JobQueue(pool), agent=agent,
+                       mirrors=Copies())  # type: ignore[arg-type]  # fmt: skip
+    asked = await flow.say(REPO, "alexander", "Hi")
+    assert await flow.reply(reply_job(asked.id, 1)) == {"proposal": False}
+
+
+async def test_a_job_that_fails_for_good_says_so(pool: Pool, tmp_path: Path) -> None:
+    flow = flow_with(pool, Agent(RuntimeError("boom")), tmp_path)
+    asked = await flow.say(REPO, "alexander", "Hi")
+    first = reply_job(asked.id, 1)
+    first.attempts, first.max_attempts = 1, 2
+    with pytest.raises(RuntimeError):
+        await flow.reply(first)
+    assert [m.author for m in await flow.store.messages(REPO)] == ["alexander"]  # retried
+    flow.agent = Agent(RuntimeError("boom"))
+    last = reply_job(asked.id, 1)
+    last.attempts, last.max_attempts = 2, 2
+    with pytest.raises(RuntimeError):
+        await flow.reply(last)
+    answer = (await flow.store.messages(REPO))[-1]
+    assert answer.failed and "RuntimeError('boom')" in answer.body
+
+
+async def test_the_screen_links_the_running_agent(pool: Pool, client: httpx.AsyncClient) -> None:
+    csrf = await as_user(pool, client, "alexander")
+    await client.post("/roadmap/say", data={"csrf_token": csrf, "repo": REPO, "body": "Plan"})
+    assert "Waiting for the roadmap agent to start" in (await client.get("/roadmap")).text
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO running_agents (repo, feature, task, role, backend, model, run,"
+            " transcript) VALUES (%s, NULL, NULL, 'roadmap', 'claude', 'sonnet',"
+            " 'roadmap-1a2b3c', '/runs/roadmap-1a2b3c.jsonl')",
+            (REPO,),
+        )
+    page = (await client.get("/roadmap")).text
+    assert '<a href="/runs/roadmap-1a2b3c">watch it work</a>' in page
+    assert "Roadmap agent runs (1)" in page and "run-live" in page
+    run = (await client.get("/runs/roadmap-1a2b3c")).text
+    assert f'<a href="/roadmap?repo={REPO}">Roadmap</a>' in run

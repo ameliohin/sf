@@ -286,6 +286,24 @@ def line_state(task: Any) -> str:
     return task.state.value
 
 
+def when(dt: datetime | None) -> Markup:
+    """A time for a page: UTC, marked, in a `<time>` the browser shows in the viewer's own
+    time zone (static/time.js). Without the script, it reads as UTC."""
+    if dt is None:
+        return Markup("")
+    utc = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).astimezone(UTC)
+    return Markup('<time class="when" datetime="{}">{} UTC</time>').format(
+        utc.isoformat(timespec="seconds").replace("+00:00", "Z"), utc.strftime("%Y-%m-%d %H:%M")
+    )
+
+
+def server_time(dt: datetime | None) -> str:
+    """A time where no browser can say its zone (the PDFs): the server's, named."""
+    if dt is None:
+        return ""
+    return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+
+
 def static_url(path: str) -> str:
     """A static file's URL with its content hash, so browsers fetch it again when it
     changes instead of using a stale cached copy. Re-hashed when the file changes."""
@@ -442,7 +460,8 @@ def create_app(
                   statuses=statuses, backups=backups)  # fmt: skip
     throttle = throttle or LoginThrottle()
     templates = Jinja2Templates(directory=HERE / "templates")
-    templates.env.filters["when"] = lambda dt: dt.strftime("%Y-%m-%d %H:%M") if dt else ""
+    templates.env.filters["when"] = when
+    templates.env.filters["server_time"] = server_time
     templates.env.filters["markdown"] = render_markdown
     templates.env.filters["markdown_inline"] = render_markdown_inline
     templates.env.filters["span"] = span

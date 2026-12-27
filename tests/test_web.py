@@ -300,3 +300,19 @@ async def test_without_a_repo_features_cannot_be_created(pool: Pool) -> None:
         assert 'href="/features/new"' not in (await client.get("/")).text
         refused = await client.post("/features", data={"title": "x", "csrf_token": csrf})
         assert refused.status_code == 409
+
+
+def test_times_are_utc_for_the_browser_to_show_in_its_zone() -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from sf.web.app import server_time, when
+
+    cet = timezone(timedelta(hours=1))
+    at = datetime(2026, 12, 27, 15, 10, 30, tzinfo=cet)
+    assert (
+        str(when(at))
+        == '<time class="when" datetime="2026-12-27T14:10:30Z">2026-12-27 14:10 UTC</time>'
+    )
+    assert when(at.replace(tzinfo=None)) == when(datetime(2026, 12, 27, 15, 10, 30, tzinfo=UTC))
+    assert str(when(None)) == ""
+    assert server_time(at).startswith("2026-12-27 ") and server_time(None) == ""

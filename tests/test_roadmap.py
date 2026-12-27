@@ -301,6 +301,7 @@ async def test_the_roadmap_screen(pool: Pool, client: httpx.AsyncClient, tmp_pat
     assert converted.status_code == 303
     page = (await client.get("/roadmap")).text
     assert "converted</span> by alexander" in page and 'href="/features/1">F-1</a>' in page
+    assert '<time class="when" datetime="' in page and "/static/time.js?v=" in page
     # Sign up starts; Log in needs it, so it waits until Sign up is delivered.
     assert [p["number"] for k, p in await jobs(pool) if k == "feature.start"] == [1]
 

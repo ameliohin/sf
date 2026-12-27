@@ -9,7 +9,7 @@
     @top-left { content: "F-{{ feature.number }} · {{ kind|capitalize }} {{ label }}"; font: 8.5pt sans-serif; color: #777; }
     @top-right { content: "{{ feature.repo }}"; font: 8.5pt sans-serif; color: #777; }
     @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 8.5pt sans-serif; color: #777; }
-    @bottom-left { content: "Software Factory · {{ generated.strftime('%Y-%m-%d %H:%M') }}"; font: 8.5pt sans-serif; color: #777; }
+    @bottom-left { content: "Software Factory · {{ generated|server_time }}"; font: 8.5pt sans-serif; color: #777; }
   }
   body { font: 10.5pt/1.5 "DejaVu Sans", "Noto Sans", sans-serif; color: #1b1f24; }
   header.doc { border-bottom: 2px solid #1b1f24; padding-bottom: 8pt; margin-bottom: 14pt; }
@@ -42,7 +42,7 @@
     {% elif is_current %}<span class="status">Current revision, {{ feature.state.display|lower }}</span>
     {% else %}<span class="status">An older revision</span>{% endif %}
   </p>
-  <p>Repo {{ feature.repo }} · revision written {{ draft.created_at.strftime('%Y-%m-%d %H:%M') }}{% if draft.author %} by {{ draft.author }}{% endif %}</p>
+  <p>Repo {{ feature.repo }} · revision written {{ draft.created_at|server_time }}{% if draft.author %} by {{ draft.author }}{% endif %}</p>
 </header>
 <article>{{ document }}</article>
 </body>

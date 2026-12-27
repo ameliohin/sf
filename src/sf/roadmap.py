@@ -31,6 +31,7 @@ from sf.agents.base import AgentBackend, AgentError, AgentRequest, ToolPolicy
 from sf.db import Pool
 from sf.jobs.queue import Job, JobQueue
 from sf.models.config import AgentRole
+from sf.orchestrator import waiting
 from sf.orchestrator.feature import Feature, FeatureStore
 from sf.workspace import RepoMirror
 
@@ -472,6 +473,13 @@ The rules of the roadmap:
   something one feature request can deliver; split bigger ones.
 - Milestones are built in order. A feature may need features of its own milestone or of
   earlier ones, never of a later one: `needs` lists them. No circles.
+- A feature that needs another isn't planned until that one's code is merged, because its
+  spec and plan are written against the code. Features that need nothing from each other
+  are built at the same time. So keep needs few: list one only when a feature truly builds
+  on another's code; prefer complete slices that work on their own over a feature that
+  only adds one layer for the next; and put a foundation several features share (a data
+  model, a shared page) in a small feature of its own early, so the ones after it can run
+  side by side.
 - A converted milestone is locked: its features became feature requests, so they can't be
   changed, moved or removed, nothing is added to it, and no milestone goes before it. Work
   that follows up on them goes into a later milestone.
@@ -726,15 +734,22 @@ class RoadmapFlow:
                 )
                 f.feature = feature.number
                 made.append(feature)
+            # Each request needs the requests its roadmap needs became (§5.9); those of
+            # earlier milestones were converted before, this milestone's just now.
+            became = {f.id: f.feature for _, _, f in roadmap.numbered() if f.feature is not None}
+            for i, f in enumerate(target.features):
+                if needs := [became[n] for n in f.needs if n in became]:
+                    made[i] = await self.features.set_needs(made[i], needs)
             target.converted_at, target.converted_by = self._clock(), user
             numbers = ", ".join(f"F-{f.number}" for f in made)
             summary = f"Milestone {milestone} converted: {numbers}"
             await self.store.save(repo, version, roadmap, author=user, summary=summary)
-        for feature in made if start else []:
-            await self.queue.enqueue(
-                "feature.start", {"repo": repo, "number": feature.number, "actor": user},
-                key=f"feature.start:F-{feature.number}:{feature.updated_at.isoformat()}",
-            )  # fmt: skip
+        for i, feature in enumerate(made if start else []):
+            # One that needs features not delivered yet waits for them, then starts itself.
+            if await waiting.unmet(self.features, feature):
+                made[i] = await self.features.wait_to_start(feature, user)
+            else:
+                await waiting.start(self.queue, feature, user)
         log.info("%s roadmap: milestone %s converted by %s into %s%s", repo, milestone, user,
                  numbers, " (started)" if start else "")  # fmt: skip
         return made

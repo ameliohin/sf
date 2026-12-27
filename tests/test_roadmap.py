@@ -249,9 +249,12 @@ async def test_milestones_convert_in_order_then_lock(pool: Pool, tmp_path: Path)
     with pytest.raises(ValueError, match="milestone 1 can't be converted now"):
         await flow.convert(REPO, 1, "alexander", start=False)
 
+    # Milestone 2 builds on F-2, not delivered yet: its requests wait instead of starting.
     started = await flow.convert(REPO, 2, "dana", start=True)
-    starts = [p["number"] for k, p in await jobs(pool) if k == "feature.start"]
-    assert sorted(starts) == [f.number for f in started]
+    assert not [p for k, p in await jobs(pool) if k == "feature.start"]
+    assert [(f.needs, f.starts_when_ready_by) for f in started] == [
+        ([made[1].number], "dana"), ([started[0].number], "dana"),
+    ]  # fmt: skip
     assert "Builds on: 1.2 Log in (F-" in started[0].description
 
 
@@ -298,7 +301,8 @@ async def test_the_roadmap_screen(pool: Pool, client: httpx.AsyncClient, tmp_pat
     assert converted.status_code == 303
     page = (await client.get("/roadmap")).text
     assert "converted</span> by alexander" in page and 'href="/features/1">F-1</a>' in page
-    assert len([j for j in await jobs(pool) if j[0] == "feature.start"]) == 2
+    # Sign up starts; Log in needs it, so it waits until Sign up is delivered.
+    assert [p["number"] for k, p in await jobs(pool) if k == "feature.start"] == [1]
 
     refused = await client.post("/roadmap/convert", data={
         "csrf_token": csrf, "repo": REPO, "milestone": "1", "then": "draft"})  # fmt: skip

@@ -423,6 +423,14 @@ async def test_the_board_shows_each_features_tasks_as_coloured_lines(
     await tasks.record(REPO, 3, "T2", title="Accept repeated --tag flags in the CLI",
                        state=T.IN_REVIEW, plan_revision=1)  # fmt: skip
     await tasks.record(REPO, 3, "T3", title="Dropped", state=T.CANCELLED, plan_revision=2)
+    # The reviewer approved; the gate waits on a person (a big change): it needs you.
+    await tasks.record(REPO, 3, "T4", title="Docs", state=T.IN_REVIEW, plan_revision=1)
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE tasks SET data = jsonb_build_object('gate', jsonb_build_object("
+            "'approved', false, 'waiting', jsonb_build_array('tech_owners (apps/notes-cli)')))"
+            " WHERE feature = 3 AND key = 'T4'"
+        )
 
     def planned(key: str, title: str) -> PlannedTask:
         return PlannedTask.model_validate({
@@ -448,6 +456,8 @@ async def test_the_board_shows_each_features_tasks_as_coloured_lines(
     assert ('class="task-line task-deployed" title="T1 Core filter — deployed"><span '
             'class="id">T1</span> Core filter') in page  # fmt: skip
     assert 'title="T2 Accept repeated --tag flags in the CLI — in review"' in page
+    assert 'class="task-line task-awaiting_approval" title="T4 Docs — needs you"' in page
+    assert "task-swatch task-awaiting_approval" not in page  # the legend has "needs you" once
     assert "Dropped" not in page
     assert 'class="task-line task-planned" title="T1 Export as CSV — planned"' in page
     assert 'title="T2 Export button — planned"' in page

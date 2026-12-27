@@ -19,6 +19,7 @@ from sf.accounts import User, UserStore
 from sf.orchestrator.feature import Feature, FeatureState, FeatureStore
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.tasks import TaskState, TaskStore
+from sf.orchestrator.waiting import delivered
 
 if TYPE_CHECKING:
     from sf.backup import BackupLog
@@ -174,6 +175,16 @@ class Inbox:
             return InboxItem.model_validate(fields)
 
         out: list[InboxItem] = []
+        if f.state == S.DRAFT and f.starts_when_ready_by:
+            # It waits on SF, not on its owner, unless what it needs was cancelled (§5.9).
+            found = await self.features.by_numbers(f.needs)
+            waits = [n for n in f.needs if n in found and not delivered(found[n])]
+            if gone := [n for n in waits if found[n].state == S.CANCELLED]:
+                names = ", ".join(f"F-{n}" for n in gone)
+                return [item("blocked", f"Waits for {names}, which was cancelled: start it "
+                             "anyway or cancel it", since=found[gone[0]].updated_at)]  # fmt: skip
+            names = ", ".join(f"F-{n}" for n in waits) or "its needs"
+            return [item("draft", f"Starts by itself once {names} is delivered")]
         if f.state == S.DRAFT:
             return [item("draft", "Draft: not started yet")]
         if f.state in (S.DONE, S.CANCELLED):
@@ -201,7 +212,7 @@ class Inbox:
                 what = f"{task.key}: the coder found a problem with the spec"
             elif stalled:
                 what = f"{task.key}: review rounds used up"
-            elif task.state == T.IN_REVIEW and _needs_people(task.data.get("gate")):
+            elif task.state == T.IN_REVIEW and needs_people(task.data.get("gate")):
                 out.append(item("review", f"{task.key} waits for review",
                                 detail=task.data["gate"].get("title", ""), task_key=task.key,
                                 since=task.updated_at, url=f"{url}/tasks/{task.key}"))  # fmt: skip
@@ -225,7 +236,7 @@ def pull_url(repo: str, number: int) -> str:
     return f"/pulls/{repo}/{number}"
 
 
-def _needs_people(gate: dict[str, object] | None) -> bool:
+def needs_people(gate: dict[str, object] | None) -> bool:
     """Whether a task's gate waits on a person (not only on the reviewer agent or CI)."""
     if not gate or gate.get("approved"):
         return False

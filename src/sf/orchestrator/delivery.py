@@ -1028,6 +1028,11 @@ class DeliveryFlow:
                     reason=f"all {len(live)} tasks delivered",
                 )  # fmt: skip
                 await self.planning.advance(feature)  # the verifier's job
+                # Its code is on main: the features waiting for it may start (§5.9).
+                await self.queue.enqueue(
+                    "feature.start_ready", {"repo": feature.repo},
+                    key=f"feature.start_ready:{feature.repo}#{feature.number}:delivered",
+                )  # fmt: skip
 
     async def _planned(self, task: Task) -> PlannedTask:
         """The task as the approved plan describes it."""

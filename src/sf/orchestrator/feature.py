@@ -100,6 +100,8 @@ class Feature(BaseModel):
     updated_at: datetime
     paused_at: datetime | None = None
     paused_by: str | None = None
+    needs: list[int] = []  # features whose code must be on `main` before this is planned
+    starts_when_ready_by: str | None = None  # a draft that starts by itself, as this person
 
     @property
     def ref(self) -> str:
@@ -167,8 +169,8 @@ class FeatureStore:
             return await self.restart(feature, actor=actor, reason=f"restarted by {actor}")
         async with self.pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
-                "UPDATE features SET state = %s, started_by = %s, updated_at = now()"
-                " WHERE repo = %s AND number = %s AND state = %s RETURNING *",
+                "UPDATE features SET state = %s, started_by = %s, starts_when_ready_by = NULL,"
+                " updated_at = now() WHERE repo = %s AND number = %s AND state = %s RETURNING *",
                 (S.TRIAGE.value, actor, feature.repo, feature.number, S.DRAFT.value),
             )
             row = await cur.fetchone()
@@ -178,6 +180,51 @@ class FeatureStore:
                 conn, feature.repo, feature.number, S.DRAFT, S.TRIAGE, f"started by {actor}", actor
             )
         return Feature.model_validate(row)
+
+    async def set_needs(self, feature: Feature, needs: list[int]) -> Feature:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET needs = %s WHERE repo = %s AND number = %s RETURNING *",
+                (sorted(set(needs)), feature.repo, feature.number),
+            )
+            row = await cur.fetchone()
+        assert row is not None
+        return Feature.model_validate(row)
+
+    async def wait_to_start(self, feature: Feature, by: str | None) -> Feature:
+        """Mark a draft to start by itself once its needs are delivered (`by`: as whom), or
+        stop waiting (None). Leaves `updated_at` alone: it marks when the state was entered."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE features SET starts_when_ready_by = %s WHERE repo = %s AND number = %s"
+                " AND state = %s RETURNING *",
+                (by, feature.repo, feature.number, S.DRAFT.value),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise TransitionConflict(f"F-{feature.number} is no longer a draft")
+        return Feature.model_validate(row)
+
+    async def waiting_to_start(self, repo: str) -> list[Feature]:
+        """The drafts that start by themselves once their needs are delivered."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features WHERE repo = %s AND state = %s"
+                " AND starts_when_ready_by IS NOT NULL ORDER BY number",
+                (repo, S.DRAFT.value),
+            )
+            rows = await cur.fetchall()
+        return [Feature.model_validate(row) for row in rows]
+
+    async def by_numbers(self, numbers: list[int]) -> dict[int, Feature]:
+        if not numbers:
+            return {}
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM features WHERE number = ANY(%s)", (sorted(set(numbers)),)
+            )
+            rows = await cur.fetchall()
+        return {row["number"]: Feature.model_validate(row) for row in rows}
 
     async def edit(self, feature: Feature, *, title: str, description: str) -> Feature:
         """Change the title and description. Agents read them the next time they run, so

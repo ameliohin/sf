@@ -6,7 +6,8 @@ Every few minutes, and at startup, the reconciler queues a `feature.advance` for
 each active feature; `advance` is idempotent, so on a healthy feature this changes
 nothing (it re-runs the gate of a revision waiting for approval or a commit PR waiting
 on CI). It also re-checks how `main` is protected (§6.6), looks for new inbox items to
-notify people about, and once a day queues the daily digest (from `digest_hour` on) and
+notify people about, starts the drafts waiting for features now delivered (§5.9), and
+once a day queues the daily digest (from `digest_hour` on) and
 the daily backup (from `backup_hour` on).
 """
 
@@ -57,6 +58,10 @@ async def reconcile_once(
             queued += job_id is not None
         await queue.enqueue(
             "main.protection", {"repo": repo}, key=f"main.protection:{repo}:{window}",
+            priority=-1, max_attempts=2,
+        )  # fmt: skip
+        await queue.enqueue(
+            "feature.start_ready", {"repo": repo}, key=f"feature.start_ready:{repo}:{window}",
             priority=-1, max_attempts=2,
         )  # fmt: skip
     await queue.enqueue("notify.scan", {}, key=f"notify.scan:{window}", priority=-1)

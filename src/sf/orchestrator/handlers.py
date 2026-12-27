@@ -18,6 +18,7 @@ from sf.orchestrator.delivery import DeliveryFlow
 from sf.orchestrator.notify import Notifier
 from sf.orchestrator.planning import PlanningFlow
 from sf.orchestrator.pulls import PullFlow
+from sf.orchestrator.waiting import Waiting
 
 
 def make_handlers(
@@ -50,6 +51,7 @@ def make_handlers(
             "feature.replan": planning.replan,
             "feature.split": planning.split,
             "feature.spec_change": planning.spec_change,
+            "feature.start_ready": Waiting(planning.store, planning.queue).start_ready,
         }
         if planning.writer is not None:
             handlers["spec.draft"] = planning.draft_spec

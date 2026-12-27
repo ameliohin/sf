@@ -8,7 +8,7 @@
     {% for action in actions if action not in needs_reason %}
     <form method="post" action="/features/{{ feature.number }}/{{ action }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit"{% if action == "cancel" %} class="secondary danger"{% elif action in ("pause", "resume") %} class="secondary"{% endif %}>{{ action_labels[action] }}</button>
+      <button type="submit"{% if action == "cancel" %} class="secondary danger"{% elif action in ("pause", "resume", "stop_waiting") or (action == "start" and unmet and not feature.starts_when_ready_by) %} class="secondary"{% endif %}>{{ (labels or {}).get(action) or action_labels[action] }}</button>
     </form>
     {% endfor %}
   </div>
@@ -16,6 +16,11 @@
 
 {% if pending %}
 <p class="notice" role="status">{{ (action_labels.get(pending) or pending)|capitalize }} requested. The factory picks it up within seconds while <code>sf serve</code> runs{% if live %}: this page updates by itself.{% else %}; reload to see the result.{% endif %}</p>
+{% endif %}
+{% if feature.state.value == "draft" and feature.starts_when_ready_by %}
+<p class="notice" role="status">Starts by itself, as {{ feature.starts_when_ready_by }}, once {% for f in unmet %}<a href="/features/{{ f.number }}">F-{{ f.number }}</a>{% if not loop.last %} and {% endif %}{% endfor %} {{ "is" if unmet|length == 1 else "are" }} delivered (every task merged), so its spec and plan are written against their code.{% for f in unmet if f.state.value == "cancelled" %} <strong>F-{{ f.number }} was cancelled, so this won't start by itself: start it anyway, or cancel it.</strong>{% endfor %}</p>
+{% elif feature.state.value == "draft" and unmet %}
+<p class="notice" role="status">Needs {% for f in unmet %}<a href="/features/{{ f.number }}">F-{{ f.number }}</a> ({{ f.state.display }}){% if not loop.last %} and {% endif %}{% endfor %}, not delivered yet. Planned now, its spec and plan would be written against code that isn't on <code>main</code>. <strong>Start when ready</strong> waits and then starts it by itself; <strong>Start anyway</strong> starts now.</p>
 {% endif %}
 {% if feature.paused_at %}
 <p class="notice" role="status">Paused by {{ feature.paused_by }} on {{ feature.paused_at|when }}. Nothing new starts until it is resumed; work already running finishes its current step.</p>
@@ -34,6 +39,7 @@
     </form>
     {% else %}{{ feature.owner or "—" }}{% endif %}
   </dd></div>
+  {% if needed %}<div><dt>Needs</dt><dd>{% for f in needed %}<a href="/features/{{ f.number }}">F-{{ f.number }}</a> <span class="muted">{% if delivered(f) %}delivered{% else %}{{ f.state.display }}{% endif %}</span>{% if not loop.last %}, {% endif %}{% endfor %}</dd></div>{% endif %}
   <div><dt>Repo</dt><dd><a href="/features?repo={{ feature.repo|urlencode }}">{{ feature.repo }}</a></dd></div>
   <div><dt>Cost</dt><dd>${{ "%.2f"|format(feature.cost_usd) }}</dd></div>
   {% if feature.data.get("spec_draft") %}<div><dt>Spec</dt><dd><a href="/features/{{ feature.number }}/spec">{% if feature.state.value == "spec_approval" %}Review{% else %}Open{% endif %}</a>{% if feature.spec_version %} · v{{ feature.spec_version }} approved{% endif %}</dd></div>{% endif %}

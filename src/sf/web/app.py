@@ -81,8 +81,16 @@ from sf.metrics import product_report
 from sf.models.config import AgentRole, Backend
 from sf.models.plan import TaskPlan
 from sf.models.spec import Spec, SpecParseError, parse_spec
-from sf.orchestrator.feature import PLANNING, TERMINAL, Feature, FeatureState, FeatureStore
-from sf.orchestrator.inbox import Inbox, pull_url
+from sf.orchestrator import waiting
+from sf.orchestrator.feature import (
+    PLANNING,
+    TERMINAL,
+    Feature,
+    FeatureState,
+    FeatureStore,
+    TransitionConflict,
+)
+from sf.orchestrator.inbox import Inbox, needs_people, pull_url
 from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.notify import NotificationStore
 from sf.orchestrator.policy import base_hash, open_policy_pull
@@ -150,16 +158,23 @@ S = FeatureState
 ACTION_LABELS = {
     "start": "Start planning", "pause": "Pause", "resume": "Resume", "retry": "Retry",
     "replan": "Re-plan", "spec_change": "Change the spec", "cancel": "Cancel feature",
-    "split": "Split",
+    "split": "Split", "start_when_ready": "Start when ready", "stop_waiting": "Don't wait",
 }  # fmt: skip
+WAIT_ACTIONS = frozenset({"start_when_ready", "stop_waiting"})
+"""Done at once, with no job: whether a draft waits for its needs (§5.9)."""
 NEEDS_REASON = frozenset({"replan", "spec_change"})
 """Actions that ask why: the reason goes to the agent that acts on it."""
 
 
-def actions(feature: Feature) -> list[str]:
-    """What people can do with a feature in its current state (§3.1, the Feature screen)."""
+def actions(feature: Feature, unmet: Sequence[Feature] = ()) -> list[str]:
+    """What people can do with a feature in its current state (§3.1, the Feature screen).
+    `unmet`: the features it needs that aren't delivered yet (§5.9)."""
     state, out = feature.state, []
-    if state == S.DRAFT or state in TERMINAL:
+    if state == S.DRAFT and feature.starts_when_ready_by:
+        out += ["start", "stop_waiting"]
+    elif state == S.DRAFT and unmet:
+        out += ["start_when_ready", "start"]
+    elif state == S.DRAFT or state in TERMINAL:
         out.append("start")
     if state not in TERMINAL and state != S.DRAFT:
         out.append("resume" if feature.paused_at else "pause")
@@ -172,6 +187,13 @@ def actions(feature: Feature) -> list[str]:
     if state not in TERMINAL:
         out.append("cancel")
     return out
+
+
+def start_label(feature: Feature, unmet: Sequence[Feature]) -> dict[str, str]:
+    """A draft that waits for its needs starts *now*, or *anyway* (§5.9)."""
+    if feature.state != S.DRAFT or not unmet:
+        return {}
+    return {"start": "Start now" if feature.starts_when_ready_by else "Start anyway"}
 
 
 def waiting_for_answer(feature: Feature) -> bool:
@@ -232,12 +254,15 @@ class TaskLine(NamedTuple):
 TASK_LEGEND = {
     "planned": "planned", "blocked": "waiting on others", "ready": "ready",
     "in_progress": "coding", "in_review": "in review", "blocked_human": "needs you",
-    "spec_change_requested": "needs you", "merged": "merged", "deployed": "deployed",
+    "spec_change_requested": "needs you", "awaiting_approval": "needs you",
+    "merged": "merged", "deployed": "deployed",
 }  # fmt: skip
 """Task line colours on the board, by state, and what each means."""
 
 BOARD_LEGEND = [
-    (state, label) for state, label in TASK_LEGEND.items() if state != "spec_change_requested"
+    (state, label)
+    for state, label in TASK_LEGEND.items()
+    if state not in ("spec_change_requested", "awaiting_approval")
 ]
 PLAN_STATES = frozenset({S.PLAN_REVIEW, S.PLAN_APPROVAL})
 
@@ -246,11 +271,19 @@ def task_lines(tasks: list[Any], plan: TaskPlan | None = None) -> list[TaskLine]
     """A feature's tasks for its board tile, in key order: the ones delivery knows, in
     their state, and the new ones of a plan still in review as `planned`. Cancelled tasks
     are left out."""
-    lines = {t.key: TaskLine(t.key, t.title, t.state.value) for t in tasks
+    lines = {t.key: TaskLine(t.key, t.title, line_state(t)) for t in tasks
              if t.state != TaskState.CANCELLED}  # fmt: skip
     for p in plan.active_tasks if plan else []:
         lines.setdefault(p.key, TaskLine(p.key, p.title, "planned"))
     return sorted(lines.values(), key=lambda t: int(t.key.removeprefix("T")))
+
+
+def line_state(task: Any) -> str:
+    """A task's colour: in review, it needs a person once its gate waits on one (the
+    reviewer agent approved, or can't decide alone) rather than on the agent or CI."""
+    if task.state == TaskState.IN_REVIEW and needs_people(task.data.get("gate")):
+        return "awaiting_approval"
+    return task.state.value
 
 
 def static_url(path: str) -> str:
@@ -759,7 +792,12 @@ def create_app(
                 plan = _parse_plan_or_none((await plan_drafts.get(draft["id"])).markdown)
             if found := task_lines(by_feature.get((f.repo, f.number), []), plan):
                 lines[(f.repo, f.number)] = found
-        context = {"columns": board(shown), "task_lines": lines, "legend": BOARD_LEGEND}
+        waits = {}  # drafts that start by themselves, and what they wait for (§5.9)
+        for f in shown:
+            if f.state == S.DRAFT and f.starts_when_ready_by:
+                waits[(f.repo, f.number)] = [u.number for u in await waiting.unmet(features, f)]
+        context = {"columns": board(shown), "task_lines": lines, "legend": BOARD_LEGEND,
+                   "waits": waits}  # fmt: skip
         return await page_for(request, session, "board.html", context)
 
     # ---- the roadmap (Phase 6) --------------------------------------------------------
@@ -779,7 +817,11 @@ def create_app(
         if repo is not None:
             version, roadmap = await roadmaps.current(repo)
             numbers = [f.feature for _, _, f in roadmap.numbered() if f.feature is not None]
-            found = {n: f for n in numbers if (f := await features.by_number(n))}
+            found = await features.by_numbers(numbers)
+            waits = {}
+            for n, f in found.items():
+                if f.state == S.DRAFT and f.starts_when_ready_by:
+                    waits[n] = [u.number for u in await waiting.unmet(features, f)]
             messages = await roadmaps.messages(repo)
             previews = {}
             for msg in messages:
@@ -788,11 +830,12 @@ def create_app(
                     previews[msg.id] = roadmap_preview(base, msg.proposal)
             people = [m for m in messages if m.author is not None]
             answered = {m.id for m in messages if m.author is None}
-            waiting = bool(people) and not any(m.id > people[-1].id for m in messages
-                                               if m.id in answered)  # fmt: skip
+            unanswered = bool(people) and not any(m.id > people[-1].id for m in messages
+                                                  if m.id in answered)  # fmt: skip
             context |= {"version": version, "roadmap": roadmap, "refs": roadmap.refs(),
-                        "found": found, "messages": messages, "previews": previews,
-                        "waiting": waiting, "next": roadmap.next_to_convert(),
+                        "found": found, "waits": waits, "messages": messages,
+                        "previews": previews,
+                        "waiting": unanswered, "next": roadmap.next_to_convert(),
                         "history": await roadmaps.history(repo, limit=10),
                         "runs": await runs.for_role(repo, "roadmap"),
                         "can_edit": repo in names}  # fmt: skip
@@ -955,11 +998,17 @@ def create_app(
         allowed = await may_act(session.user, feature)
         verification = await verifications.latest(feature.repo, feature.number)
         feature_tasks = await tasks.for_feature(feature.repo, feature.number)
+        needed = await features.by_numbers(feature.needs)
+        unmet = await waiting.unmet(features, feature)
         context = {
             "feature": feature,
+            "needed": [needed[n] for n in feature.needs if n in needed],
+            "unmet": unmet,
+            "delivered": waiting.delivered,
+            "labels": start_label(feature, unmet),
             # Re-plan and Change the spec wait for these (§5.5).
             "in_flight": [t for t in feature_tasks if t.state in BUSY],
-            "actions": actions(feature) if allowed else [],
+            "actions": actions(feature, unmet) if allowed else [],
             "may_act": allowed,
             "answering": allowed and waiting_for_answer(feature),
             "history": await features.history(feature.repo, feature.number),
@@ -1060,9 +1109,19 @@ def create_app(
         session = await require(request)
         check_csrf(request, session.csrf_token, csrf_token)
         feature = await load(number)
-        if action not in actions(feature):
+        if action not in actions(feature, await waiting.unmet(features, feature)):
             raise HTTPException(409, f"F-{number} is {feature.state.display}: can't {action}")
         await require_owner(session.user, feature)
+        if action in WAIT_ACTIONS:
+            by = session.user.username if action == "start_when_ready" else None
+            try:
+                await features.wait_to_start(feature, by)
+            except TransitionConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+            if by:  # its needs may be delivered by now
+                await queue.enqueue("feature.start_ready", {"repo": feature.repo})
+            log.info("F-%s %s by %s", number, action, session.user.username)
+            return RedirectResponse(f"/features/{number}", status_code=303)
         if action in IN_FLIGHT_ACTIONS and (busy := [
             t.key for t in await tasks.for_feature(feature.repo, number) if t.state in BUSY
         ]):  # fmt: skip

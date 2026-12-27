@@ -387,6 +387,9 @@ async def test_task_goes_from_ready_to_merged_and_unblocks_its_dependent(
     assert (await delivery.pr_closed(merged_job(coded["pr"])))["state"] == "merged"
     feature = await FeatureStore(pool).get(REPO, 3)
     assert feature and feature.state == FeatureState.VERIFYING  # every task merged
+    # Its code is on main: the drafts waiting for it are checked now (§5.9).
+    ready = [j for j in await JobQueue(pool).list() if j.kind == "feature.start_ready"]
+    assert [j.payload for j in ready] == [{"repo": REPO}]
 
 
 async def test_a_retried_job_reuses_its_commit(

@@ -384,8 +384,8 @@ textarea.mono { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; 
 .task-ready { --c: var(--task-ready); }
 .task-in_progress { --c: var(--task-coding); }
 .task-in_review { --c: var(--task-review); }
-.task-blocked_human, .task-spec_change_requested { --c: var(--task-stuck); }
-.task-line.task-blocked_human, .task-line.task-spec_change_requested { font-weight: 600; }
+.task-blocked_human, .task-spec_change_requested, .task-awaiting_approval { --c: var(--task-stuck); }
+.task-line.task-blocked_human, .task-line.task-spec_change_requested, .task-line.task-awaiting_approval { font-weight: 600; }
 .task-merged { --c: var(--task-merged); }
 .task-deployed { --c: var(--task-deployed); }
 .task-legend { margin: -4px 0 12px; }

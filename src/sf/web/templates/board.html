@@ -18,6 +18,7 @@
         <span class="state state-{{ f.state.value }}">{{ f.state.display }}</span>
         {% if multi %}<span class="tag repo" title="{{ f.repo }}">{{ f.repo.split("/")[-1] }}</span>{% endif %}
         {% if f.paused_at %}<span class="tag">paused</span>{% endif %}
+        {% set w = (waits or {}).get((f.repo, f.number)) %}{% if w %}<span class="tag" title="Starts by itself once these are delivered">waits for {% for n in w %}F-{{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
         {% if f.cost_usd %}<span class="muted">${{ "%.2f"|format(f.cost_usd) }}</span>{% endif %}
       </span>
       {% set lines = task_lines.get((f.repo, f.number)) %}

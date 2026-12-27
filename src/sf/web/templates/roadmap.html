@@ -8,7 +8,7 @@
     {% elif mark and mark.kind == "moved" %} <span class="tag change-modify">moved from {{ mark.was }}</span>{% endif %}
     {% if f.feature is not none %}
       {% set req = found.get(f.feature) %}
-      → <a href="/features/{{ f.feature }}">F-{{ f.feature }}</a>{% if req %} <span class="state state-{{ req.state.value }}">{{ req.state.display }}</span>{% endif %}
+      → <a href="/features/{{ f.feature }}">F-{{ f.feature }}</a>{% if req %} <span class="state state-{{ req.state.value }}">{{ req.state.display }}</span>{% endif %}{% set w = (waits or {}).get(f.feature) %}{% if w %} <span class="tag">waits for {% for n in w %}F-{{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
     {% endif %}
   </div>
   {% if f.description %}<div class="muted small">{{ f.description }}</div>{% endif %}

@@ -17,6 +17,7 @@
 {% if pending %}
 <p class="notice" role="status">Recorded. The gate re-checks within seconds while <code>sf serve</code> runs{% if live %}: this page updates by itself.{% else %}; reload to see the result.{% endif %}</p>
 {% endif %}
+{% include "_checks.html" %}
 
 <dl class="facts">
   <div><dt>State</dt><dd><span class="state state-{{ task.state.value }}">{{ task.state.display }}</span>{% if task.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</dd></div>

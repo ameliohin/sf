@@ -44,7 +44,7 @@ from pydantic import ValidationError
 
 from sf.accounts import Session, SessionStore, TeamStore, User, UserStore
 from sf.agents.ledger import Ledger, spending_report
-from sf.agents.runs import Run, RunStore, transcript_file
+from sf.agents.runs import CheckStore, Run, RunStore, transcript_file
 from sf.agents.transcript import read as read_transcript
 from sf.agents.transcript import redact
 from sf.backup import BackupLog
@@ -451,6 +451,7 @@ def create_app(
     merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
     verifications = VerificationStore(pool)
     runs = RunStore(pool)
+    checks = CheckStore(pool)
     critiques = CritiqueStore(pool)
     telegram = TelegramStore(pool)
     roadmaps = RoadmapStore(pool)
@@ -815,8 +816,9 @@ def create_app(
         for f in shown:
             if f.state == S.DRAFT and f.starts_when_ready_by:
                 waits[(f.repo, f.number)] = [u.number for u in await waiting.unmet(features, f)]
+        checking = {(c.repo, c.feature) for c in await checks.all(repo)}  # sandbox commands
         context = {"columns": board(shown), "task_lines": lines, "legend": BOARD_LEGEND,
-                   "waits": waits}  # fmt: skip
+                   "waits": waits, "checking": checking}  # fmt: skip
         return await page_for(request, session, "board.html", context)
 
     # ---- the roadmap (Phase 6) --------------------------------------------------------
@@ -1043,6 +1045,7 @@ def create_app(
             # The coder's spec problems: Change the spec opens with them as its reason.
             "spec_problems": spec_problems(feature_tasks),
             "runs": await runs.for_feature(feature.repo, feature.number),
+            "checks": await checks.for_feature(feature.repo, feature.number),
         }
         return await page_for(request, session, "feature.html", context)
 
@@ -1489,6 +1492,7 @@ def create_app(
             "in_flight": [t for t in await tasks.for_feature(feature.repo, number)
                           if t.state in BUSY],
             "runs": await runs.for_feature(feature.repo, feature.number, task=key),
+            "checks": await checks.for_feature(feature.repo, feature.number, task=key),
         }  # fmt: skip
         return await page_for(request, session, "task.html", context)
 

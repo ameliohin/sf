@@ -422,6 +422,8 @@ details.runs[open] > summary::after { content: " ▾"; }
 details.runs table { margin-top: 10px; }
 .tag.run-ok { color: var(--muted); }
 .tag.run-live { color: var(--accent); border-color: var(--accent); }
+.checks-list { list-style: none; padding: 0; margin: 0 0 .5rem; }
+.checks-list li { margin: .25rem 0; overflow-wrap: anywhere; }
 .num { text-align: right; white-space: nowrap; }
 ol.run-steps { list-style: none; padding: 0; margin: 0; }
 ol.run-steps > li { border-left: 3px solid var(--border); padding: 4px 0 4px 12px; margin: 0 0 6px; }

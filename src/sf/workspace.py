@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from sf.sandbox import Mount
+from sf.sandbox import CACHE_TARGET, Mount
 
 
 class GitError(RuntimeError):
@@ -74,10 +74,17 @@ class Workspace:
     path: Path
     sha: str
     mirror: Path
+    cache: Path | None = None
+    """The repo's download cache (uv, npm, pip …), kept between runs. One per repo, so a
+    run can only leave things there for later runs of the same repo."""
 
     def mounts(self) -> list[Mount]:
-        """The mirror, read-only at the same path, so the clone's alternates resolve."""
-        return [Mount(self.mirror, self.mirror, read_only=True)]
+        """The mirror, read-only at the same path, so the clone's alternates resolve; the
+        repo's download cache, writable."""
+        mounts = [Mount(self.mirror, self.mirror, read_only=True)]
+        if self.cache is not None:
+            mounts.append(Mount(self.cache, CACHE_TARGET, read_only=False))
+        return mounts
 
     async def changed_files(self) -> list[str]:
         return await changed_files(self.path)
@@ -94,6 +101,7 @@ class RepoMirror:
     ) -> None:
         self.repo = repo
         self.path = root / "repos" / f"{repo.replace('/', '__')}.git"
+        self.cache = root / "caches" / repo.replace("/", "__")
         self.remote_url = remote_url or f"https://github.com/{repo}.git"
         self._token = token
         self._lock = asyncio.Lock()
@@ -132,7 +140,8 @@ class RepoMirror:
         try:
             await git("clone", "--quiet", "--shared", "--no-checkout", str(self.path), str(path))
             await git("checkout", "--quiet", "--detach", sha, cwd=path)
-            yield Workspace(path=path, sha=sha, mirror=self.path)
+            self.cache.mkdir(parents=True, exist_ok=True)
+            yield Workspace(path=path, sha=sha, mirror=self.path, cache=self.cache)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +21,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from sf.agents.base import AgentBackend, AgentError, AgentRequest, ToolPolicy
+from sf.agents.runs import CheckStore, Watch
 from sf.github.repo import FileChange
 from sf.models.config import AgentRole
 from sf.models.plan import PlannedTask
@@ -211,10 +213,12 @@ class Coder:
         budget_usd: float = 3.0,
         timeout_s: int = 1800,
         test_timeout_s: int = 900,
+        checks: CheckStore | None = None,
     ) -> None:
         self.agent = agent
         self.mirrors = mirrors
         self.sandbox = sandbox
+        self.checks = checks
         self.max_attempts = max_attempts
         self.budget_usd = budget_usd
         self.timeout_s = timeout_s
@@ -231,6 +235,9 @@ class Coder:
         ref: str = "main",
         feedback: str | None = None,
     ) -> CodeResult:
+        def watch(step: str) -> Watch | None:
+            return Watch(self.checks, repo, feature, task.key, step) if self.checks else None
+
         async with self.mirrors[repo].checkout(ref) as ws:
             planned_cmd, _ = _test_command(ws, [f"{task.package}/x"])
             try:
@@ -317,7 +324,7 @@ class Coder:
                 if not changed:
                     problems = ["nothing changed in the working copy"]
                 if not problems:
-                    checks = await self._run_checks(ws, changed)
+                    checks = await self._run_checks(ws, changed, watch("checks"))
                     problems = [
                         f"the check `{shown(c.command)}` failed (exit {c.exit_code}); fix "
                         f"the code or apply the formatter. Output, last lines:\n\n```\n"
@@ -326,7 +333,7 @@ class Coder:
                         if not c.passed
                     ]
                 if not problems:
-                    tests = await self._run_tests(ws, changed)
+                    tests = await self._run_tests(ws, changed, watch("tests"))
                     if not tests.passed:
                         problems = [
                             f"the tests failed (`{shown(tests.command)}`, exit "
@@ -364,28 +371,50 @@ class Coder:
                 supersedes=supersedes if status == "done" else [],
             )
 
-    async def _run_checks(self, ws: Workspace, changed: list[str]) -> list[TestResult]:
+    async def _run_checks(
+        self, ws: Workspace, changed: list[str], watch: Watch | None = None
+    ) -> list[TestResult]:
         present = [f for f in changed if (ws.path / f).is_file()]  # deleted files: nothing to lint
         commands = _check_commands(ws, present)
         if workflows := [f for f in present if is_workflow(f)]:
             commands.append(actionlint(workflows))
-        return [await self._exec(ws, c) for c in commands]
+        return [await self._exec(ws, c, watch) for c in commands]
 
-    async def _run_tests(self, ws: Workspace, changed: list[str]) -> TestResult:
+    async def _run_tests(
+        self, ws: Workspace, changed: list[str], watch: Watch | None = None
+    ) -> TestResult:
         command, skipped = _test_command(ws, changed)
         if command is None:
             return TestResult(skipped=skipped)
-        return await self._exec(ws, command)
+        return await self._exec(ws, command, watch)
 
-    async def _exec(self, ws: Workspace, command: list[str]) -> TestResult:
-        return await run_command(self.sandbox, ws, command, timeout_s=self.test_timeout_s)
+    async def _exec(self, ws: Workspace, command: list[str], watch: Watch | None) -> TestResult:
+        return await run_command(self.sandbox, ws, command, timeout_s=self.test_timeout_s,
+                                 watch=watch)  # fmt: skip
 
 
 async def run_command(
-    sandbox: Sandbox, ws: Workspace, command: list[str], *, timeout_s: int
-) -> TestResult:
-    """Run a test or check command in the sandbox; the output's tail is kept."""
-    result = await sandbox.exec(command, workdir=ws.path, mounts=ws.mounts(), timeout_s=timeout_s)
+    sandbox: Sandbox, ws: Workspace, command: list[str], *, timeout_s: int,
+    watch: Watch | None = None,
+) -> TestResult:  # fmt: skip
+    """Run a test or check command in the sandbox; the output's tail is kept. `watch`: the
+    command is listed as running for the screens meanwhile. Either way it is logged with
+    how long it took."""
+    line = shown(command)
+    who = (f"F-{watch.feature}" + (f"/{watch.task}" if watch.task else "") + f" {watch.step}"
+           if watch else "sandbox")  # fmt: skip
+    log.info("%s: running `%s`", who, line)
+    started = time.monotonic()
+    if watch is not None:
+        async with watch.store.running(watch, line):
+            result = await sandbox.exec(command, workdir=ws.path, mounts=ws.mounts(),
+                                        timeout_s=timeout_s)  # fmt: skip
+    else:
+        result = await sandbox.exec(command, workdir=ws.path, mounts=ws.mounts(),
+                                    timeout_s=timeout_s)  # fmt: skip
+    log.info("%s: `%s` %s in %.0fs", who, line,
+             "timed out" if result.timed_out else f"exited {result.returncode}",
+             time.monotonic() - started)  # fmt: skip
     output = (result.stdout + b"\n" + result.stderr).decode(errors="replace").strip()
     if result.timed_out:
         output += f"\n(timed out after {timeout_s}s)"

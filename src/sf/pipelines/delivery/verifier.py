@@ -27,6 +27,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from sf.agents.base import AgentBackend, AgentRequest, ToolPolicy
+from sf.agents.runs import CheckStore, Watch
 from sf.db import Pool
 from sf.models.config import AgentRole
 from sf.models.smoke import SECTION as SMOKE_SECTION
@@ -185,8 +186,10 @@ class Verifier:
         timeout_s: int = 1200,
         test_timeout_s: int = 900,
         smoke: SmokeRunner | None = None,
+        checks: CheckStore | None = None,
     ) -> None:
         self.smoke = smoke or SmokeRunner()
+        self.checks = checks
         self.agent = agent
         self.mirrors = mirrors
         self.sandbox = sandbox
@@ -205,7 +208,8 @@ class Verifier:
         acs = parsed.active_acs
         async with self.mirrors[repo].checkout(ref) as ws:
             markers = find_markers(ws.path, feature)
-            report = [await self._tested(ws, ac, markers.get(ac.id, [])) for ac in acs]
+            watch = Watch(self.checks, repo, feature, None, "verification") if self.checks else None
+            report = [await self._tested(ws, ac, markers.get(ac.id, []), watch) for ac in acs]
             cost, transcripts = Decimal(0), list[str]()
             untested = [ac for ac, r in zip(acs, report, strict=True) if not r.tests]
             if untested:
@@ -226,7 +230,9 @@ class Verifier:
             "transcripts": transcripts,
         })  # fmt: skip
 
-    async def _tested(self, ws: Workspace, ac: AcceptanceCriterion, nodes: list[str]) -> ACReport:
+    async def _tested(
+        self, ws: Workspace, ac: AcceptanceCriterion, nodes: list[str], watch: Watch | None = None
+    ) -> ACReport:
         if not nodes:
             return ACReport(id=ac.id, title=ac.title, status="unmet")  # until judged
         try:
@@ -234,7 +240,8 @@ class Verifier:
         except GraphError as exc:
             return ACReport(id=ac.id, title=ac.title, status="error", tests=nodes,
                             output=f"the tests can't be run: {exc}")  # fmt: skip
-        result = await run_command(self.sandbox, ws, command, timeout_s=self.test_timeout_s)
+        result = await run_command(self.sandbox, ws, command, timeout_s=self.test_timeout_s,
+                                   watch=watch)  # fmt: skip
         ok = result.exit_code == 0
         # Exit 1 is tests that ran and failed; anything else (pytest's 2-5, a failed
         # install before them, a timeout) means they didn't run as tests at all.

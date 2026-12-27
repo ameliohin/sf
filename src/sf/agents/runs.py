@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -146,6 +148,94 @@ class RunStore:
                 cur = await conn.execute(_RUNNING + " WHERE run = %s LIMIT 1", (run,))
                 row = await cur.fetchone()
         return Run(**row) if row else None
+
+
+@dataclass(frozen=True)
+class Check:
+    """A command the factory runs in the sandbox for a task or a feature, running now."""
+
+    id: int
+    started_at: datetime
+    repo: str
+    feature: int
+    task: str | None
+    step: str
+    command: str
+
+
+@dataclass(frozen=True)
+class Watch:
+    """Where a sandbox command's row goes while it runs: which task or feature, and why."""
+
+    store: CheckStore
+    repo: str
+    feature: int
+    task: str | None
+    step: str
+
+
+class CheckStore:
+    """The factory's own sandbox commands while they run (`running_checks`)."""
+
+    def __init__(self, pool: Pool) -> None:
+        self.pool = pool
+
+    @asynccontextmanager
+    async def running(self, watch: Watch, command: str) -> AsyncIterator[None]:
+        """The command's row while the block runs. A database hiccup never stops it."""
+        id = None
+        try:
+            async with self.pool.connection() as conn:
+                cur = await conn.execute(
+                    "INSERT INTO running_checks (repo, feature, task, step, command)"
+                    " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                    (watch.repo, watch.feature, watch.task, watch.step, command),
+                )  # fmt: skip
+                row = await cur.fetchone()
+                id = row["id"] if row else None
+        except Exception:
+            log.exception("could not record the running command %s", command)
+        try:
+            yield
+        finally:
+            if id is not None:
+                try:
+                    async with self.pool.connection() as conn:
+                        await conn.execute("DELETE FROM running_checks WHERE id = %s", (id,))
+                except Exception:
+                    log.exception("could not clear the running command %s", command)
+
+    async def clear(self) -> int:
+        """At startup: no command of this factory is running yet."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("DELETE FROM running_checks")
+            return cur.rowcount
+
+    async def for_feature(self, repo: str, feature: int, *, task: str | None = None,
+                          own: bool = False) -> list[Check]:  # fmt: skip
+        """The feature's running commands, oldest first. `task`: only that task's; `own`:
+        only the feature's own (its verification), no task's."""
+        where = "repo = %s AND feature = %s"
+        args: list[object] = [repo, feature]
+        if task is not None:
+            where += " AND task = %s"
+            args.append(task)
+        elif own:
+            where += " AND task IS NULL"
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT * FROM running_checks WHERE {where} ORDER BY started_at, id", args
+            )
+            return [Check(**r) for r in await cur.fetchall()]
+
+    async def all(self, repo: str | None = None) -> list[Check]:
+        """Every running command, or one repo's, oldest first."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM running_checks WHERE %(repo)s::text IS NULL OR repo = %(repo)s"
+                " ORDER BY started_at, id", {"repo": repo},
+            )  # fmt: skip
+            return [Check(**r) for r in await cur.fetchall()]
 
 
 def transcript_file(run: Run, runs_dir: Path | None) -> Path | None:

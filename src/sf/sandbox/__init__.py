@@ -21,6 +21,18 @@ _LOCAL_PASSTHROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "XDG_CON
 # What the docker CLI itself needs to find the daemon.
 _DOCKER_PASSTHROUGH = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 
+# Where a repo's download cache is mounted in the docker sandbox (`Workspace.mounts`):
+# the home folder is a fresh tmpfs each run, so without it every test or check command
+# downloads its Python and packages again. Tools that keep their downloads elsewhere are
+# pointed into it; uv copies from it, since it is on another filesystem than the work tree.
+CACHE_TARGET = Path("/home/agent/.cache")
+_CACHE_ENV = {
+    "UV_PYTHON_INSTALL_DIR": f"{CACHE_TARGET}/uv-python",
+    "UV_LINK_MODE": "copy",
+    "npm_config_cache": f"{CACHE_TARGET}/npm",
+    "npm_config_store_dir": f"{CACHE_TARGET}/pnpm-store",
+}
+
 
 @dataclass
 class ExecResult:
@@ -188,6 +200,8 @@ class DockerSandbox:
         ]  # fmt: skip
         for m in mounts:
             cmd += ["-v", f"{m.host}:{m.target}:{'ro' if m.read_only else 'rw'}"]
+        for key, value in _CACHE_ENV.items():  # not secrets: plain values are fine here
+            cmd += ["-e", f"{key}={value}"]
         for env_name in env_names:
             cmd += ["-e", env_name]
         return [*cmd, *self.extra_args, self.image, *argv]

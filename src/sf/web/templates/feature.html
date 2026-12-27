@@ -25,6 +25,7 @@
 {% if feature.paused_at %}
 <p class="notice" role="status">Paused by {{ feature.paused_by }} on {{ feature.paused_at|when }}. Nothing new starts until it is resumed; work already running finishes its current step.</p>
 {% endif %}
+{% with show_task = true %}{% include "_checks.html" %}{% endwith %}
 
 <dl class="facts">
   <div><dt>State</dt><dd><span class="state state-{{ feature.state.value }}">{{ feature.state.display }}</span>{% if feature.blocked_from %} <span class="muted">in {{ feature.blocked_from.display }}</span>{% endif %}</dd></div>

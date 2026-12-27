@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sf.agents.base import AgentError, AgentRequest, ToolPolicy
 from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.models.config import AgentRole
-from sf.sandbox import DockerSandbox, LocalSandbox, Mount
+from sf.sandbox import CACHE_TARGET, DockerSandbox, LocalSandbox, Mount
 from sf.workspace import RepoMirror
 
 # A stand-in for `claude -p`: the prompt (stdin) says what to do.
@@ -196,7 +196,9 @@ async def test_mirror_checkout_and_changed_files(tmp_path: Path, repo: Path) -> 
         (ws.path / "dir").mkdir()
         (ws.path / "dir" / "new.txt").write_text("x\n")
         assert await ws.changed_files() == ["README.md", "dir/new.txt", "old.txt", "renamed.txt"]
-        assert ws.mounts() == [Mount(mirror.path, mirror.path, read_only=True)]
+        assert ws.mounts() == [Mount(mirror.path, mirror.path, read_only=True),
+                               Mount(mirror.cache, CACHE_TARGET, read_only=False)]  # fmt: skip
+        assert mirror.cache.is_dir()
     assert not ws.path.exists()
 
     (repo / "README.md").write_text("v2\n")

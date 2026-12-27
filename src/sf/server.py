@@ -20,7 +20,7 @@ from sf.agents.claude import ClaudeBackend, claude_auth_env
 from sf.agents.codex import CodexBackend, codex_auth
 from sf.agents.ledger import Ledger
 from sf.agents.router import RoutingBackend
-from sf.agents.runs import RunStore, purge_transcripts
+from sf.agents.runs import CheckStore, RunStore, purge_transcripts
 from sf.backup import BackupLog, Backups, PgTools
 from sf.checks.validate import Validator
 from sf.db import Pool, migrate
@@ -204,6 +204,9 @@ async def serve(
     runs = RunStore(pool)
     if cleared := await runs.clear():
         log.info("cleared %d run(s) a stop left listed as running", cleared)
+    checks = CheckStore(pool)
+    if cleared := await checks.clear():
+        log.info("cleared %d sandbox command(s) a stop left listed as running", cleared)
     agent = build_agent(settings, ledger=ledger, live=live, runs=runs)
     live.status = lambda: backend_status(settings, agent)
     log_routes(live)
@@ -299,6 +302,7 @@ async def serve(
             agent.sandbox,
             VerificationStore(pool),
             budget_usd=budget[AgentRole.VERIFIER],
+            checks=checks,
         )
         if agent.sandbox.isolated
         else None,
@@ -310,7 +314,8 @@ async def serve(
             features, TaskStore(pool), TaskRunStore(pool), queue,
             notes, lambda r: Repo(gh, r), planning=planning, gatekeeper=gatekeeper,
             threads=threads, snapshots=snapshots,
-            coder=Coder(agent, mirrors, agent.sandbox, budget_usd=budget[AgentRole.CODER]),
+            coder=Coder(agent, mirrors, agent.sandbox, budget_usd=budget[AgentRole.CODER],
+                        checks=checks),
             reviewer=Reviewer(agent, mirrors, budget_usd=budget[AgentRole.CODE_REVIEWER]),
             deploys=DeployTracker(mirrors),
             max_parallel=lambda: live.current.factory.max_parallel_tasks,

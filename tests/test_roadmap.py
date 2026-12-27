@@ -302,8 +302,15 @@ async def test_the_roadmap_screen(pool: Pool, client: httpx.AsyncClient, tmp_pat
     page = (await client.get("/roadmap")).text
     assert "converted</span> by alexander" in page and 'href="/features/1">F-1</a>' in page
     assert '<time class="when" datetime="' in page and "/static/time.js?v=" in page
+    assert "/static/release.js?v=" in page and '<div id="page" data-assets="' in page
     # Sign up starts; Log in needs it, so it waits until Sign up is delivered.
     assert [p["number"] for k, p in await jobs(pool) if k == "feature.start"] == [1]
+    # Progress (7.9): the milestone's share delivered, and what each feature does now.
+    assert "0 of 2 delivered" in page and 'class="step-inline step-queued"' in page
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE features SET state = 'done' WHERE number = 1")
+    page = (await client.get("/roadmap")).text
+    assert "1 of 2 delivered · 1 verified done" in page and 'style="width: 50%"' in page
 
     refused = await client.post("/roadmap/convert", data={
         "csrf_token": csrf, "repo": REPO, "milestone": "1", "then": "draft"})  # fmt: skip

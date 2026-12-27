@@ -5,9 +5,14 @@
   <p class="muted small">A newer feature wins over older ones: {{ intro }} The review agent checks each one and rates it: a contained one is only flagged; one that can break an existing feature needs a person's approval before SF merges.</p>
   <ul>
     {% for s in sups %}
+    {% if s.withdrawn %}
+    <li class="withdrawn"><s><strong>{{ s.earlier }}</strong> by {{ s.by }}</s>{% if s.task %} <a href="/features/{{ feature.number }}/tasks/{{ s.task }}" class="id">{{ s.task }}</a>{% endif %}
+      <span class="tag">withdrawn{% if s.at %} {{ s.at|when }}{% endif %}</span> <span class="muted small">the coder took it back after review and restored the earlier test</span></li>
+    {% else %}
     <li><strong>{{ s.earlier }}</strong> by {{ s.by }}{% if s.task %} <a href="/features/{{ feature.number }}/tasks/{{ s.task }}" class="id">{{ s.task }}</a>{% endif %}
-      {% if s.impact and s.impact.impact == "breaking" %}<span class="tag warn">can break existing features</span>{% elif s.impact %}<span class="tag">contained</span>{% elif s.open %}<span class="tag">not rated yet</span>{% endif %}{% if s.why %}: {{ s.why }}{% endif %}{% if s.files %} <span class="muted small">({% for f in s.files %}<code>{{ f }}</code>{% if not loop.last %}, {% endif %}{% endfor %})</span>{% endif %}
+      {% if s.impact and s.impact.impact == "breaking" %}<span class="tag warn">can break existing features</span>{% if s.open %} <span class="tag warn">waits for approval</span>{% endif %}{% elif s.impact %}<span class="tag">contained</span>{% elif s.open %}<span class="tag">not rated yet</span>{% endif %}{% if s.why %}: {{ s.why }}{% endif %}{% if s.files %} <span class="muted small">({% for f in s.files %}<code>{{ f }}</code>{% if not loop.last %}, {% endif %}{% endfor %})</span>{% endif %}
       {% if s.impact and s.impact.reason %}<br><span class="muted small">Review: {{ s.impact.reason }}</span>{% endif %}</li>
+    {% endif %}
     {% endfor %}
   </ul>
 </section>

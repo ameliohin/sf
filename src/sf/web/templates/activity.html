@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Activity · Software Factory{% endblock %}
+{% macro job_row(ln) %}
+<tr{% if ln.step.kind == "interrupted" %} class="row-stuck"{% endif %}>
+  <td>{% if ln.url %}<a href="{{ ln.url }}">{{ ln.ref }}</a>{% else %}{{ ln.ref or "—" }}{% endif %}</td>
+  <td><span class="step-inline step-{{ ln.step.kind }}"><span class="step-dot" aria-hidden="true"></span> {{ ln.step.text|markdown_inline }}</span></td>
+  <td class="small muted">{{ ln.job.kind }}{% if ln.job.payload.repo and multi %} · {{ ln.job.payload.repo.split("/")[-1] }}{% endif %}</td>
+  <td class="small">{{ ln.step.since|when }}</td>
+</tr>
+{% endmacro %}
+{% block content %}
+<div class="heading"><h1>Activity</h1></div>
+<p class="muted">What the factory is doing right now. It updates by itself.</p>
+
+<dl class="facts">
+  <div><dt>Workers</dt><dd>{% if workers %}{{ running|length }} of {{ workers }} busy{% else %}{{ running|length }} busy{% endif %}</dd></div>
+  <div><dt>Queued</dt><dd>{{ queued|length }}{% if quiet %} <span class="muted small">(+{{ quiet }} notification scans)</span>{% endif %}</dd></div>
+  <div><dt>Agents running</dt><dd>{{ agents|length }}</dd></div>
+  <div><dt>Sandbox commands</dt><dd>{{ checks|length }}</dd></div>
+  <div><dt>Failed lately</dt><dd>{{ failures|length }}</dd></div>
+</dl>
+
+<section aria-labelledby="running-h">
+  <h2 id="running-h">Running</h2>
+  {% if running %}
+  <table class="list"><thead><tr><th>For</th><th>Doing</th><th>Job</th><th>Since</th></tr></thead>
+    <tbody>{% for ln in running %}{{ job_row(ln) }}{% endfor %}</tbody></table>
+  {% else %}<p class="muted">No worker is busy.</p>{% endif %}
+</section>
+
+{% if agents or checks %}
+<section aria-labelledby="inside-h">
+  <h2 id="inside-h">Inside those jobs</h2>
+  <ul class="plain">
+    {% for r in agents %}<li><span class="step-inline step-running"><span class="step-dot" aria-hidden="true"></span> {{ r.label|capitalize }}</span> ({{ r.backend }}{% if r.model %} · {{ r.model }}{% endif %}){% if r.feature %} for <a href="/features/{{ r.feature }}{% if r.task %}/tasks/{{ r.task }}{% endif %}">F-{{ r.feature }}{% if r.task %}/{{ r.task }}{% endif %}</a>{% endif %} <span class="muted small">since {{ r.at|when }}</span>{% if r.url %} · <a href="{{ r.url }}">watch</a>{% endif %}</li>{% endfor %}
+    {% for c in checks %}<li><span class="step-inline step-running"><span class="step-dot" aria-hidden="true"></span> Sandbox: <code>{{ c.command }}</code></span> for <a href="/features/{{ c.feature }}{% if c.task %}/tasks/{{ c.task }}{% endif %}">F-{{ c.feature }}{% if c.task %}/{{ c.task }}{% endif %}</a> <span class="muted small">since {{ c.started_at|when }}</span></li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section aria-labelledby="queued-h">
+  <h2 id="queued-h">Queued</h2>
+  {% if queued %}
+  <table class="list"><thead><tr><th>For</th><th>Waiting</th><th>Job</th><th>Since / at</th></tr></thead>
+    <tbody>{% for ln in queued %}{{ job_row(ln) }}{% endfor %}</tbody></table>
+  {% else %}<p class="muted">Nothing waits for a worker.</p>{% endif %}
+</section>
+
+<section aria-labelledby="failed-h">
+  <h2 id="failed-h">Failed in the last day</h2>
+  {% if failures %}
+  <table class="list"><thead><tr><th>For</th><th>Job</th><th>Outcome</th><th>Error</th><th>When</th></tr></thead>
+    <tbody>
+      {% for f, ln in failures %}
+      <tr{% if f.status == "dead" %} class="row-stuck"{% endif %}>
+        <td>{% if ln.url %}<a href="{{ ln.url }}">{{ ln.ref }}</a>{% else %}{{ ln.ref or "—" }}{% endif %}</td>
+        <td>{{ ln.text|markdown_inline }} <span class="muted small">{{ f.kind }} #{{ f.id }}</span></td>
+        <td>{% if f.status == "dead" %}<span class="tag warn">gave up</span>{% else %}<span class="tag">tries again</span>{% endif %} <span class="muted small">{{ f.attempts }}/{{ f.max_attempts }}</span></td>
+        <td class="small"><details><summary>{{ f.last_error.splitlines()[0][:90] }}</summary><pre class="small">{{ f.last_error[-2000:] }}</pre></details></td>
+        <td class="small">{{ f.at|when }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">Nothing failed.</p>{% endif %}
+</section>
+{% endblock %}

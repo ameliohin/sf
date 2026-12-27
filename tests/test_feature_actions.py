@@ -455,8 +455,9 @@ async def test_the_board_shows_each_features_tasks_as_coloured_lines(
     assert '<span class="task-swatch task-in_review"></span> in review' in page  # the legend
     assert ('class="task-line task-deployed" title="T1 Core filter — deployed"><span '
             'class="id">T1</span> Core filter') in page  # fmt: skip
-    assert 'title="T2 Accept repeated --tag flags in the CLI — in review"' in page
-    assert 'class="task-line task-awaiting_approval" title="T4 Docs — needs you"' in page
+    assert 'title="T2 Accept repeated --tag flags in the CLI — in review · Waits for CI' in page
+    assert ('class="task-line task-awaiting_approval" title="T4 Docs — needs you · Waits for '
+            'a review') in page  # fmt: skip
     assert "task-swatch task-awaiting_approval" not in page  # the legend has "needs you" once
     assert "Dropped" not in page
     assert 'class="task-line task-planned" title="T1 Export as CSV — planned"' in page

@@ -191,6 +191,7 @@ def check_reported(
     outside: list[str],
     before: dict[str, str | None],
     changed: Sequence[str] | None = None,
+    recorded: Sequence[Supersession] = (),
 ) -> tuple[list[Supersession], list[str]]:
     """The coder's supersessions, made exact, and the problems to send back.
 
@@ -198,7 +199,9 @@ def check_reported(
     `before`: each such file's text at the base commit (None: it didn't exist). A file
     outside the paths is accepted only if a reported supersession lists it and its marker
     named the superseded criterion before the change. Listed files the change doesn't
-    touch (`changed`, when given) are dropped."""
+    touch (`changed`, when given) are dropped. `recorded`: the task's supersessions from
+    earlier rounds (minus any withdrawn now), which still cover their files: a fix round
+    may touch such a file again without reporting it twice."""
     problems: list[str] = []
     accepted: list[Supersession] = []
     for s in reported:
@@ -220,7 +223,7 @@ def check_reported(
         files = sorted(set(s.files) & touched)
         accepted.append(Supersession(earlier=earlier, by=by, why=s.why.strip(), files=files))
     for path in outside:
-        claims = [s for s in accepted if path in s.files]
+        claims = [s for s in [*accepted, *recorded] if path in s.files]
         text = before.get(path)
         if not claims:
             problems.append(
@@ -234,6 +237,16 @@ def check_reported(
                             f"`covers:` marker naming {named}: only the test of a superseded "
                             "criterion may be changed outside them. Revert it")  # fmt: skip
     return accepted, problems
+
+
+def withdraw(
+    old: Sequence[dict[str, object]], withdrawn: Sequence[str]
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """A task's recorded supersessions split into the ones kept and the ones the coder
+    withdrew (by the earlier criterion, e.g. `F-19/AC-5`)."""
+    gone = {w.strip().upper() for w in withdrawn}
+    kept = [s for s in old if str(s.get("earlier", "")).upper() not in gone]
+    return kept, [s for s in old if str(s.get("earlier", "")).upper() in gone]
 
 
 def merge(old: Sequence[dict[str, object]], new: Sequence[Supersession]) -> list[dict[str, object]]:

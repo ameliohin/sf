@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, NamedTuple
 
@@ -847,6 +847,7 @@ class PlanningFlow:
         subject = content_hash(draft.markdown)
         info = feature.data.get(doc.pr_key) or {}
         if info.get("subject") != subject:
+            feature = await self._committing(feature, doc, "opening")
             if isinstance(draft, SpecDraft):
                 n, label = draft.version, f"v{draft.version}"
                 branch = f"sf/spec-{feature.number}" + (f"-v{n}" if n > 1 else "")
@@ -874,8 +875,25 @@ class PlanningFlow:
             info = {"number": pr["number"], "branch": branch, "url": pr.get("html_url", ""),
                     "subject": subject, "draft": draft.id}  # fmt: skip
             feature = await self.store.merge_data(feature, {doc.pr_key: info})
+            feature = await self._committing(feature, doc, "validating", pr=pr["number"])
             await self._validate(feature.repo, pr["number"], pr["head"]["sha"])
-        return await self._try_merge(feature, doc, draft, verdict)
+        feature = await self._committing(feature, doc, "merging", pr=info["number"])
+        result = await self._try_merge(feature, doc, draft, verdict)
+        if waiting := result.get("waiting"):
+            await self._committing(feature, doc, "waiting", pr=info["number"], reason=waiting)
+        return result
+
+    async def _committing(
+        self, feature: Feature, doc: Doc, step: str, *, pr: int | None = None,
+        reason: str | None = None,
+    ) -> Feature:  # fmt: skip
+        """Where the commit of an approved revision is, for the screens' step line (7.1).
+        `since` is kept from the first step; `_approved` clears it all."""
+        was = feature.data.get("committing") or {}
+        since = was.get("since") if was.get("doc") == doc.kind else None
+        info = {"doc": doc.kind, "step": step, "pr": pr, "reason": reason,
+                "since": since or datetime.now(UTC).isoformat()}  # fmt: skip
+        return await self.store.merge_data(feature, {"committing": info})
 
     async def _try_merge(
         self, feature: Feature, doc: Doc, draft: SpecDraft | PlanDraft, verdict: Verdict
@@ -917,7 +935,8 @@ class PlanningFlow:
             feature = await self.store.transition(
                 feature, S.DECOMPOSING,
                 reason=f"spec v{draft.version} approved by {by} and committed (#{pr['number']})",
-                data={"spec_approved": approved, "review_rounds": 0, "gate": None},
+                data={"spec_approved": approved, "review_rounds": 0, "gate": None,
+                      "committing": None},
             )  # fmt: skip
             await self.notes.post(
                 feature.repo, feature.number,
@@ -932,7 +951,7 @@ class PlanningFlow:
                 reason=f"plan rev {draft.revision} approved by {by} and committed "
                 f"(#{pr['number']})",
                 data={"plan_approved": approved | {"revision": draft.revision},
-                      "review_rounds": 0, "gate": None, "replan": None},
+                      "review_rounds": 0, "gate": None, "replan": None, "committing": None},
             )  # fmt: skip
         await self.advance(feature)
         return {"state": feature.state.value, "approvers": approvers, "merged": merge_sha}

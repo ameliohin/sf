@@ -1,0 +1,4 @@
+{# What a feature or task is doing now (7.1). Needs `step` (a Step or none). #}
+{% if step %}
+<p class="step step-{{ step.kind }}" role="status"><span class="step-dot" aria-hidden="true"></span> <strong>{{ step.text|markdown_inline }}</strong>{% if step.since %} <span class="muted small">{% if step.kind == "interrupted" %}resumes about{% elif step.kind == "queued" and "scheduled" in step.text %}at{% else %}since{% endif %} {{ step.since|when }}</span>{% endif %}{% if step.url %} <a href="{{ step.url }}">watch</a>{% endif %}{% if step.next %}<br><span class="muted small">Next: {{ step.next|markdown_inline }}</span>{% endif %}</p>
+{% endif %}

@@ -229,9 +229,9 @@ async def test_the_screens_show_runs_and_transcripts(pool: Pool, tmp_path: Path)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
         await log_in(client)
-        task = (await client.get("/features/1/tasks/T1")).text
-        assert "Agent runs (1)" in task and 'href="/runs/coder-0123456789"' in task
-        assert "1 min 15 s" in task
+        task = (await client.get("/features/1/tasks/T1")).text  # in its timeline (7.5)
+        assert 'id="timeline"' in task and 'href="/runs/coder-0123456789">transcript' in task
+        assert "1 min 15 s" in task and "Coder ran (claude" in task
         feature = (await client.get("/features/1")).text
         assert 'href="/runs/coder-0123456789"' in feature
         page = await client.get("/runs/coder-0123456789")

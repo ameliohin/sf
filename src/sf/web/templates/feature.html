@@ -25,7 +25,7 @@
 {% if feature.paused_at %}
 <p class="notice" role="status">Paused by {{ feature.paused_by }} on {{ feature.paused_at|when }}. Nothing new starts until it is resumed; work already running finishes its current step.</p>
 {% endif %}
-{% with show_task = true %}{% include "_checks.html" %}{% endwith %}
+{% include "_step.html" %}
 
 <dl class="facts">
   <div><dt>State</dt><dd><span class="state state-{{ feature.state.value }}">{{ feature.state.display }}</span>{% if feature.blocked_from %} <span class="muted">in {{ feature.blocked_from.display }}</span>{% endif %}</dd></div>
@@ -143,22 +143,30 @@
 {%- set rated = (rv.get("supersessions") or []) | selectattr("earlier", "equalto", s.earlier) | list if rv.get("sha") == t.data.get("head") else [] -%}
 {%- set _ = sups.append(dict(s, task=t.key if many else none, impact=rated[0] if rated else none, open=t.state.value == "in_review")) -%}
 {%- endfor -%}
+{%- for s in t.data.get("withdrawn_supersedes") or [] -%}
+{%- set _ = sups.append(dict(s, task=t.key if many else none, withdrawn=true)) -%}
+{%- endfor -%}
 {% endfor %}
 {% if sups %}
 {% set intro = "these tasks updated the tests of earlier features' criteria." %}
 {% include "_superseded.html" %}
 {% endif %}
 
-{% if tasks %}
+{% if rows is not defined %}{# a server from before 7.2: rows from its tasks #}
+{% set rows = [] %}{% for t in tasks %}{% set _ = rows.append({"key": t.key, "title": t.title, "task": t, "step": none}) %}{% endfor %}
+{% endif %}
+{% if rows %}
 <section>
   <h2>Tasks</h2>
-  <table class="list">
-    <thead><tr><th>Task</th><th>State</th><th>PR</th><th class="num">Attempts</th><th class="num">Cost</th><th></th></tr></thead>
+  <table class="list tasks-table">
+    <thead><tr><th>Task</th><th>State</th><th>Now</th><th>PR</th><th class="num">Attempts</th><th class="num">Cost</th><th></th></tr></thead>
     <tbody>
-      {% for t in tasks %}
-      <tr>
+      {% for row in rows %}{% set t = row.task %}
+      <tr id="task-{{ row.key }}"{% if row.step and row.step.kind == "stuck" %} class="row-stuck"{% endif %}>
+        {% if t %}
         <td><a href="/features/{{ feature.number }}/tasks/{{ t.key }}"><span class="id">{{ t.key }}</span> {{ t.title }}</a></td>
         <td><span class="state state-{{ t.state.value }}">{{ t.state.display }}</span>{% if t.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</td>
+        <td class="small">{% if row.step %}<span class="step-inline step-{{ row.step.kind }}"><span class="step-dot" aria-hidden="true"></span> {{ row.step.text|markdown_inline }}</span>{% if row.step.since %} <span class="muted">{{ row.step.since|when }}</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
         <td>{% if t.pr %}<a href="https://github.com/{{ t.repo }}/pull/{{ t.pr }}">#{{ t.pr }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
         <td class="num">{{ t.attempts }}</td>
         <td class="num">${{ "%.2f"|format(t.cost_usd) }}</td>
@@ -168,6 +176,12 @@
             <button type="submit" class="link">Retry</button>
           </form>{% endif %}
           {% if may_act and splittable(t, feature) %}<a href="/features/{{ feature.number }}/tasks/{{ t.key }}#split">Split…</a>{% endif %}</td>
+        {% else %}
+        <td><span class="id">{{ row.key }}</span> {{ row.title }}</td>
+        <td><span class="state state-planned">planned</span></td>
+        <td class="small muted">Created once the plan is committed</td>
+        <td><span class="muted">—</span></td><td class="num muted">—</td><td class="num muted">—</td><td></td>
+        {% endif %}
       </tr>
       {% endfor %}
     </tbody>

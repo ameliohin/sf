@@ -109,6 +109,35 @@ SF merges. Give the `reason` in one sentence, naming what could break.
 """
 
 
+PREVIOUS = """
+
+Your findings from earlier rounds that are still open, each with its thread id, and what
+the coder says it changed since (its summary of the fix):
+{rows}
+
+Coder's summary of the fix: {answer}
+
+For each one, say in `previous` whether this commit fixes it (`fixed`) or not (`open`),
+with a one-line `note` (what fixed it, or what is still wrong). Don't raise an open one
+again in `findings`: it stays in its thread. `findings` holds only new problems.
+"""
+
+
+class OpenFinding(BaseModel):
+    """One of the reviewer's findings from an earlier round, still open (7.3)."""
+
+    id: int  # its thread
+    anchor: str
+    body: str
+    blocking: bool
+
+
+class PreviousStatus(BaseModel):
+    id: int = Field(description="The thread id of an earlier finding, as listed")
+    status: Literal["fixed", "open"]
+    note: str = Field(default="", description="One line: what fixed it, or what is still wrong")
+
+
 class Finding(BaseModel):
     path: str = Field(description="Repo-relative file path, or '' for the change as a whole")
     line: int = Field(default=0, description="Line in the new file; 0 when not about one line")
@@ -123,6 +152,10 @@ class ReviewOutput(BaseModel):
         default_factory=list[Impact],
         description="Your rating of each superseded criterion the coder reported, if any",
     )
+    previous: list[PreviousStatus] = Field(
+        default_factory=list[PreviousStatus],
+        description="Each earlier open finding listed, fixed or still open (if any were)",
+    )
 
 
 class ReviewResult(BaseModel):
@@ -134,6 +167,8 @@ class ReviewResult(BaseModel):
     cost_usd: Decimal
     transcript: str | None = None
     supersessions: list[Impact] = []  # the rating of each reported supersession
+    previous: list[PreviousStatus] = []  # earlier open findings, fixed or still open
+    still_open: list[OpenFinding] = []  # the earlier blocking ones not fixed by this commit
 
     @property
     def blocking(self) -> list[Finding]:
@@ -221,12 +256,22 @@ def render_review(result: ReviewResult, *, marker: str) -> str:
 
 
 def render_feedback(result: ReviewResult) -> str:
-    """The blocking findings, for the coder."""
+    """The blocking findings, for the coder: new ones, and earlier ones still open."""
     out = [f"The code reviewer found blocking issues in commit {result.sha[:12]}:"]
     for f in result.blocking:
         where = f"{f.path}:{f.line}" if f.path and f.line else f.path or "the change"
         out.append(f"- {where}: {f.body.strip()}")
+    notes = {p.id: p.note for p in result.previous}
+    for o in result.still_open:
+        note = notes.get(o.id, "").strip()
+        out.append(f"- Still open from an earlier round, {o.anchor or 'the change'}: "
+                   f"{_plain(o.body)}" + (f" (now: {note})" if note else ""))  # fmt: skip
     return "\n".join(out)
+
+
+def _plain(body: str) -> str:
+    """A finding's text without its `**blocking**:` prefix."""
+    return re.sub(r"^\*\*\w+\*\*:\s*", "", body.strip())
 
 
 class Reviewer:
@@ -255,8 +300,11 @@ class Reviewer:
         head_sha: str,
         files: list[dict[str, Any]],
         supersedes: Sequence[Supersession] = (),
+        previous: Sequence[OpenFinding] = (),
+        answer: str = "",
     ) -> ReviewResult | None:
-        """Review the branch at `head_sha`; None if the branch moved on meanwhile."""
+        """`previous`: the reviewer's open findings from earlier rounds; `answer`: the
+        coder's summary of its fix since."""
         async with self.mirrors[repo].checkout(f"refs/heads/{branch}") as ws:
             if ws.sha != head_sha:
                 return None
@@ -276,6 +324,10 @@ class Reviewer:
                     f"- {s.earlier} by {s.by}: {s.why or '(no reason given)'}"
                     f" ({', '.join(s.files) or 'no files outside the task'})" for s in supersedes
                 ))  # fmt: skip
+            if previous:
+                prompt += PREVIOUS.format(rows="\n".join(
+                    f"- [{o.id}] {o.anchor or 'the change'}: {o.body.strip()}" for o in previous
+                ), answer=answer.strip() or "(none given)")  # fmt: skip
             result = await self.agent.run(
                 AgentRequest(
                     role=AgentRole.CODE_REVIEWER,
@@ -296,8 +348,15 @@ class Reviewer:
         shown = {f["filename"]: diff_lines(f.get("patch") or "") for f in files}
         findings = [f for f in out.findings if f.body.strip()]
         inline = [f for f in findings if f.line and f.line in shown.get(f.path, set())]
+        listed = {o.id: o for o in previous}
+        statuses = {p.id: p for p in out.previous if p.id in listed}  # only the ones asked
+        # Not answered counts as still open: nobody said it was fixed.
+        still_open = [o for o in previous if o.blocking
+                      and (o.id not in statuses or statuses[o.id].status == "open")]  # fmt: skip
         verdict = (
-            "request_changes" if any(f.severity == "blocking" for f in findings) else "approve"
+            "request_changes"
+            if any(f.severity == "blocking" for f in findings) or still_open
+            else "approve"
         )
         log.info(
             "%s review of %s: %s, %d findings", task.key, head_sha[:12], verdict, len(findings)
@@ -312,4 +371,5 @@ class Reviewer:
             transcript=str(result.transcript_path) if result.transcript_path else None,
             supersessions=[i for i in out.supersessions
                            if i.earlier.strip().upper() in {s.earlier for s in supersedes}],
+            previous=list(statuses.values()), still_open=still_open,
         )  # fmt: skip

@@ -428,6 +428,7 @@ async def test_approval_commits_the_spec_through_a_pr_sf_merges(cycle: Cycle) ->
     assert feature.data["spec_approved"]["merge_sha"] == FakeRepo.merge_sha(1)
     assert feature.data["spec_approved"]["approvers"] == ["alexander"]
     assert feature.spec_version == 1
+    assert feature.data["committing"] is None  # the step line's record, cleared once merged
     [logged] = await MergeLog(cycle.pool).recent(REPO)
     assert logged.kind == "spec" and logged.head_sha == "c1" and logged.approvers == ["alexander"]
 
@@ -437,7 +438,11 @@ async def test_a_merge_waiting_on_ci_is_retried(cycle: Cycle) -> None:
     await cycle.decide("approve")
     [waiting] = await cycle.run("gate.check")
     assert waiting["waiting"].startswith("Required status check")
-    assert (await cycle.feature()).state == S.SPEC_APPROVAL
+    feature = await cycle.feature()
+    assert feature.state == S.SPEC_APPROVAL
+    committing = feature.data["committing"]  # for the step line (7.1)
+    assert committing["doc"] == "spec" and committing["step"] == "waiting"
+    assert committing["pr"] == cycle.fake.number and committing["reason"].startswith("Required")
     assert cycle.fake.checks["c1"]["conclusion"] == "success"  # ready, from the gate's side
     cycle.fake.merge_error = None
     queue = JobQueue(cycle.pool)

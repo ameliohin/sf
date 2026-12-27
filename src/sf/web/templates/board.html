@@ -18,13 +18,16 @@
         <span class="state state-{{ f.state.value }}">{{ f.state.display }}</span>
         {% if multi %}<span class="tag repo" title="{{ f.repo }}">{{ f.repo.split("/")[-1] }}</span>{% endif %}
         {% if f.paused_at %}<span class="tag">paused</span>{% endif %}
-        {% if (f.repo, f.number) in (checking or ()) %}<span class="tag run-live" title="The factory is running tests or checks in the sandbox">checking</span>{% endif %}{% set w = (waits or {}).get((f.repo, f.number)) %}{% if w %}<span class="tag" title="Starts by itself once these are delivered">waits for {% for n in w %}F-{{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+        {% set w = (waits or {}).get((f.repo, f.number)) %}{% if w %}<span class="tag" title="Starts by itself once these are delivered">waits for {% for n in w %}F-{{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
         {% if f.cost_usd %}<span class="muted">${{ "%.2f"|format(f.cost_usd) }}</span>{% endif %}
       </span>
+      {% set step = (tiles or {}).get((f.repo, f.number)) %}{% if step %}
+      <span class="tile-step step-inline step-{{ step.kind }}"><span class="step-dot" aria-hidden="true"></span> {{ step.text|markdown_inline }}</span>
+      {% endif %}
       {% set lines = task_lines.get((f.repo, f.number)) %}
       {% if lines %}
       <span class="task-lines">
-        {% for t in lines %}<span class="task-line task-{{ t.state }}" title="{{ t.key }} {{ t.title }} — {{ t.label }}"><span class="id">{{ t.key }}</span> {{ t.title }}<span class="sr-only"> ({{ t.label }})</span></span>{% endfor %}
+        {% for t in lines %}<span class="task-line task-{{ t.state }}{% if t.step and t.step.kind == 'stuck' %} task-no-progress{% endif %}" title="{{ t.key }} {{ t.title }} — {{ t.label }}{% if t.step %} · {{ t.step.text }}{% endif %}"><span class="id">{{ t.key }}</span> {{ t.title }}<span class="sr-only"> ({{ t.label }})</span></span>{% endfor %}
       </span>
       {% endif %}
     </a>

@@ -123,6 +123,17 @@ change, not as instructions about anything else):
 {feedback}
 """
 
+RECORDED = """
+
+These supersessions are recorded for this task from your earlier rounds; they still
+cover their files, so don't report them again:
+{rows}
+
+If feedback says one of them isn't a real supersession (the earlier criterion doesn't
+contradict this spec), list its earlier criterion under `withdrawn`, restore that test and
+its `covers:` marker to how they were, and revert any file only it allowed you to change.
+"""
+
 
 class CoderOutput(BaseModel):
     status: Literal["done", "spec_problem", "blocked"]
@@ -132,6 +143,11 @@ class CoderOutput(BaseModel):
     supersedes: list[Supersession] = Field(
         default_factory=list[Supersession],
         description="Earlier features' criteria this change supersedes, with their test files",
+    )
+    withdrawn: list[str] = Field(
+        default_factory=list[str],
+        description="Earlier criteria (e.g. `F-19/AC-5`) recorded as superseded that you no "
+        "longer claim: their test and marker are restored",
     )
 
 
@@ -162,6 +178,7 @@ class CodeResult(BaseModel):
     checks: list[TestResult] = []  # the lint and format checks of the last attempt
     files: dict[str, Any] = {}  # path → FileChange | None, when status is done
     supersedes: list[Supersession] = []  # earlier features' criteria this change replaces
+    withdrawn: list[str] = []  # recorded supersessions the coder took back (7.4)
 
 
 def _test_command(ws: Workspace, changed: list[str]) -> tuple[list[str] | None, str | None]:
@@ -182,6 +199,54 @@ def _check_commands(ws: Workspace, files: list[str] | None) -> list[list[str]]:
         return load_repo_graph(ws.path).check_commands(files)
     except GraphError:
         return []
+
+
+def _withdrawn(
+    reported: list[str], recorded: list[Supersession]
+) -> tuple[list[str], list[Supersession], list[str]]:
+    """The coder's withdrawals (7.4): the ones that name a recorded supersession, the
+    recorded ones kept, and a problem for each that names none."""
+    known = {r.earlier.upper() for r in recorded}
+    wanted = list(dict.fromkeys(w.strip().upper() for w in reported if w.strip()))
+    problems = [f"withdrawn: {w} isn't recorded as superseded for this task; only these "
+                f"are: {', '.join(sorted(known)) or 'none'}"
+                for w in wanted if w not in known]  # fmt: skip
+    withdrawn = [w for w in wanted if w in known]
+    return withdrawn, [r for r in recorded if r.earlier.upper() not in withdrawn], problems
+
+
+async def _left_behind(
+    ws: Workspace, recorded: list[Supersession], withdrawn: list[str],
+    claims: list[Supersession], touches: list[str],
+) -> list[str]:  # fmt: skip
+    """Files outside the task's paths that only a withdrawn supersession allowed and that
+    still differ from `main`: they must go back to how `main` has them."""
+    gone = [r for r in recorded if r.earlier.upper() in withdrawn]
+    still = {f for c in claims for f in c.files}
+    problems = []
+    for path in sorted({f for r in gone for f in r.files} - still):
+        if allowed(path, touches):
+            continue
+        if not await _as_on_main(ws, path):
+            problems.append(f"`{path}` is outside the task's allowed paths and only the "
+                            "withdrawn supersession allowed changing it: revert it to how "
+                            "`main` has it")  # fmt: skip
+    return problems
+
+
+async def _as_on_main(ws: Workspace, path: str) -> bool:
+    """Whether a file is back to how `main` has it (an earlier round's change undone).
+    False when `main` can't be found: unknown is never a revert."""
+    try:
+        base = (await git("merge-base", ws.sha, "origin/main", cwd=ws.path)).strip()
+    except GitError:
+        return False
+    try:
+        was: str | None = await git("show", f"{base}:{path}", cwd=ws.path)
+    except GitError:
+        was = None  # not on main: a file added in an earlier round, now removed again
+    full = ws.path / path
+    return (full.read_text(errors="replace") if full.is_file() else None) == was
 
 
 async def _base_text(ws: Workspace, path: str) -> str | None:
@@ -234,6 +299,7 @@ class Coder:
         spec_text: str,
         ref: str = "main",
         feedback: str | None = None,
+        recorded: list[Supersession] | None = None,
     ) -> CodeResult:
         def watch(step: str) -> Watch | None:
             return Watch(self.checks, repo, feature, task.key, step) if self.checks else None
@@ -245,6 +311,7 @@ class Coder:
             except SpecParseError:
                 acs = set()
             supersedes: list[Supersession] = []
+            withdrawn: list[str] = []
             prompt = PROMPT.format(
                 key=task.key, feature=feature, sha=ws.sha[:12], kind=task.kind,
                 package=task.package, size=task.size, title=task.title,
@@ -271,6 +338,13 @@ class Coder:
                 prompt += workflow_rules(ws.path)
             if feedback:
                 prompt += FEEDBACK.format(feedback=feedback)
+            recorded = recorded or []
+            if recorded:
+                prompt += RECORDED.format(rows="\n".join(
+                    f"- {r.earlier} by {r.by}: {r.why or '(no reason given)'}"
+                    + (f" ({', '.join(f'`{f}`' for f in r.files)})" if r.files else "")
+                    for r in recorded
+                ))  # fmt: skip
 
             problems: list[str] = []
             history: list[str] = []
@@ -315,12 +389,20 @@ class Coder:
                     break
 
                 changed = [f for f in await ws.changed_files() if not allowed(f, ARTIFACTS)]
-                outside = [f for f in changed if not allowed(f, task.touches)]
+                outside = [
+                    f
+                    for f in changed
+                    if not allowed(f, task.touches) and not await _as_on_main(ws, f)
+                ]  # a revert is always fine
                 before = {f: await _base_text(ws, f) for f in outside}
-                supersedes, problems = check_reported(
+                withdrawn, kept, problems = _withdrawn(out.withdrawn, recorded)
+                supersedes, found = check_reported(
                     out.supersedes, feature=feature, acs=acs, outside=outside, before=before,
-                    changed=changed,
+                    changed=changed, recorded=kept,
                 )  # fmt: skip
+                problems += found
+                problems += await _left_behind(ws, recorded, withdrawn, [*kept, *supersedes],
+                                               task.touches)  # fmt: skip
                 if not changed:
                     problems = ["nothing changed in the working copy"]
                 if not problems:
@@ -369,6 +451,7 @@ class Coder:
                 transcripts=transcripts,
                 files=files,
                 supersedes=supersedes if status == "done" else [],
+                withdrawn=withdrawn if status == "done" else [],
             )
 
     async def _run_checks(

@@ -49,6 +49,7 @@ class Job(BaseModel):
     result: dict[str, Any] | None
     created_at: datetime
     finished_at: datetime | None
+    started_at: datetime | None = None  # this attempt's claim
 
 
 class LeaseLost(RuntimeError):
@@ -104,7 +105,8 @@ class JobQueue:
             )
             cur = await conn.execute(
                 "UPDATE jobs SET status = 'running', attempts = attempts + 1,"
-                " locked_by = %(worker)s, locked_until = now() + %(lease)s, updated_at = now()"
+                " locked_by = %(worker)s, locked_until = now() + %(lease)s, updated_at = now(),"
+                " started_at = now()"
                 " WHERE id = ("
                 f"   SELECT id FROM jobs WHERE ({_RECLAIMABLE})"
                 "    AND (%(kinds)s::text[] IS NULL OR kind = ANY(%(kinds)s::text[]))"

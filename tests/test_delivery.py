@@ -791,3 +791,108 @@ async def test_a_review_skipped_while_github_lagged_is_queued_again(
     # Reviewed now: further gate checks queue nothing more.
     await delivery.pr_review(as_job("pr.review", coded["pr"], 902))
     assert len([j for j in await JobQueue(pool).list() if j.kind == "task.review"]) == 2
+
+
+# ---- review findings as threads across rounds (7.3) -------------------------------------
+
+
+async def test_the_reviewer_says_which_earlier_findings_are_fixed(repo: Path) -> None:
+    from sf.pipelines.delivery.reviewer import (
+        OpenFinding,
+        PreviousStatus,
+        ReviewOutput,
+        render_feedback,
+    )
+
+    earlier = [OpenFinding(id=7, anchor=f"{CORE}:2", body="**blocking**: y is never used",
+                           blocking=True),
+               OpenFinding(id=8, anchor=f"{CORE}:9", body="**blocking**: no test",
+                           blocking=True)]  # fmt: skip
+    out = ReviewOutput(summary="Better.", previous=[
+        PreviousStatus(id=7, status="fixed", note="y is gone"),
+        PreviousStatus(id=99, status="fixed"),  # not asked about: ignored
+    ])  # fmt: skip
+    agent = ReviewingAgent(out)
+    reviewer = Reviewer(agent, cast(dict[str, RepoMirror], {REPO: GitMirror(repo)}))
+    result = await reviewer.review(
+        REPO, feature=3, task=task("T1", "packages/notes-core"), spec_path="s.md",
+        spec_text=spec(), branch="b", head_sha="base123456789", files=[],
+        previous=earlier, answer="Removed y.",
+    )  # fmt: skip
+    assert result is not None
+    prompt = agent.requests[0].prompt
+    assert f"- [7] {CORE}:2: **blocking**: y is never used" in prompt
+    assert "Coder's summary of the fix: Removed y." in prompt
+    # #8 wasn't answered: nobody said it's fixed, so it still blocks.
+    assert result.verdict == "request_changes" and [o.id for o in result.still_open] == [8]
+    assert [p.id for p in result.previous] == [7]
+    assert render_feedback(result).endswith(
+        f"- Still open from an earlier round, {CORE}:9: no test"
+    )
+
+
+async def test_findings_stay_one_thread_across_fix_rounds(
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
+) -> None:
+    from sf.pipelines.delivery.reviewer import OpenFinding, PreviousStatus
+
+    delivery, _, coder = in_delivery
+    reviewer = StubReviewer()
+    delivery.reviewer = cast(Reviewer, reviewer)
+    tasks, threads = TaskStore(pool), ThreadStore(pool)
+    await run_delivery(delivery, pool, "task.schedule")
+    coder.results.append(done())
+    await run_delivery(delivery, pool, "task.code")
+    reviewer.results.append(verdict(
+        Finding(path=CORE, line=2, severity="blocking", body="y is never used"),
+        Finding(path=CORE, line=9, severity="blocking", body="No test for the empty case"),
+    ))  # fmt: skip
+    await run_delivery(delivery, pool, "task.review")
+    [first, second] = await threads.threads(T1_ITEM)
+    await run_delivery(delivery, pool, "pr.review")
+
+    # Round 1's fix: y is fixed; the test is still missing, and raised again at its line.
+    coder.results.append(done().model_copy(update={"summary": "Removed y."}))
+    [fixed] = await run_delivery(delivery, pool, "task.code")
+    c2 = fixed["commit"]
+    still = OpenFinding(id=second.root.id, anchor=f"{CORE}:9",
+                        body="**blocking**: No test for the empty case", blocking=True)  # fmt: skip
+    reviewer.results.append(verdict(
+        Finding(path=CORE, line=9, severity="blocking", body="Still no empty-case test"),
+    ).model_copy(update={"previous": [
+        PreviousStatus(id=first.root.id, status="fixed", note="y is gone"),
+        PreviousStatus(id=second.root.id, status="open", note="no test yet"),
+    ], "still_open": [still]}))  # fmt: skip
+    await run_delivery(delivery, pool, "task.review")
+    call = reviewer.calls[-1]
+    assert [o.id for o in call["previous"]] == [first.root.id, second.root.id]
+    assert call["answer"] == "Removed y."
+    roots = await threads.threads(T1_ITEM)
+    assert len(roots) == 2  # no near-copy
+    done_thread, open_thread = roots
+    assert not done_thread.open and done_thread.root.resolved_by == "code reviewer"
+    assert [c.body for c in done_thread.replies] == [f"Fixed in `{c2[:7]}`: y is gone"]
+    assert open_thread.open and [c.body for c in open_thread.replies] == [
+        f"Still open on `{c2[:7]}`: no test yet",
+        f"Still open on `{c2[:7]}`: Still no empty-case test",
+    ]
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1 and t1.data["review"]["blocking"] == 2
+
+    # Round 2 and the limit: the note says what stayed open through which fixes.
+    await run_delivery(delivery, pool, "pr.review")
+    coder.results.append(done())
+    [again] = await run_delivery(delivery, pool, "task.code")
+    reviewer.results.append(verdict().model_copy(update={
+        "verdict": "request_changes", "still_open": [still],
+        "previous": [PreviousStatus(id=second.root.id, status="open")]}))  # fmt: skip
+    await run_delivery(delivery, pool, "task.review")
+    assert again["commit"]
+    results = await run_delivery(delivery, pool, "pr.review")
+    assert any(r.get("stalled") for r in results)
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1 and len(t1.data["stuck_on"]) == 1
+    assert t1.data["stuck_on"][0].startswith(f"`{CORE}:9`: No test for the empty case (raised ")
+    assert t1.data["stuck_on"][0].endswith("still open after 2 fixes)")
+    stop = (await notes_of(pool, "T1"))[-1].body
+    assert "What the coder and the reviewer didn't settle:" in stop

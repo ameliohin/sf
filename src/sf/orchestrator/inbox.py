@@ -11,20 +11,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
 from sf.accounts import User, UserStore
 from sf.orchestrator.feature import Feature, FeatureState, FeatureStore
 from sf.orchestrator.notes import NoteStore
-from sf.orchestrator.tasks import TaskState, TaskStore
+from sf.orchestrator.tasks import Task, TaskState, TaskStore
 from sf.orchestrator.waiting import delivered
 
 if TYPE_CHECKING:
     from sf.backup import BackupLog
     from sf.gate.watch import ForeignCommitStore, StatusStore
     from sf.orchestrator.pulls import PullStore
+    from sf.orchestrator.steps import Steps
 
 S, T = FeatureState, TaskState
 STALE_BACKUP = timedelta(hours=48)
@@ -204,24 +205,48 @@ class Inbox:
                 waiting = gate.get("title") if gate.get("kind") == doc else None
                 out.append(item("review", f"The {doc} waits for review",
                                 detail=waiting or "", url=f"{url}/{doc}"))  # fmt: skip
-        for task in await self.tasks.for_feature(f.repo, f.number):
+        tasks = await self.tasks.for_feature(f.repo, f.number)
+        steps = await self._steps(f, tasks)
+        for task in tasks:
             stalled = task.state == T.IN_REVIEW and task.data.get("stalled")
+            detail = ""
             if task.state == T.BLOCKED_HUMAN:
                 what = f"{task.key} stopped: {task.data.get('blocked') or 'needs you'}"
             elif task.state == T.SPEC_CHANGE_REQUESTED:
                 what = f"{task.key}: the coder found a problem with the spec"
             elif stalled:
-                what = f"{task.key}: review rounds used up"
+                what, detail = stalled_why(task)
             elif task.state == T.IN_REVIEW and needs_people(task.data.get("gate")):
-                out.append(item("review", f"{task.key} waits for review",
-                                detail=task.data["gate"].get("title", ""), task_key=task.key,
+                reasons = review_reasons(task.data.get("gate"))
+                out.append(item("review", f"{task.key} waits for your review"
+                                + (f": {short(reasons[0])}" if reasons else "")
+                                + (f" (and {len(reasons) - 1} more)" if len(reasons) > 1 else ""),
+                                detail="\n".join(f"- {r}" for r in reasons)
+                                or task.data["gate"].get("title", ""), task_key=task.key,
                                 since=task.updated_at, url=f"{url}/tasks/{task.key}"))  # fmt: skip
                 continue
+            elif (step := steps.task(task) if steps else None) and step.kind == "stuck":
+                what = f"{task.key}: no progress for a while"
+                detail = (
+                    "Nothing has run for it for over half an hour and nothing is queued. "
+                    "Open the task to see its last step; **Retry** starts it again."
+                )
             else:
                 continue
-            out.append(item("task", what.splitlines()[0], task_key=task.key,
+            out.append(item("task", what.splitlines()[0], task_key=task.key, detail=detail,
                             since=task.updated_at, url=f"{url}/tasks/{task.key}"))  # fmt: skip
         return out
+
+    async def _steps(self, f: Feature, tasks: list[Task]) -> Steps | None:
+        """Steps for the feature's tasks, only when one could be stuck (7.1): in flight,
+        unchanged for longer than the stuck limit."""
+        from sf.orchestrator.steps import STUCK_AFTER, Steps, snapshot
+
+        now = self._clock()
+        if not any(t.state in (T.IN_PROGRESS, T.IN_REVIEW) and now - t.updated_at > STUCK_AFTER
+                   for t in tasks):  # fmt: skip
+            return None
+        return Steps(await snapshot(self.features.pool), [f], tasks)
 
     async def _last_ask(self, f: Feature) -> str:
         """The factory's latest question or warning (posted just before it stopped)."""
@@ -234,6 +259,37 @@ class Inbox:
 def pull_url(repo: str, number: int) -> str:
     """A person's pull request in the UI: numbers repeat across repos, so the repo is in it."""
     return f"/pulls/{repo}/{number}"
+
+
+def review_reasons(gate: dict[str, Any] | None) -> list[str]:
+    """Why a task's gate needs a person, from its summary ("A human must review: …")."""
+    out = []
+    for line in str((gate or {}).get("summary") or "").splitlines():
+        line = line.strip().removeprefix("- ")
+        if line.startswith("A human must review: "):
+            out.append(line.removeprefix("A human must review: ").rstrip("."))
+    return out
+
+
+def short(text: str, limit: int = 90) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def stalled_why(task: Task) -> tuple[str, str]:
+    """A task at the fix limit (7.7): what waits, naming what wasn't settled, and the
+    details with what a person can do."""
+    stuck: list[str] = task.data.get("stuck_on") or []
+    first = stuck[0].split(": ", 1)[0].strip("`") if stuck else ""
+    what = (f"{task.key} reached the fix limit: the reviewer and the coder disagree on "
+            f"`{first}`" + (f" and {len(stuck) - 1} more" if len(stuck) > 1 else "")
+            if stuck else f"{task.key} reached the fix limit: review it")  # fmt: skip
+    detail = "\n".join(f"- {s}" for s in stuck)
+    detail += ("\n\n" if detail else "") + (
+        "Approve it as it is on the task screen (your approval stands in for the code "
+        "reviewer's), fix the branch yourself, or press **Retry** for more rounds."
+    )
+    return what, detail
 
 
 def needs_people(gate: dict[str, object] | None) -> bool:

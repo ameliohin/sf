@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import logging
@@ -44,7 +45,7 @@ from pydantic import ValidationError
 
 from sf.accounts import Session, SessionStore, TeamStore, User, UserStore
 from sf.agents.ledger import Ledger, spending_report
-from sf.agents.runs import CheckStore, Run, RunStore, transcript_file
+from sf.agents.runs import Run, RunStore, transcript_file
 from sf.agents.transcript import read as read_transcript
 from sf.agents.transcript import redact
 from sf.backup import BackupLog
@@ -81,6 +82,7 @@ from sf.metrics import product_report
 from sf.models.config import AgentRole, Backend
 from sf.models.plan import TaskPlan
 from sf.models.spec import Spec, SpecParseError, parse_spec
+from sf.orchestrator import steps as stepping
 from sf.orchestrator import waiting
 from sf.orchestrator.feature import (
     PLANNING,
@@ -95,6 +97,7 @@ from sf.orchestrator.notes import NoteStore
 from sf.orchestrator.notify import NotificationStore
 from sf.orchestrator.policy import base_hash, open_policy_pull
 from sf.orchestrator.pulls import Pull, PullStore
+from sf.orchestrator.steps import Step, Steps
 from sf.orchestrator.tasks import BUSY, TaskState, TaskStore
 from sf.passkeys import PasskeyError, Passkeys, PasskeyStore, parse_credential
 from sf.pipelines.delivery.verifier import VerificationStore, followups
@@ -126,6 +129,7 @@ from sf.web.security import (
     safe_next,
     security_headers,
 )
+from sf.web.timeline import spent, task_timeline
 
 log = logging.getLogger(__name__)
 
@@ -245,6 +249,8 @@ class TaskLine(NamedTuple):
     title: str
     state: str
     """A task state, or `planned`: in a plan that is still being reviewed."""
+    step: Step | None = None
+    task: Any = None  # the task, once delivery has it
 
     @property
     def label(self) -> str:
@@ -267,15 +273,44 @@ BOARD_LEGEND = [
 PLAN_STATES = frozenset({S.PLAN_REVIEW, S.PLAN_APPROVAL})
 
 
-def task_lines(tasks: list[Any], plan: TaskPlan | None = None) -> list[TaskLine]:
-    """A feature's tasks for its board tile, in key order: the ones delivery knows, in
-    their state, and the new ones of a plan still in review as `planned`. Cancelled tasks
-    are left out."""
-    lines = {t.key: TaskLine(t.key, t.title, line_state(t)) for t in tasks
-             if t.state != TaskState.CANCELLED}  # fmt: skip
-    for p in plan.active_tasks if plan else []:
-        lines.setdefault(p.key, TaskLine(p.key, p.title, "planned"))
-    return sorted(lines.values(), key=lambda t: int(t.key.removeprefix("T")))
+def task_lines(
+    tasks: list[Any], plan: TaskPlan | None = None, steps: Steps | None = None
+) -> list[TaskLine]:
+    """A feature's tasks for its board tile and its page, in key order: the ones delivery
+    knows, in their state, and the plan's others as `planned` (a plan in review, or one
+    just approved whose tasks aren't created yet), so the list keeps its rows when they
+    are. Cancelled tasks are left out."""
+    known = {t.key for t in tasks}
+    lines = [TaskLine(t.key, t.title, line_state(t), steps.task(t) if steps else None, t)
+             for t in tasks if t.state != TaskState.CANCELLED]  # fmt: skip
+    lines += [TaskLine(p.key, p.title, "planned") for p in (plan.active_tasks if plan else [])
+              if p.key not in known]  # fmt: skip
+    return sorted(lines, key=lambda t: int(t.key.removeprefix("T")))
+
+
+STEP_ORDER = {"you": 0, "stuck": 1, "interrupted": 2, "running": 3, "queued": 4, "waiting": 5}
+
+
+def tile_step(feature_step: Step | None, lines: list[TaskLine]) -> Step | None:
+    """One line for a board tile: the feature's own step, else its most pressing task's."""
+    if feature_step is not None:
+        return feature_step
+    found = [(t.key, t.step) for t in lines if t.step is not None]
+    if not found:
+        return None
+    key, step = min(found, key=lambda f: STEP_ORDER.get(f[1].kind, 9))
+    return dataclasses.replace(step, text=f"{key}: {step.text}")
+
+
+def shows_plan(feature: Feature, tasks: list[Any]) -> bool:
+    """Whether a feature's task list takes rows from its plan draft: in plan review, or
+    approved before its tasks are created (the second between the merge and the tasks)."""
+    revision = (feature.data.get("plan_approved") or {}).get("revision")
+    applied = not tasks or (revision and all(t.plan_revision < revision for t in tasks))
+    return bool((feature.data.get("plan_draft") or {}).get("id")) and bool(
+        feature.state in PLAN_STATES or feature.blocked_from in PLAN_STATES
+        or (feature.state == S.IN_DELIVERY and applied)
+    )  # fmt: skip
 
 
 def line_state(task: Any) -> str:
@@ -286,9 +321,15 @@ def line_state(task: Any) -> str:
     return task.state.value
 
 
-def when(dt: datetime | None) -> Markup:
+def when(dt: datetime | str | None) -> Markup:
     """A time for a page: UTC, marked, in a `<time>` the browser shows in the viewer's own
-    time zone (static/time.js). Without the script, it reads as UTC."""
+    time zone (static/time.js). Without the script, it reads as UTC. Takes ISO text too
+    (times kept in a row's JSON)."""
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt)
+        except ValueError:
+            return Markup("")
     if dt is None:
         return Markup("")
     utc = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).astimezone(UTC)
@@ -309,6 +350,14 @@ def static_url(path: str) -> str:
     changes instead of using a stale cached copy. Re-hashed when the file changes."""
     file = HERE / "static" / path
     return f"/static/{path}?v={_digest(file, file.stat().st_mtime_ns)}"
+
+
+def assets_version() -> str:
+    """One hash over every static file: an open page whose version differs after an
+    in-place reload is from an older release, and reloads in full (`release.js`)."""
+    files = sorted(f for f in (HERE / "static").rglob("*") if f.is_file())
+    joined = "".join(_digest(f, f.stat().st_mtime_ns) for f in files)
+    return hashlib.sha256(joined.encode()).hexdigest()[:10]
 
 
 @functools.cache
@@ -451,7 +500,6 @@ def create_app(
     merges, backups, ledger = MergeLog(pool), BackupLog(pool), Ledger(pool)
     verifications = VerificationStore(pool)
     runs = RunStore(pool)
-    checks = CheckStore(pool)
     critiques = CritiqueStore(pool)
     telegram = TelegramStore(pool)
     roadmaps = RoadmapStore(pool)
@@ -469,6 +517,7 @@ def create_app(
     templates.env.filters["anchor_id"] = slug
     templates.env.globals["task_retryable"] = task_retryable
     templates.env.globals["static"] = static_url
+    templates.env.globals["assets_version"] = assets_version
     templates.env.globals["splittable"] = splittable
     templates.env.globals["planning_states"] = PLANNING
     templates.env.globals["action_labels"] = ACTION_LABELS
@@ -795,6 +844,37 @@ def create_app(
         await notifications.mark_read(session.user.username)
         return RedirectResponse("/notifications", status_code=303)
 
+    async def shown_plan(feature: Feature, own: list[Any]) -> TaskPlan | None:
+        """The plan draft a feature's task list takes rows from, if it shows one."""
+        if not shows_plan(feature, own):
+            return None
+        return _parse_plan_or_none(
+            (await plan_drafts.get(feature.data["plan_draft"]["id"])).markdown
+        )
+
+    @app.get("/activity", response_class=HTMLResponse)
+    async def activity_page(request: Request) -> Response:
+        """What the factory is doing now (7.8): each worker's job, the queue, the agents
+        and sandbox commands running, and the jobs that failed lately."""
+        session = await require(request)
+        snap = await stepping.snapshot(pool)
+        shown = await features.recent()
+        steps = Steps(snap, shown, await tasks.in_states(None, set(TaskState)))
+        quiet = [j for j in snap.jobs if j.kind in stepping.QUIET]
+        lines = [stepping.describe(steps, j) for j in snap.jobs if j.kind not in stepping.QUIET]
+        context = {
+            "workers": live.current.factory.workers if live else None,
+            "running": [ln for ln in lines if ln.job.status == "running"],
+            "queued": [ln for ln in lines if ln.job.status == "queued"],
+            "quiet": len(quiet),
+            "agents": snap.runs,
+            "checks": snap.checks,
+            "failures": [(f, stepping.failure_line(steps, f))
+                         for f in await stepping.failures(pool)],
+            "now": snap.now,
+        }  # fmt: skip
+        return await page_for(request, session, "activity.html", context)
+
     @app.get("/board", response_class=HTMLResponse)
     async def board_page(request: Request) -> Response:
         session = await require(request)
@@ -804,21 +884,23 @@ def create_app(
         by_feature: dict[tuple[str, int], list[Any]] = {}
         for t in await tasks.in_states(repo, set(TaskState)):
             by_feature.setdefault((t.repo, t.feature), []).append(t)
+        steps = Steps(await stepping.snapshot(pool), shown,
+                      [t for ts in by_feature.values() for t in ts])  # fmt: skip
         lines: dict[tuple[str, int], list[TaskLine]] = {}
+        tiles: dict[tuple[str, int], Step] = {}  # what each feature is doing now (7.1)
         for f in shown:
-            plan = None
-            draft = f.data.get("plan_draft") or {}
-            if draft.get("id") and (f.state in PLAN_STATES or f.blocked_from in PLAN_STATES):
-                plan = _parse_plan_or_none((await plan_drafts.get(draft["id"])).markdown)
-            if found := task_lines(by_feature.get((f.repo, f.number), []), plan):
+            own = by_feature.get((f.repo, f.number), [])
+            plan = await shown_plan(f, own)
+            if found := task_lines(own, plan, steps):
                 lines[(f.repo, f.number)] = found
+            if step := tile_step(steps.feature(f), found):
+                tiles[(f.repo, f.number)] = step
         waits = {}  # drafts that start by themselves, and what they wait for (§5.9)
         for f in shown:
             if f.state == S.DRAFT and f.starts_when_ready_by:
                 waits[(f.repo, f.number)] = [u.number for u in await waiting.unmet(features, f)]
-        checking = {(c.repo, c.feature) for c in await checks.all(repo)}  # sandbox commands
         context = {"columns": board(shown), "task_lines": lines, "legend": BOARD_LEGEND,
-                   "waits": waits, "checking": checking}  # fmt: skip
+                   "waits": waits, "tiles": tiles}  # fmt: skip
         return await page_for(request, session, "board.html", context)
 
     # ---- the roadmap (Phase 6) --------------------------------------------------------
@@ -843,6 +925,25 @@ def create_app(
             for n, f in found.items():
                 if f.state == S.DRAFT and f.starts_when_ready_by:
                     waits[n] = [u.number for u in await waiting.unmet(features, f)]
+            # Progress (7.9): each converted milestone's share delivered, and what each of
+            # its features is doing now.
+            progress = []
+            for milestone in roadmap.milestones:
+                mine = [found[f.feature] for f in milestone.features
+                        if f.feature is not None and f.feature in found]  # fmt: skip
+                progress.append({
+                    "total": len(mine),
+                    "delivered": sum(waiting.delivered(f) for f in mine),
+                    "done": sum(f.state == S.DONE for f in mine),
+                    "cancelled": sum(f.state == S.CANCELLED for f in mine),
+                })  # fmt: skip
+            own = [t for t in await tasks.in_states(repo, set(TaskState)) if t.feature in found]
+            steps = Steps(await stepping.snapshot(pool), list(found.values()), own)
+            nows = {}
+            for n, f in found.items():
+                lines = task_lines([t for t in own if t.feature == n], None, steps)
+                if step := tile_step(steps.feature(f), lines):
+                    nows[n] = step
             messages = await roadmaps.messages(repo)
             previews = {}
             for msg in messages:
@@ -855,6 +956,7 @@ def create_app(
                                                   if m.id in answered)  # fmt: skip
             context |= {"version": version, "roadmap": roadmap, "refs": roadmap.refs(),
                         "found": found, "waits": waits, "messages": messages,
+                        "progress": progress, "nows": nows,
                         "previews": previews,
                         "waiting": unanswered, "next": roadmap.next_to_convert(),
                         "history": await roadmaps.history(repo, limit=10),
@@ -1019,6 +1121,8 @@ def create_app(
         allowed = await may_act(session.user, feature)
         verification = await verifications.latest(feature.repo, feature.number)
         feature_tasks = await tasks.for_feature(feature.repo, feature.number)
+        steps = Steps(await stepping.snapshot(pool), [feature], feature_tasks)
+        plan = await shown_plan(feature, feature_tasks)
         needed = await features.by_numbers(feature.needs)
         unmet = await waiting.unmet(features, feature)
         context = {
@@ -1045,7 +1149,8 @@ def create_app(
             # The coder's spec problems: Change the spec opens with them as its reason.
             "spec_problems": spec_problems(feature_tasks),
             "runs": await runs.for_feature(feature.repo, feature.number),
-            "checks": await checks.for_feature(feature.repo, feature.number),
+            "step": steps.feature(feature),
+            "rows": task_lines(feature_tasks, plan, steps),
         }
         return await page_for(request, session, "feature.html", context)
 
@@ -1491,9 +1596,15 @@ def create_app(
             "pending": request.query_params.get("queued"),
             "in_flight": [t for t in await tasks.for_feature(feature.repo, number)
                           if t.state in BUSY],
-            "runs": await runs.for_feature(feature.repo, feature.number, task=key),
-            "checks": await checks.for_feature(feature.repo, feature.number, task=key),
+            "step": Steps(await stepping.snapshot(pool), [feature], [task]).task(task),
         }  # fmt: skip
+        context["timeline"] = task_timeline(
+            await runs.for_feature(feature.repo, feature.number, task=key),
+            [n for n in await notes.for_feature(feature.repo, feature.number)
+             if n.task_key == key],
+            context.get("approvals") or [],
+        )  # fmt: skip
+        context["timeline_cost"] = spent(context["timeline"])
         return await page_for(request, session, "task.html", context)
 
     # ---- agent runs and their transcripts (5.3) --------------------------------------

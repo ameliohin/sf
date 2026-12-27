@@ -16,6 +16,7 @@ from sf.models.config import Backend
 from sf.models.plan import TaskPlan
 from sf.models.spec import parse_spec
 from sf.orchestrator.delivery import DeliveryFlow
+from sf.orchestrator.tasks import TaskState as T
 from sf.orchestrator.tasks import TaskStore
 from sf.pipelines.delivery.coder import Coder, CoderOutput
 from sf.pipelines.delivery.reviewer import Reviewer, ReviewOutput
@@ -31,6 +32,7 @@ from sf.supersede import (
     marker_refs,
     merge,
     planned,
+    withdraw,
 )
 from sf.workspace import RepoMirror, Workspace
 from tests.test_delivery import (
@@ -150,19 +152,20 @@ class Superseding:
 
     name = Backend.CLAUDE
 
-    def __init__(self, *runs: tuple[dict[str, str], list[Supersession]]) -> None:
+    def __init__(self, *runs: tuple[Any, ...]) -> None:
         self.runs = list(runs)
         self.requests: list[AgentRequest] = []
 
     async def run(self, request: AgentRequest) -> AgentResult:
         self.requests.append(request)
-        edits, sups = self.runs.pop(0)
+        edits, sups, *rest = self.runs.pop(0)
+        withdrawn: list[str] = rest[0] if rest else []
         for path, text in edits.items():
             (request.workdir / path).parent.mkdir(parents=True, exist_ok=True)
             (request.workdir / path).write_text(text)
         return AgentResult(backend=self.name, changed_files=[], usage=Usage(cost_usd=0.1),
                            output=CoderOutput(status="done", summary="s", commit_message="m",
-                                              supersedes=sups))  # fmt: skip
+                                              supersedes=sups, withdrawn=withdrawn))  # fmt: skip
 
 
 class HeadMirror:
@@ -206,6 +209,55 @@ async def test_the_coder_updates_an_earlier_features_test_instead_of_stopping(re
     prompt = agent.requests[0].prompt
     assert "A newer feature wins over older ones" in prompt
     assert "An earlier feature's criterion is never a reason to stop" in prompt
+
+
+def test_a_withdrawn_supersession_is_dropped_and_recorded_ones_still_cover_files() -> None:
+    old = [{"earlier": "F-2/AC-3", "by": "F-3/AC-1", "files": ["a.py"]},
+           {"earlier": "F-1/AC-5", "by": "F-3/AC-1", "files": ["a.py"]}]  # fmt: skip
+    kept, removed = withdraw(old, ["f-1/ac-5 "])
+    assert kept == old[:1] and removed == old[1:]
+    # A fix round touches a.py again without reporting it twice: the recorded one covers it.
+    recorded = [Supersession.model_validate(old[0])]
+    accepted, problems = check_reported([], feature=3, acs={"AC-1"}, outside=["a.py"],
+                                        before={"a.py": "# covers: F-2/AC-3\n"},
+                                        recorded=recorded)  # fmt: skip
+    assert accepted == [] and problems == []
+
+
+async def test_the_coder_withdraws_a_supersession_review_found_not_real(repo: Path) -> None:
+    """A fix round (7.4): the coder sees what is recorded, withdraws one, and must put back
+    a file only that one allowed it to change."""
+    (repo / OLD_TEST).parent.mkdir(parents=True, exist_ok=True)
+    original = "# covers: F-2/AC-3\ndef test_old():\n    assert True\n"
+    (repo / OLD_TEST).write_text(original)
+    git = ["-c", "user.email=t@t", "-c", "user.name=t"]
+    for cmd in (["init", "-q"], ["add", "-A"], [*git, "commit", "-qm", "main"],
+                ["update-ref", "refs/remotes/origin/main", "HEAD"]):  # fmt: skip
+        subprocess.run(["git", *cmd], cwd=repo, check=True)
+    # The task's branch: its first round changed the earlier test and reported it.
+    (repo / OLD_TEST).write_text("# covers: F-2/AC-3, F-3/AC-1\ndef test_old():\n    assert 1\n")
+    for cmd in (["add", "-A"], [*git, "commit", "-qm", "round 1"]):
+        subprocess.run(["git", *cmd], cwd=repo, check=True)
+    recorded = [Supersession(earlier="F-2/AC-3", by="F-3/AC-1", why="x", files=[OLD_TEST])]
+    agent = Superseding(
+        ({CORE: "x = 2\n"}, [], ["F-9/AC-9"]),  # not recorded
+        ({CORE: "x = 3\n"}, [], ["F-2/AC-3"]),  # withdrawn, the test still changed
+        ({OLD_TEST: original}, [], ["F-2/AC-3"]),  # restored
+    )
+    coder = Coder(agent, cast(dict[str, RepoMirror], {REPO: HeadMirror(repo)}), ScriptedTests(0))
+    result = await coder.run(REPO, feature=3, task=task("T1", "packages/notes-core"),
+                             spec_path="s.md", spec_text=spec(), feedback="Not real.",
+                             recorded=recorded)  # fmt: skip
+    assert result.status == "done" and result.attempts == 3, result.problems
+    assert result.problems[0].startswith("withdrawn: F-9/AC-9 isn't recorded")
+    assert (
+        f"`{OLD_TEST}` is outside the task's allowed paths and only the withdrawn"
+        in (result.problems[1])
+    )
+    assert result.withdrawn == ["F-2/AC-3"] and result.supersedes == []
+    prompt = agent.requests[0].prompt
+    assert f"- F-2/AC-3 by F-3/AC-1: x (`{OLD_TEST}`)" in prompt
+    assert "list its earlier criterion under `withdrawn`" in prompt
 
 
 # ---- the flow and the screens -----------------------------------------------------------
@@ -254,6 +306,25 @@ async def test_a_supersession_is_flagged_on_the_pr_the_feature_and_to_the_review
         assert 'href="/features/3/tasks/T1" class="id">T1</a>' in feature
         page = (await client.get("/features/3/tasks/T1")).text
         assert "Supersedes earlier criteria" in page and f"<code>{OLD_TEST}</code>" in page
+
+    # A fix round withdraws it (7.4): gone from the record and the reviewer, kept as history.
+    t1 = await TaskStore(pool).get(REPO, 3, "T1")
+    assert t1
+    await TaskStore(pool).move(t1, T.IN_PROGRESS, data={"feedback": "F-2/AC-3 isn't real."})
+    coder.results.append(done().model_copy(update={"withdrawn": ["F-2/AC-3"]}))
+    await delivery.queue.enqueue("task.code", {"repo": REPO, "feature": 3, "key": "T1"},
+                                 key="task.code:again")  # fmt: skip
+    await run_delivery(delivery, pool, "task.code")
+    assert [r.earlier for r in coder.calls[-1]["recorded"]] == ["F-2/AC-3"]
+    t1 = await TaskStore(pool).get(REPO, 3, "T1")
+    assert t1 and t1.data["supersedes"] == []
+    [gone] = t1.data["withdrawn_supersedes"]
+    assert gone["earlier"] == "F-2/AC-3" and gone["at"]
+    assert any("no longer supersedes **F-2/AC-3**" in n.body for n in await notes_of(pool, "T1"))
+    async with ui(pool, [REPO]) as client:
+        await as_user(pool, client, "reviewer3", admin=True)
+        page = (await client.get("/features/3/tasks/T1")).text
+        assert "<s><strong>F-2/AC-3</strong> by F-3/AC-1</s>" in page and ">withdrawn " in page
 
 
 # ---- the impact: contained ones are flagged, breaking ones need a person ----------------

@@ -10,10 +10,11 @@
   {% if live %}<script src="{{ static('live.js') }}" defer></script>{% endif %}
   <script src="{{ static('passkey.js') }}" defer></script>
   <script src="{{ static('time.js') }}" defer></script>
+  <script src="{{ static('release.js') }}" defer></script>
   {% block head %}{% endblock %}
 </head>
 <body{% if live %} data-live="/events"{% endif %}{% if csrf_token %} hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'{% endif %}{% if session %} hx-boost="true"{% endif %}>
-  <div id="page">
+  <div id="page"{% if assets_version is defined %} data-assets="{{ assets_version() }}"{% endif %}>
   <header class="top">
     <a class="brand" href="/">Software Factory</a>
     {% if session %}
@@ -22,6 +23,7 @@
       <a href="/roadmap"{% if nav.startswith("/roadmap") %} aria-current="page"{% endif %}>Roadmap</a>
       <a href="/board"{% if nav == "/board" %} aria-current="page"{% endif %}>Board</a>
       <a href="/features"{% if nav.startswith("/features") %} aria-current="page"{% endif %}>Features</a>
+      {% if assets_version is defined %}<a href="/activity"{% if nav.startswith("/activity") %} aria-current="page"{% endif %}>Activity</a>{% endif %}
       <a href="/pulls"{% if nav.startswith("/pulls") %} aria-current="page"{% endif %} title="Pull requests">PRs</a>
       <a href="/metrics"{% if nav.startswith("/metrics") %} aria-current="page"{% endif %}>Metrics</a>
       <a href="/spending"{% if nav.startswith("/spending") %} aria-current="page"{% endif %}>Spending</a>

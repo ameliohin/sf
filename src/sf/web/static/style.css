@@ -422,8 +422,22 @@ details.runs[open] > summary::after { content: " ▾"; }
 details.runs table { margin-top: 10px; }
 .tag.run-ok { color: var(--muted); }
 .tag.run-live { color: var(--accent); border-color: var(--accent); }
-.checks-list { list-style: none; padding: 0; margin: 0 0 .5rem; }
-.checks-list li { margin: .25rem 0; overflow-wrap: anywhere; }
+/* What a feature or task is doing now (7.1). */
+.step { margin: 12px 0; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--sc, var(--border)); border-radius: 6px; overflow-wrap: anywhere; }
+.step-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--sc, var(--muted)); vertical-align: middle; }
+.step-running .step-dot { animation: step-pulse 1.6s ease-in-out infinite; }
+@keyframes step-pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .step-running .step-dot { animation: none; } }
+.step-running { --sc: var(--accent); }
+.step-queued, .step-waiting { --sc: var(--muted); }
+.step-interrupted, .step-stuck { --sc: var(--error); }
+.step-you { --sc: var(--task-stuck); }
+.step-inline { overflow-wrap: anywhere; }
+.tile-step { display: block; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.tile-step.step-you, .tile-step.step-stuck, .tile-step.step-interrupted { color: var(--sc); font-weight: 600; }
+.task-line.task-no-progress { outline: 1px dashed var(--error); }
+tr.row-stuck td { background: color-mix(in srgb, var(--error) 8%, transparent); }
+.state-planned { color: var(--muted); border-style: dashed; }
 .num { text-align: right; white-space: nowrap; }
 ol.run-steps { list-style: none; padding: 0; margin: 0; }
 ol.run-steps > li { border-left: 3px solid var(--border); padding: 4px 0 4px 12px; margin: 0 0 6px; }
@@ -466,3 +480,21 @@ textarea.code { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace
 .proposal h3 { margin-top: 0; font-size: 15px; }
 .proposal h4 { margin: 12px 0 4px; }
 .roadmap-history { margin-top: 24px; }
+
+/* A task's timeline (7.5). */
+.timeline-list { list-style: none; margin: 0; padding: 0 0 0 4px; border-left: 2px solid var(--border); }
+.tl { display: grid; grid-template-columns: 9.5em 1fr; gap: 10px; padding: 6px 0 6px 12px; position: relative; }
+.tl::before { content: ""; position: absolute; left: -6px; top: 12px; width: 10px; height: 10px; border-radius: 50%; background: var(--surface, #fff); border: 2px solid var(--tc, var(--border)); }
+.tl-body .prose p { margin: 0; }
+.tl-body { overflow-wrap: anywhere; }
+.tl-agent { --tc: var(--accent); }
+.tl-agent.tl-failed, .tl-decision.tl-request_changes, .tl-note.tl-warning { --tc: var(--error); }
+.tl-decision.tl-approve, .tl-note.tl-success { --tc: #2e7d32; }
+.tl-note.tl-question { --tc: var(--task-stuck); }
+@media (max-width: 640px) { .tl { grid-template-columns: 1fr; gap: 2px; } }
+ul.plain { list-style: none; padding: 0; } ul.plain li { margin: 4px 0; overflow-wrap: anywhere; }
+
+/* Roadmap progress (7.9). */
+.milestone-progress { display: flex; align-items: center; gap: 10px; margin: 6px 0 10px; }
+.milestone-progress .bar { flex: 0 0 180px; height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.milestone-progress .bar span { display: block; height: 100%; background: var(--accent); }

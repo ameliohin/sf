@@ -20,6 +20,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -29,7 +30,7 @@ from psycopg.types.json import Jsonb
 from sf.db import Pool
 from sf.gate.evaluator import AGENT, Verdict
 from sf.gate.keeper import AgentReview, Gatekeeper
-from sf.gate.store import Item, SnapshotStore, ThreadStore
+from sf.gate.store import Item, SnapshotStore, Thread, ThreadStore
 from sf.github.errors import GitHubError
 from sf.github.repo import FileChange, Repo
 from sf.jobs.queue import Job, JobQueue, JobStatus
@@ -47,11 +48,17 @@ from sf.orchestrator.tasks import (
 )
 from sf.pipelines.delivery.coder import Coder, CodeResult
 from sf.pipelines.delivery.deploys import DeployTracker, EnvDeploy, ts
-from sf.pipelines.delivery.reviewer import Reviewer, render_feedback, render_review
+from sf.pipelines.delivery.reviewer import (
+    OpenFinding,
+    Reviewer,
+    ReviewResult,
+    render_feedback,
+    render_review,
+)
 from sf.pipelines.planning.plan_md import parse_plan
 from sf.repo.graph import shown
 from sf.repo.paths import overlap
-from sf.supersede import Supersession, breaking, gate_reasons, merge
+from sf.supersede import Supersession, breaking, gate_reasons, merge, withdraw
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +113,16 @@ class TaskRunStore:
     async def for_job(self, job_id: int) -> dict[str, Any] | None:
         async with self.pool.connection() as conn:
             cur = await conn.execute("SELECT * FROM task_runs WHERE job_id = %s", (job_id,))
+            return await cur.fetchone()
+
+    async def latest(self, task: Task) -> dict[str, Any] | None:
+        """The task's last coder run that committed."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM task_runs WHERE repo = %s AND feature = %s AND key = %s"
+                " AND commit_sha IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (task.repo, task.feature, task.key),
+            )
             return await cur.fetchone()
 
 
@@ -324,12 +341,14 @@ class DeliveryFlow:
                 task.repo, feature=task.feature, task=planned, spec_path=spec_path,
                 spec_text=spec[0] if spec else "", ref=ref,
                 feedback=task.data.get("feedback"),
+                recorded=[Supersession.model_validate(s)
+                          for s in task.data.get("supersedes") or []],
             )  # fmt: skip
             task = await self.tasks.update(task, cost_usd=result.cost_usd)
             await self.features.add_cost(feature, result.cost_usd)
             if result.status == "done":
-                if result.supersedes:
-                    task = await self._superseded(task, result)
+                if result.supersedes or result.withdrawn:
+                    task = await self._superseded(task, result, job.id)
                 files: dict[str, FileChange | None] = dict(result.files)
                 message = (
                     f"{result.commit_message}\n\n{result.summary}\n\n"
@@ -403,12 +422,91 @@ class DeliveryFlow:
             )  # fmt: skip
         return {"state": task.state.value, "pr": pr["number"], "commit": commit}
 
-    async def _superseded(self, task: Task, result: CodeResult) -> Task:
-        """Record the earlier criteria the change supersedes, and say so on the feature."""
+    async def _stuck_findings(self, task: Task) -> list[str]:
+        """The reviewer's blocking findings still open, each with how many fixes it has
+        survived: what a person looks at when a task reaches the round limit."""
+        if self.threads is None:
+            return []
+        lines = []
+        for t in await self.threads.open_threads(self.item(task)):
+            if t.root.author is not None or not t.root.body.startswith("**blocking**"):
+                continue
+            fixes = len(
+                {
+                    c.subject
+                    for c in t.replies  # commits it survived
+                    if c.author is None and c.body.startswith("Still open")
+                }
+            )
+            body = " ".join(t.root.body.removeprefix("**blocking**:").split())
+            short = body if len(body) <= 160 else body[:157] + "…"
+            when = t.root.created_at.strftime("%Y-%m-%d %H:%M UTC")
+            lines.append(f"`{t.root.anchor or 'the change'}`: {short} (raised {when}"
+                         + (f", still open after {fixes} fix{'es' if fixes != 1 else ''})"
+                            if fixes else ")"))  # fmt: skip
+        return lines
+
+    async def _post_findings(
+        self, item: Item, sha: str, result: ReviewResult, earlier: list[Thread]
+    ) -> None:
+        """The review on the task screen (7.3): an earlier finding fixed by this commit
+        is resolved with a reply, one still open gets a reply in its thread, and only new
+        findings start threads. A new finding at the line of an open one of the reviewer's
+        goes into that thread too, so it never comes back as a near-copy."""
+        assert self.threads is not None
+        short = sha[:7]
+        statuses = {p.id: p for p in result.previous}
+        for t in earlier:
+            status = statuses.get(t.root.id)
+            if status is None:
+                continue
+            note = f": {status.note.strip()}" if status.note.strip() else "."
+            if status.status == "fixed":
+                await self.threads.comment(item, f"Fixed in `{short}`{note}", subject=sha,
+                                           author=None, parent=t.root.id)  # fmt: skip
+                await self.threads.set_resolved(item, t.root.id, by="code reviewer")
+            else:
+                await self.threads.comment(item, f"Still open on `{short}`{note}",
+                                           subject=sha, author=None, parent=t.root.id)  # fmt: skip
+        still = {
+            t.root.anchor: t
+            for t in earlier
+            if statuses.get(t.root.id) is None or statuses[t.root.id].status == "open"
+        }
+        ours = [t.root for t in await self.threads.threads(item) if t.root.author is None]
+        known = {(c.subject, c.anchor, c.body) for c in ours}
+        for f in result.findings:
+            anchor = f"{f.path}:{f.line}" if f.path else ""
+            body = f"**{f.severity}**: {f.body.strip()}"
+            if (sha, anchor, body) in known:
+                continue
+            if anchor and anchor in still:
+                await self.threads.comment(item, f"Still open on `{short}`: {f.body.strip()}",
+                                           subject=sha, author=None,
+                                           parent=still[anchor].root.id)  # fmt: skip
+                continue
+            await self.threads.comment(item, body, subject=sha, author=None, anchor=anchor)
+
+    async def _superseded(self, task: Task, result: CodeResult, job_id: int) -> Task:
+        """Record the earlier criteria the change supersedes, drop the ones the coder
+        withdrew (7.4), and say so on the feature."""
         known = {(s["earlier"], s["by"]) for s in task.data.get("supersedes") or []}
+        kept, removed = withdraw(task.data.get("supersedes") or [], result.withdrawn)
+        at = datetime.now(UTC).isoformat()
         task = await self.tasks.update(task, data={
-            "supersedes": merge(task.data.get("supersedes") or [], result.supersedes)
+            "supersedes": merge(kept, result.supersedes),
+            "withdrawn_supersedes": [*(task.data.get("withdrawn_supersedes") or []),
+                                     *({**s, "at": at, "job": job_id} for s in removed)],
         })  # fmt: skip
+        if removed:
+            await self.notes.post(
+                task.repo, task.feature,
+                f"{task.key} no longer supersedes "
+                + ", ".join(f"**{s['earlier']}**" for s in removed)
+                + ": the coder withdrew it after review and restored the earlier test.",
+                kind="info", task_key=task.key,
+                marker=f"supersede-withdrawn:{task.repo}:{task.ref}:{job_id}",
+            )  # fmt: skip
         new = [s for s in result.supersedes if (s.earlier, s.by) not in known]
         if new:
             lines = "\n".join(
@@ -703,6 +801,12 @@ class DeliveryFlow:
                 "screen (your approval stands in for the code reviewer's), or press **Retry** "
                 f"on {task.ref} for {limit} more rounds."
             )
+            if stuck := await self._stuck_findings(task):
+                stop += "\n\nWhat the coder and the reviewer didn't settle:\n" + "\n".join(
+                    f"- {line}" for line in stuck
+                )
+                # For the inbox and the step line: why it needs a person (7.7).
+                task = await self.tasks.update(task, data={"stuck_on": stuck})
             await self.notes.post(
                 task.repo, task.feature, stop, kind="question", task_key=task.key,
                 details=("Open feedback", feedback),
@@ -767,34 +871,35 @@ class DeliveryFlow:
             name=REVIEW_CHECK, sha=sha, conclusion=None, title="Reviewing",
             summary="The reviewer agent is reviewing this commit.",
         )  # fmt: skip
+        item = self.item(task)
+        # The reviewer's own open findings from earlier commits (7.3): it says which are
+        # fixed, so they stay one thread each instead of coming back as near-copies.
+        found = await self.threads.open_threads(item) if self.threads else []
+        earlier = [t for t in found if t.root.author is None and t.root.subject != sha]
+        last = await self.runs.latest(task) if earlier else None
         result = await self.reviewer.review(
             task.repo, feature=task.feature, task=planned, spec_path=spec_path,
             spec_text=spec[0] if spec else "", branch=pr["head"]["ref"], head_sha=sha,
             files=await repo.pull_files(pr["number"]),
             supersedes=[Supersession.model_validate(s)
                         for s in task.data.get("supersedes") or []],
+            previous=[OpenFinding(id=t.root.id, anchor=t.root.anchor, body=t.root.body,
+                                  blocking=t.root.body.startswith("**blocking**"))
+                      for t in earlier],
+            answer=(last or {}).get("summary") or "",
         )  # fmt: skip
         if result is None:
             return {"ignored": "the branch moved on during the review"}
         await self.features.add_cost(feature, result.cost_usd)
-        item = self.item(task)
         if self.threads is not None:
-            # The findings, on their lines in the task screen (once per commit).
-            ours = [t.root for t in await self.threads.threads(item) if t.root.author is None]
-            known = {(c.subject, c.anchor, c.body) for c in ours}
-            for f in result.findings:
-                anchor = f"{f.path}:{f.line}" if f.path else ""
-                body = f"**{f.severity}**: {f.body.strip()}"
-                if (sha, anchor, body) not in known:
-                    await self.threads.comment(item, body, subject=sha, author=None,
-                                               anchor=anchor)  # fmt: skip
+            await self._post_findings(item, sha, result, earlier)
         if self.gatekeeper is not None:
             await self.gatekeeper.approvals.record(
                 item, subject=sha, username=AGENT,
                 verdict="approve" if result.verdict == "approve" else "request_changes",
                 body=render_review(result, marker=""),
             )  # fmt: skip
-        blocking = len(result.blocking)
+        blocking = len(result.blocking) + len(result.still_open)
         await repo.report_check_run(
             name=REVIEW_CHECK, sha=sha,
             conclusion="success" if result.verdict == "approve" else "failure",
@@ -803,7 +908,8 @@ class DeliveryFlow:
             summary=result.summary + "".join(
                 f"\n- **{f.severity}** `{f.path}:{f.line}`: {f.body.strip()}"
                 for f in result.findings
-            ),
+            ) + "".join(f"\n- still open from an earlier round: `{o.anchor}`"
+                        for o in result.still_open),
         )  # fmt: skip
         await self.tasks.update(
             task, cost_usd=result.cost_usd,
@@ -997,7 +1103,8 @@ class DeliveryFlow:
             # More rounds: the open feedback on the head commit counts as new again.
             pending = task.data.get("pending_feedback")
             task = await self.tasks.update(
-                task, data={"stalled": False, "rounds": 0, "pending_feedback": None}
+                task,
+                data={"stalled": False, "rounds": 0, "pending_feedback": None, "stuck_on": None},
             )
             if pending:
                 repo = self.repos(task.repo)

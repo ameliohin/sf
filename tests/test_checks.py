@@ -64,16 +64,17 @@ async def test_running_commands_are_shown_on_the_pages(pool: Pool) -> None:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
         await log_in(client)
-        assert "Running in the sandbox now" not in (await client.get("/features/1/tasks/T1")).text
+        assert "in the sandbox" not in (await client.get("/features/1/tasks/T1")).text
         async with store.running(Watch(store, REPO, 1, "T1", "checks"), "uv run ruff check x.py"):
             task = (await client.get("/features/1/tasks/T1")).text
-            assert "Running in the sandbox now" in task
-            assert "Lint and format check" in task and "uv run ruff check x.py" in task
+            line = "Lint and format check in the sandbox: <code>uv run ruff check x.py</code>"
+            assert line in task
+            assert 'class="step step-running"' in task
             feature = (await client.get("/features/1")).text
-            assert 'href="/features/1/tasks/T1">T1</a>' in feature
-            assert "uv run ruff check x.py" in feature
-            assert ">checking</span>" in (await client.get("/board")).text
-        assert ">checking</span>" not in (await client.get("/board")).text
+            assert "uv run ruff check x.py" in feature  # the task's row
+            board = (await client.get("/board")).text
+            assert "T1: Lint and format check in the sandbox" in board
+        assert "in the sandbox" not in (await client.get("/board")).text
         await store.running(Watch(store, REPO, 1, None, "verification"), "pytest a").__aenter__()
         assert await store.clear() == 1  # what a stop left behind
 

@@ -328,7 +328,7 @@ async def test_inbox_links_reviews_to_the_screens(pool: Pool) -> None:
     inbox = Inbox(FeatureStore(pool), TaskStore(pool), NoteStore(pool), users)
     [item] = await inbox.for_user(alexander)
     assert (item.kind, item.url, item.what) == ("review", "/features/3/tasks/T1",
-                                                "T1 waits for review")  # fmt: skip
+                                                "T1 waits for your review")  # fmt: skip
     assert item.detail == "Waiting for 1 of 2 approvals"
 
 

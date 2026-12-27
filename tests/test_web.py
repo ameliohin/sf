@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -316,3 +318,17 @@ def test_times_are_utc_for_the_browser_to_show_in_its_zone() -> None:
     assert when(at.replace(tzinfo=None)) == when(datetime(2026, 12, 27, 15, 10, 30, tzinfo=UTC))
     assert str(when(None)) == ""
     assert server_time(at).startswith("2026-12-27 ") and server_time(None) == ""
+
+
+def test_open_pages_know_the_release_they_came_from(tmp_path: Path, monkeypatch: Any) -> None:
+    """Every page carries one hash of the static files (7.6): `release.js` reloads a tab
+    in full once a swapped-in page has another one."""
+    from sf.web import app as web
+
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static" / "style.css").write_text("a {}")
+    monkeypatch.setattr(web, "HERE", tmp_path)
+    before = web.assets_version()
+    assert len(before) == 10 and web.assets_version() == before
+    (tmp_path / "static" / "style.css").write_text("a { color: red }")
+    assert web.assets_version() != before

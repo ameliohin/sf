@@ -1,0 +1,18 @@
+{# A task's timeline (7.5). Needs `timeline` (events, oldest first) and `timeline_cost`. #}
+{% if timeline %}
+<section class="card timeline" id="timeline" aria-labelledby="timeline-h">
+  <h2 id="timeline-h">Timeline <span class="muted small">{{ timeline|length }} events{% if timeline_cost %} · ${{ "%.2f"|format(timeline_cost) }} on agents{% endif %}</span></h2>
+  <ol class="timeline-list">
+    {% for e in timeline %}
+    <li class="tl tl-{{ e.kind }} tl-{{ e.state }}">
+      <span class="tl-when muted small">{{ e.at|when }}</span>
+      <div class="tl-body">
+        <div class="prose">{{ e.text|markdown }}</div>
+        {% if e.kind == "agent" %}<span class="muted small">{% if e.state == "running" %}<span class="tag run-live">running</span>{% else %}{% if e.duration_s is not none %}{{ duration(e.duration_s) }}{% endif %}{% if e.cost_usd is not none %} · ${{ "%.2f"|format(e.cost_usd) }}{% endif %}{% endif %}{% if e.url %} · <a href="{{ e.url }}">{{ "watch" if e.state == "running" else "transcript" }}</a>{% endif %}</span>{% endif %}
+        {% if e.details %}<details><summary class="small">{{ e.details_title or "Details" }}</summary><div class="prose small">{{ e.details|markdown }}</div></details>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+</section>
+{% endif %}

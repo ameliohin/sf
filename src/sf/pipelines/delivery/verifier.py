@@ -77,7 +77,10 @@ class VerifierOutput(BaseModel):
     acs: list[Judgement]
 
 
-ACStatus = Literal["passed", "failed", "judged", "unmet"]
+ACStatus = Literal["passed", "failed", "error", "judged", "unmet"]
+"""`error`: its tests couldn't run (the install failed, a usage error, no tests found, a
+timeout): that says nothing about the code, so no follow-ups are planned for it."""
+FAILED_EXIT = 1  # what test runners exit with when tests ran and some failed
 MET: frozenset[str] = frozenset({"passed", "judged"})
 
 
@@ -112,6 +115,11 @@ class Verification(BaseModel):
     @property
     def failing(self) -> list[ACReport]:
         return [a for a in self.report if not a.met]
+
+    @property
+    def unrunnable(self) -> list[ACReport]:
+        """The ACs whose tests couldn't run: the verification decided nothing about them."""
+        return [a for a in self.report if a.status == "error"]
 
     @property
     def failing_smoke(self) -> list[SmokeResult]:
@@ -224,13 +232,16 @@ class Verifier:
         try:
             command = load_repo_graph(ws.path).node_test_command(nodes)
         except GraphError as exc:
-            return ACReport(id=ac.id, title=ac.title, status="failed", tests=nodes,
+            return ACReport(id=ac.id, title=ac.title, status="error", tests=nodes,
                             output=f"the tests can't be run: {exc}")  # fmt: skip
         result = await run_command(self.sandbox, ws, command, timeout_s=self.test_timeout_s)
         ok = result.exit_code == 0
+        # Exit 1 is tests that ran and failed; anything else (pytest's 2-5, a failed
+        # install before them, a timeout) means they didn't run as tests at all.
+        status = "passed" if ok else "failed" if result.exit_code == FAILED_EXIT else "error"
         return ACReport(
-            id=ac.id, title=ac.title, status="passed" if ok else "failed", tests=nodes,
-            command=command, exit_code=result.exit_code, output="" if ok else result.output,
+            id=ac.id, title=ac.title, status=status, tests=nodes, command=command,
+            exit_code=result.exit_code, output="" if ok else result.output,
         )  # fmt: skip
 
     async def _judge(
@@ -271,8 +282,8 @@ class Verifier:
 
 def render_report(v: Verification) -> str:
     """The AC table, for the feature's conversation."""
-    label = {"passed": "✅ tests pass", "failed": "❌ tests fail", "judged": "✅ judged met",
-             "unmet": "❌ not met"}  # fmt: skip
+    label = {"passed": "✅ tests pass", "failed": "❌ tests fail", "error": "⚠️ tests couldn't run",
+             "judged": "✅ judged met", "unmet": "❌ not met"}  # fmt: skip
     rows = []
     for r in v.report:
         how = ", ".join(f"`{t}`" for t in r.tests) or (r.evidence or "—")
@@ -286,7 +297,7 @@ def render_report(v: Verification) -> str:
     head = f"Verified on `main` at `{v.sha[:12]}`: {verdict}"
     out = [head, "", "| AC | | Result | Tests or evidence |", "|---|---|---|---|", *rows]
     for r in v.failing:
-        if r.status == "failed" and r.output:
+        if r.status in ("failed", "error") and r.output:
             out += ["", f"{r.id}, `{shown(r.command)}`:", "", "```", r.output.strip(), "```"]
     if v.smoke:
         out += ["", "Smoke checks against the deployed environments:", "",
@@ -310,6 +321,8 @@ def followups(v: Verification) -> str:
     for r in v.failing:
         if r.status == "failed":
             why = f"its tests fail ({', '.join(r.tests)})"
+        elif r.status == "error":
+            why = f"its tests couldn't run ({', '.join(r.tests)})"
         elif r.evidence:
             why = f"no test covers it, and {r.evidence[0].lower() + r.evidence[1:]}"
         else:

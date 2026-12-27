@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Literal, NamedTuple
 
@@ -57,6 +58,8 @@ log = logging.getLogger(__name__)
 
 S = FeatureState
 WAITING_ON_HUMAN = frozenset({S.NEEDS_INFO, S.SPEC_APPROVAL, S.PLAN_APPROVAL, S.BLOCKED_HUMAN})
+VERIFY_RETRIES = 2  # more verifications when tests couldn't run, before a person is asked
+VERIFY_RETRY_DELAY = timedelta(minutes=5)  # a network glitch usually passes by then
 SPEC_DRAFT_ATTEMPTS = 3  # job attempts; each runs up to SpecWriter.max_attempts agent runs
 
 
@@ -465,6 +468,41 @@ class PlanningFlow:
             feature = await self.store.add_cost(feature, v.cost_usd)
 
         info = {"id": v.id, "sha": v.sha, "passed": v.passed}
+        if not v.passed and v.unrunnable:
+            # Tests that couldn't run say nothing about the code: try again later, then ask
+            # a person, but never plan follow-ups from them.
+            names = ", ".join(r.id for r in v.unrunnable)
+            retries = int(feature.data.get("verify_retries") or 0)
+            if retries < VERIFY_RETRIES:
+                feature = await self.store.merge_data(feature, {"verify_retries": retries + 1})
+                await self.queue.enqueue(
+                    "feature.verify", {"repo": feature.repo, "number": feature.number},
+                    key=f"feature.verify:{feature.repo}#{feature.number}:"
+                    f"{feature.updated_at.isoformat()}:again-{retries + 1}",
+                    delay=VERIFY_RETRY_DELAY, max_attempts=3,
+                )  # fmt: skip
+                await self.notes.post(
+                    feature.repo, feature.number,
+                    f"The tests of {names} couldn't run (exit code "
+                    f"{v.unrunnable[0].exit_code}), so nothing is decided yet. Verifying again "
+                    f"in {int(VERIFY_RETRY_DELAY.total_seconds() // 60)} minutes "
+                    f"(retry {retries + 1} of {VERIFY_RETRIES}).",
+                )  # fmt: skip
+                return {"state": feature.state.value, "verification": v.id, "again": retries + 1}
+            await self.notes.post(
+                feature.repo, feature.number,
+                render_report(v) + f"\n\nThe tests of {names} couldn't run, "
+                f"{VERIFY_RETRIES + 1} times. That is the sandbox or the setup (a failed "
+                "install, no network, a test runner error), not the code, so no follow-ups "
+                "are planned. Press **Retry** to verify again once it is fixed.",
+                kind="warning",
+            )  # fmt: skip
+            feature = await self.store.transition(
+                feature, S.BLOCKED_HUMAN, reason=f"verification: the tests of {names} couldn't run",
+                data={"blocked_from": S.VERIFYING.value, "verification": info,
+                      "verify_retries": 0},
+            )  # fmt: skip
+            return {"state": feature.state.value, "verification": v.id, "passed": False}
         if v.passed:
             await self.notes.post(feature.repo, feature.number, render_report(v), kind="success")
             judged = sum(r.status == "judged" for r in v.report)
@@ -472,7 +510,7 @@ class PlanningFlow:
                 feature, S.DONE,
                 reason=f"verified: all {len(v.report)} acceptance criteria met"
                 + (f" ({judged} judged without tests)" if judged else ""),
-                data={"verification": info},
+                data={"verification": info, "verify_retries": 0},
             )  # fmt: skip
         elif why := await self._auto_followups(feature):
             # Follow-up tasks are planned without a person; the plan still goes to its gate.
@@ -488,6 +526,7 @@ class PlanningFlow:
                 reason="verification: " + ", ".join(v.failing_ids())
                 + " not met; planning follow-ups",
                 data={"verification": info, "followup_rounds": rounds, "revision": None,
+                      "verify_retries": 0,
                       "replan": {"by": None, "reason": followups(v), "auto": True}},
             )  # fmt: skip
             feature = await self.advance(feature)
@@ -509,7 +548,8 @@ class PlanningFlow:
                      for r in v.failing]
                     + [f"smoke check {s.id} fails in {s.env}" for s in v.failing_smoke]
                 ),
-                data={"blocked_from": S.VERIFYING.value, "verification": info},
+                data={"blocked_from": S.VERIFYING.value, "verification": info,
+                      "verify_retries": 0},
             )  # fmt: skip
         return {"state": feature.state.value, "verification": v.id, "passed": v.passed}
 

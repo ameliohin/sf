@@ -275,3 +275,45 @@ async def test_a_failed_verification_plans_follow_ups_by_itself_a_few_times(
     assert (
         "already planned 2 rounds of follow-ups" in note.body and "**Plan follow-ups**" in note.body
     )
+
+
+class BrokenSandbox(SandboxTests):
+    """The install fails before the tests run (no network): uv exits with 2."""
+
+    async def exec(self, argv: list[str], *, workdir: Path, stdin: bytes | None = None,
+                   env: dict[str, str] | None = None, mounts: list[Mount] | None = None,
+                   timeout_s: float = 1800, read_only: bool = False,
+                   stdout_path: Path | None = None) -> ExecResult:  # fmt: skip
+        self.commands.append(argv)
+        return ExecResult(2, b"", b"error: Failed to download `sentry-sdk==3.0.2`\n dns error")
+
+
+async def test_tests_that_could_not_run_are_tried_again_never_followed_up(
+    pool: Pool, repo: Path
+) -> None:
+    write(repo, "apps/notes-cli/tests/test_list.py", TESTS)
+    planning = flow(pool, repo, BrokenSandbox(), Judge(AC_3=True), decomposer=object())
+    await verifying(pool)
+
+    result = await planning.verify(act("feature.verify", 3, repo=REPO).model_copy(update={"id": 1}))
+    assert result["again"] == 1 and result["state"] == "verifying"
+    v = await VerificationStore(pool).for_job(1)
+    assert v and [(r.id, r.status) for r in v.report] == [
+        ("AC-1", "error"), ("AC-2", "error"), ("AC-3", "judged"),
+    ]  # fmt: skip
+    [(kind, payload)] = await jobs(pool)  # again later, not plan.draft
+    assert kind == "feature.verify" and payload == {"repo": REPO, "number": 3}
+    note = (await NoteStore(pool).for_feature(REPO, 3))[-1]
+    assert "couldn't run (exit code 2)" in note.body and "retry 1 of 2" in note.body
+
+    await planning.verify(act("feature.verify", 3, repo=REPO).model_copy(update={"id": 2}))
+    result = await planning.verify(act("feature.verify", 3, repo=REPO).model_copy(update={"id": 3}))
+    assert result["state"] == "blocked_human"
+    feature = await FeatureStore(pool).get(REPO, 3)
+    assert feature and feature.blocked_from == S.VERIFYING
+    assert feature.data["verify_retries"] == 0 and "followup_rounds" not in feature.data
+    history = await FeatureStore(pool).history(REPO, 3)
+    assert history[-1].reason == "verification: the tests of AC-1, AC-2 couldn't run"
+    note = (await NoteStore(pool).for_feature(REPO, 3))[-1]
+    assert "⚠️ tests couldn't run" in note.body and "no follow-ups are planned" in note.body
+    assert "dns error" in note.body

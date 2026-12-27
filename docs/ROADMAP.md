@@ -14,7 +14,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 |---|---|---|
 | 0.1 | Project skeleton: uv, ruff, pyright, pytest, CI, Postgres (docker-compose) | ✅ Plain SQL migrations instead of Alembic; no pre-commit yet |
 | 0.2 | Pydantic schemas: spec, `TaskPlan`, `policy.yaml`, `config.yaml` | 🟡 `Findings` (critic and reviewer output) still to do |
-| 0.3 | GitHub App auth, event source, event log | ♻️ ✅ Poller with ETags instead of webhooks (no public IP needed); `sf poll`. Webhook receiver: 7.1 |
+| 0.3 | GitHub App auth, event source, event log | ♻️ ✅ Poller with ETags instead of webhooks (no public IP needed); `sf poll`. Webhook receiver: 8.1 |
 | 0.4 | Job queue and workers | ✅ Postgres `SKIP LOCKED`, leases, retries with backoff, dead jobs; `sf serve` |
 | 0.5 | Agent layer v0: `AgentBackend`, Claude adapter, Docker sandbox, transcripts | ✅ Local sandbox tested live; Docker sandbox waits for a `claude setup-token` token |
 | 0.6 | End-to-end: `/sf ping` → agent reads the repo → replies | ✅ Real comment on the playground answered in 14 s for $0.002. Removed in 3.8 with the other comment commands |
@@ -26,7 +26,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 
 | # | Deliverable | Status |
 |---|---|---|
-| 1.1 | `sf doctor` and `sf init`: check repo setup (§6.6), PR adding `.factory/` | ♻️ 🟡 `sf doctor` done (3.8, every repo since 3.11): the App's permissions, migrations, the ruleset or unprotected mode, foreign commits, factory admins, owners. To do: `sf init` (7.4) |
+| 1.1 | `sf doctor` and `sf init`: check repo setup (§6.6), PR adding `.factory/` | ♻️ 🟡 `sf doctor` done (3.8, every repo since 3.11): the App's permissions, migrations, the ruleset or unprotected mode, foreign commits, factory admins, owners. To do: `sf init` (8.4) |
 | 1.2 | Policy and roles: loader, role resolver, solo mode | ♻️ 🟡 Loader, validation, role resolver for every gate (spec, plan, code; 3.7) against factory users and teams, solo mode with self-approval when nobody else holds the role. To do: `sf doctor` checks only that `factory_admins` resolve to an active user; check every role the same way |
 | 1.3 | RepoGraph: uv workspace provider | ✅ uv workspace and top-level-directory fallback, CODEOWNERS, `sf repo graph` |
 | 1.4 | Feature state machine, labels, status block, reconciler v0 | ♻️ ✅ State machine and store with history; reconciler v0 (re-advances active features every 10 min and at startup, over every repo since 3.11). Labels, status blocks and `/sf` commands were replaced by the feature page and its buttons in 3.2–3.3 |
@@ -69,7 +69,7 @@ Built on the phases in [ARCHITECTURE.md §13](ARCHITECTURE.md#13-delivery-plan).
 | 3.7 | Gate and merge path: approvals pinned to content hash or head SHA, gate evaluator (replaces `sf/approvals`), `sf/gate` status, merge pinned to the SHA, specs and plans committed through PRs SF merges at once, policy `owners` instead of CODEOWNERS, human-opened PRs through the gate, merge log of every SHA SF merged | ✅ approvals (append-only, pinned to a content hash or head SHA) and threads in the factory DB; a pure gate evaluator (solo mode or one person per requirement) replaces `sf/approvals`; `sf/gate` check run on every head; SF merges pinned to the approved SHA and logs every merge; specs and plans go through `sf/spec-<n>` / `sf/plan-<n>` PRs SF merges at once (file hash re-checked at the head); policy `owners` (CODEOWNERS only as a fallback); PRs people open get their own screen and always need a human; GitHub reviews and auto-merge are gone |
 | 3.8 | GitHub reduced to code: poller watches only PRs, `main`, CI and deployments; App drops the issues permission; `sf doctor` checks the new ruleset (PR required, 0 approvals, `sf/gate` + CI) or accepts opt-in `main_protection: unprotected` for private repos on GitHub Free; reconciler checks every new commit on `main` against the merge log, flags foreign commits and stops merging until an admin acknowledges, and notices when the ruleset disappears | ✅ the poller watches only pull requests, `main`, CI and deployments (comments, reviews and issues no longer polled); every push to `main` is checked against the merge log, and a commit SF didn't merge is a foreign commit that stops merging until an admin acknowledges it (Admin page, admins' inbox); the ruleset is re-read every 10 minutes and an incomplete one stops merging too; `sf doctor` checks the App's permissions, pending migrations, the ruleset (or `main_protection: unprotected`), foreign commits, factory admins and owners. `sf serve` keeps running when main isn't protected (it only stops merging); the App needs `checks: write` for `sf/gate` |
 | 3.9 | Live updates (SSE), notifications, daily digest in the inbox | ✅ database triggers `NOTIFY` every change the UI shows; `sf serve` listens on one connection and streams it to open pages over SSE, which refresh in place (or offer a reload while you type); notifications record each item that enters your inbox (badge, Notifications page); a daily digest per person (`SF_DIGEST_HOUR`) lists what's waiting, oldest first, and flags what waited past 72 h. Email and chat channels not yet (5.4) |
-| 3.10 | Postgres backups and a tested restore | ✅ `sf serve` dumps the database daily (`pg_dump -Fc`, from the host or the `postgres:17` image), checks the dump by restoring it into a scratch database and reading it back, keeps the newest 14 with checksums; failures and stale backups reach the admins' inbox; `sf backup [list\|verify]` and `sf restore --yes`. Off-machine copies are up to the setup (mount or sync `SF_BACKUP_DIR`); built in with 7.7 |
+| 3.10 | Postgres backups and a tested restore | ✅ `sf serve` dumps the database daily (`pg_dump -Fc`, from the host or the `postgres:17` image), checks the dump by restoring it into a scratch database and reading it back, keeps the newest 14 with checksums; failures and stale backups reach the admins' inbox; `sf backup [list\|verify]` and `sf restore --yes`. Off-machine copies are up to the setup (mount or sync `SF_BACKUP_DIR`); built in with 8.7 |
 | 3.11 | Several repos in one factory: `sf serve` watches every repo the App's installation covers (a poller and a working copy each, one shared worker pool); the UI picks the repo for a new feature and shows and filters by repo on the board, feature list, pull requests, inbox and admin page; the coder limit stays global with fair turns between repos; per-repo daily budgets; `sf doctor` checks every repo, and a repo's guard (foreign commits, ruleset) stops merging only in that repo. A feature stays in one repo | ✅ `sf serve` serves every repo the installation covers, re-read every 10 minutes (or `--repo`, repeatable, or `SF_REPOS`): one poller per repo, restarted if it crashes and stopped when the repo leaves; working copies made on first use; one reconciler pass over all repos. One scheduler for all repos (`SF_MAX_PARALLEL_TASKS` across them): the repo with the fewest busy tasks goes first, ties to the one that waited longest; path locks within a repo. UI: repo picker on New feature (none with one repo), repo tags and `?repo=` filters on the inbox, board, features and pull requests, PR pages at `/pulls/<owner>/<name>/<n>` (old `/pulls/<n>` links redirect when unambiguous), protection per repo and repo columns on the admin page. `sf doctor` checks every repo; guards were already per repo. Cost ledger: one row per agent run (failed runs included, their cost charged to the feature and task too), per day and repo on the admin page; `limits.budget_usd_per_day` holds a repo's new drafts and tasks until the next day, with a notice on every page |
 
 **Exit:** a feature goes through planning and delivery without opening GitHub's web UI.
@@ -142,22 +142,43 @@ for, and any further work goes into a later milestone.
 **Exit:** a person builds a repo's roadmap of several milestones in the chat, without editing it
 by hand, and converts the first milestone into feature requests that go through planning.
 
-## Phase 7: One factory per client
+## Phase 7: UI improvements
+
+**Goal:** the factory's screens show what is going on and what needs a person, without
+reading logs or the database: nothing looks stuck when it isn't, and nothing that waits for
+someone hides.
+
+| # | Deliverable | Status |
+|---|---|---|
+| 7.1 | A step line on every feature and task: what is happening now, since when, and what comes next ("Coder running, 3 min", "Tests in the sandbox since 21:28", "Waiting for a free worker, 2 ahead", "Interrupted by a restart, resumes about 22:00", "Waits for you: approve the plan"). After a gate approval it shows the approval at once and the steps that follow ("Committing the plan to `main`: PR #54 opened → validating → merged"); the board shows such a feature as *approved, committing*. A task with no progress for a while is highlighted on the board and in the inbox | ⬜ Running agents and sandbox commands are shown (5.3, and the running-checks card); queued, interrupted and committing steps aren't |
+| 7.2 | A steady task list: after a plan is approved its tasks stay in place, in plan order, marked *planned*, and change state in their rows when the real tasks are created, instead of the list being replaced | ⬜ |
+| 7.3 | Review findings as threads across fix rounds: the reviewer sees its open findings from the round before with the coder's answer, and marks each fixed or still open; the factory resolves a fixed one ("Fixed in `abc1234`") or replies in the same thread ("Still open on `abc1234`"). A repeated finding at the same place never becomes a near-copy. A task that reaches the fix limit says which findings stayed open through which rounds | ⬜ Each round posts new comments; the reviewer's threads are never closed |
+| 7.4 | Withdrawn supersessions: the coder can withdraw a supersession it reported (a `withdrawn` list), the factory removes it from the task's record, from the feature's note and from the approval question, and the fix prompt lists the ones recorded. The task screen shows them: current, withdrawn (in which commit), waiting for approval | ⬜ Recorded supersessions are only ever added to, so a coder and reviewer can loop on one (F-25/T2) |
+| 7.5 | A task timeline: coder run, checks, review, fix rounds and merge in one chronological list with times and costs, in place of separate cards for runs, gate and comments | ⬜ |
+| 7.6 | Open pages follow a release: when a new version's stylesheet or scripts differ, an open tab reloads in full instead of swapping only the page content | ⬜ A tab keeps the old CSS and JS until it is reloaded (5.2 covers new page loads only) |
+| 7.7 | A clearer "needs you": the inbox and board say what to do and why ("T2 reached the fix limit: the reviewer and the coder disagree on F-19/AC-5") | ⬜ |
+| 7.8 | An Activity page: what each worker is doing now, the queue, recent failures and dead jobs, each linked to its feature or task | ⬜ Only in the server log |
+| 7.9 | Roadmap progress: each roadmap feature shows its feature's state, each milestone the share delivered | ⬜ |
+
+**Exit:** a person follows a feature from approval to verified on the screens alone, never
+needing the log or the database to tell whether something is working, waiting or stuck.
+
+## Phase 8: One factory per client
 
 **Goal:** sf runs for clients as a managed service: each client gets a factory of their own (a
 cell), isolated from the others, and the operator runs the fleet (ARCHITECTURE §15).
 
 | # | Deliverable | Status |
 |---|---|---|
-| 7.1 | Webhook receiver: signature check, `event_source: both` with polling as the safety net (0.3) | ⬜ The setting exists; no endpoint receives webhooks yet |
-| 7.2 | A deployable cell: an image of sf itself, a compose bundle of sf, Postgres and Caddy (TLS) on one VM, `/healthz` with the version | ⬜ Today only the agent image and a development Postgres |
-| 7.3 | `sf setup`: the client creates their own GitHub App from a manifest link (`sf-<client>`, webhook URL pointing at their cell); the cell stores the App ID and key it gets back | ⬜ |
-| 7.4 | `sf init <repo>`: add the repo to the installation with a person's token (never stored), open a PR adding `.factory/policy.yaml` and `config.yaml`, run `sf doctor` on it (1.1) | ⬜ |
-| 7.5 | Sandbox hardening: network egress only to the model APIs, GitHub and package registries; an optional gVisor runtime; no caches shared between jobs | ⬜ Sandboxes use the `bridge` network today |
-| 7.6 | Agents on API keys only: the client's own keys by default, or the operator's per-client provider workspace with a spend limit; `sf doctor` refuses subscription logins in a cell | 🟡 Both adapters already prefer `ANTHROPIC_API_KEY` / `CODEX_API_KEY` |
-| 7.7 | Off-machine backups: encrypted copies in object storage, one location per client, restore tested from there (3.10) | ⬜ |
-| 7.8 | `sf fleet`: one folder of settings per client; deploy, upgrade (canary cell first, then one by one), status (health, version, spend per cell), backup | ⬜ |
-| 7.9 | Operator access and offboarding: an operator account in each cell, agreed in the contract; export the client's data, the client removes the App, the VM is destroyed, backups deleted after the agreed retention | ⬜ |
+| 8.1 | Webhook receiver: signature check, `event_source: both` with polling as the safety net (0.3) | ⬜ The setting exists; no endpoint receives webhooks yet |
+| 8.2 | A deployable cell: an image of sf itself, a compose bundle of sf, Postgres and Caddy (TLS) on one VM, `/healthz` with the version | ⬜ Today only the agent image and a development Postgres |
+| 8.3 | `sf setup`: the client creates their own GitHub App from a manifest link (`sf-<client>`, webhook URL pointing at their cell); the cell stores the App ID and key it gets back | ⬜ |
+| 8.4 | `sf init <repo>`: add the repo to the installation with a person's token (never stored), open a PR adding `.factory/policy.yaml` and `config.yaml`, run `sf doctor` on it (1.1) | ⬜ |
+| 8.5 | Sandbox hardening: network egress only to the model APIs, GitHub and package registries; an optional gVisor runtime; no caches shared between repos (each repo's download cache is its own) | ⬜ Sandboxes use the `bridge` network today |
+| 8.6 | Agents on API keys only: the client's own keys by default, or the operator's per-client provider workspace with a spend limit; `sf doctor` refuses subscription logins in a cell | 🟡 Both adapters already prefer `ANTHROPIC_API_KEY` / `CODEX_API_KEY` |
+| 8.7 | Off-machine backups: encrypted copies in object storage, one location per client, restore tested from there (3.10) | ⬜ |
+| 8.8 | `sf fleet`: one folder of settings per client; deploy, upgrade (canary cell first, then one by one), status (health, version, spend per cell), backup | ⬜ |
+| 8.9 | Operator access and offboarding: an operator account in each cell, agreed in the contract; export the client's data, the client removes the App, the VM is destroyed, backups deleted after the agreed retention | ⬜ |
 
 **Exit:** a second organization, not the operator's, runs features in its own cell from
 `sf setup` to verified, on its own API keys, and the operator upgrades both cells with one

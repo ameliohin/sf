@@ -165,7 +165,7 @@
       <tr id="task-{{ row.key }}"{% if row.step and row.step.kind == "stuck" %} class="row-stuck"{% endif %}>
         {% if t %}
         <td><a href="/features/{{ feature.number }}/tasks/{{ t.key }}"><span class="id">{{ t.key }}</span> {{ t.title }}</a></td>
-        <td><span class="state state-{{ t.state.value }}">{{ t.state.display }}</span>{% if t.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</td>
+        <td><span class="state state-{{ t.state.value }}">{{ t.state.display }}</span>{% if t.state.value == "in_review" and t.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</td>
         <td class="small">{% if row.step %}<span class="step-inline step-{{ row.step.kind }}"><span class="step-dot" aria-hidden="true"></span> {{ row.step.text|markdown_inline }}</span>{% if row.step.since %} <span class="muted">{{ row.step.since|when }}</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
         <td>{% if t.pr %}<a href="https://github.com/{{ t.repo }}/pull/{{ t.pr }}">#{{ t.pr }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
         <td class="num">{{ t.attempts }}</td>

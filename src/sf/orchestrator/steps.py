@@ -243,7 +243,7 @@ class Steps:
                 return self._run_step(r)
         if step := self._busiest(self.task_jobs.get(where, []), key=task.key):
             return step
-        if task.data.get("stalled"):
+        if task.state == T.IN_REVIEW and task.data.get("stalled"):
             what, _ = stalled_why(task)
             return Step("you", "Waits for you: " + what.split(": ", 1)[1], task.updated_at,
                         next="Approve it as it is, fix the branch, or retry")  # fmt: skip

@@ -310,3 +310,15 @@ async def test_the_activity_page_shows_workers_the_queue_and_failures(pool: Pool
     assert "(+1 notification scans)" in page and "notify.scan</td>" not in page
     assert "Decomposer drafting the plan" in page and "gave up" in page
     assert "RuntimeError: the agent crashed" in page
+
+
+async def test_a_task_past_its_fix_limit_needs_no_one_once_merged(pool: Pool) -> None:
+    tasks = TaskStore(pool)
+    await put(pool, await new_feature(pool, 1), S.DONE)
+    await tasks.record(REPO, 1, "T2", title="T2", state=T.DEPLOYED, plan_revision=1)
+    t2 = await tasks.get(REPO, 1, "T2")
+    feature = await FeatureStore(pool).by_number(1)
+    assert t2 and feature
+    t2 = await tasks.update(t2, data={"stalled": True})  # approved by a person, then merged
+    step = Steps(Snapshot(), [feature], [t2]).task(t2)
+    assert step is None or step.kind != "you"

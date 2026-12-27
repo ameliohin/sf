@@ -20,7 +20,7 @@
 {% include "_step.html" %}
 
 <dl class="facts">
-  <div><dt>State</dt><dd><span class="state state-{{ task.state.value }}">{{ task.state.display }}</span>{% if task.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</dd></div>
+  <div><dt>State</dt><dd><span class="state state-{{ task.state.value }}">{{ task.state.display }}</span>{% if task.state.value == "in_review" and task.data.get("stalled") %} <span class="tag">needs you</span>{% endif %}</dd></div>
   <div><dt>Pull request</dt><dd>{% if task.pr %}<a href="https://github.com/{{ task.repo }}/pull/{{ task.pr }}">#{{ task.pr }}</a>{% else %}—{% endif %}</dd></div>
   <div><dt>Head</dt><dd>{% if head %}<code>{{ head[:10] }}</code>{% else %}—{% endif %}</dd></div>
   <div><dt>Rounds</dt><dd>{{ task.data.get("rounds", 0) }}</dd></div>

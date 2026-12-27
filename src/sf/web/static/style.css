@@ -498,3 +498,7 @@ ul.plain { list-style: none; padding: 0; } ul.plain li { margin: 4px 0; overflow
 .milestone-progress { display: flex; align-items: center; gap: 10px; margin: 6px 0 10px; }
 .milestone-progress .bar { flex: 0 0 180px; height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
 .milestone-progress .bar span { display: block; height: 100%; background: var(--accent); }
+
+/* Log out: an icon in the header. */
+button.logout { display: inline-flex; align-items: center; padding: 2px; vertical-align: middle; }
+button.logout svg { display: block; }

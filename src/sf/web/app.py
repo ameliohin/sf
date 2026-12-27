@@ -107,6 +107,7 @@ from sf.pipelines.planning.plan_md import PlanParseError, parse_plan
 from sf.pipelines.planning.spec_writer import SpecDraftStore
 from sf.policy import POLICY_PATH
 from sf.policy import editor as policy_editor
+from sf.repo.paths import allowed
 from sf.repos import DisabledRepos
 from sf.roadmap import RoadmapFlow, RoadmapStore
 from sf.roadmap import preview as roadmap_preview
@@ -300,6 +301,38 @@ def tile_step(feature_step: Step | None, lines: list[TaskLine]) -> Step | None:
         return None
     key, step = min(found, key=lambda f: STEP_ORDER.get(f[1].kind, 9))
     return dataclasses.replace(step, text=f"{key}: {step.text}")
+
+
+_MENTIONED = re.compile(r"`([^`\s]+/[^`\s/]+\.[A-Za-z0-9]+)`")
+
+
+def repo_globs(text: str, *, limit: int = 20) -> list[str]:
+    """Paths or globs a person typed, one per line: relative to the repo root."""
+    out: list[str] = []
+    for line in text.replace(",", "\n").splitlines():
+        g = line.strip().strip("`").strip()
+        if not g:
+            continue
+        if g.startswith(("/", "~")) or "\\" in g or ".." in g.split("/") or len(g) > 200:
+            raise ValueError(f"`{g}` isn't a path in the repo: write it from the repo root")
+        if g.strip("/*") in ("", "."):
+            raise ValueError(f"`{g}` would allow every file: name the files or folders")
+        if g not in out:
+            out.append(g)
+    if not out:
+        raise ValueError("name at least one file or folder")
+    if len(out) > limit:
+        raise ValueError(f"at most {limit} paths at a time")
+    return out
+
+
+def mentioned_files(text: str, touches: Sequence[str] = ()) -> list[str]:
+    """Files the coder named in its note (`dir/file.ext`) that its paths don't allow."""
+    out: list[str] = []
+    for path in _MENTIONED.findall(text or ""):
+        if path not in out and not allowed(path, touches):
+            out.append(path)
+    return out
 
 
 def shows_plan(feature: Feature, tasks: list[Any]) -> bool:
@@ -1282,6 +1315,35 @@ def create_app(
         await enqueue(feature, "retry", session, key=key, since=task.updated_at)
         return RedirectResponse(f"/features/{number}?queued=retry", status_code=303)
 
+    @app.post("/features/{number}/tasks/{key}/allow")
+    async def allow_files(
+        request: Request,
+        number: int,
+        key: str,
+        paths: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        """Allow a stopped task more files than its plan gives it, then retry: when the
+        coder needs a file outside its paths to do what the review asks."""
+        session = await require(request)
+        check_csrf(request, session.csrf_token, csrf_token)
+        feature = await load(number)
+        await require_owner(session.user, feature)
+        task = await tasks.get(feature.repo, feature.number, key)
+        if task is None:
+            raise HTTPException(404, f"F-{number} has no task {key}")
+        if not task_retryable(task):
+            raise HTTPException(409, f"{task.ref} is {task.state.display}: nothing to retry")
+        if feature.state in PLANNING:
+            raise HTTPException(409, f"F-{number} is {feature.state.display}: wait for the plan")
+        try:
+            globs = repo_globs(paths)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        await enqueue(feature, "retry", session, key=key, since=task.updated_at,
+                      extra={"allow": globs}, once=False)  # fmt: skip
+        return RedirectResponse(f"/features/{number}?queued=retry", status_code=303)
+
     @app.post("/features/{number}/tasks/{key}/split")
     async def split_task(
         request: Request,
@@ -1605,6 +1667,16 @@ def create_app(
             context.get("approvals") or [],
         )  # fmt: skip
         context["timeline_cost"] = spent(context["timeline"])
+        context["touches"], context["allow_hint"] = [], []
+        if task_retryable(task):
+            draft = feature.data.get("plan_draft")
+            plan = draft and _parse_plan_or_none((await plan_drafts.get(draft["id"])).markdown)
+            planned = plan.task(key) if plan else None
+            touches = [*(planned.touches if planned else []),
+                       *(task.data.get("allowed_extra") or [])]  # fmt: skip
+            said = task.data.get("blocked") or task.data.get("spec_problem") or ""
+            context["touches"] = touches
+            context["allow_hint"] = mentioned_files(said, touches)
         return await page_for(request, session, "task.html", context)
 
     # ---- agent runs and their transcripts (5.3) --------------------------------------

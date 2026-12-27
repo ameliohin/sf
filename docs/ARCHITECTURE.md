@@ -217,6 +217,7 @@ A task cancelled by re-planning moves to `cancelled` and its PR, if any, is clos
     - CI feedback is the failed checks' annotations and the end of their job logs.
     - Once the fix is pushed, SF answers each addressed comment thread.
   - After `limits.max_review_rounds` rounds SF stops sending the task back and asks a human in the inbox, naming the findings that stayed open and after how many fixes (`data.stuck_on`).
+  - When the coder stops because what it needs is outside the task's paths, the task's owner can **Allow more files** on the task screen (filled in with the files the coder named): they are kept on the task (`data.allowed_extra`), added to the plan's paths for the coder and the code reviewer, said in a note, and the task is retried.
     - The human can approve the change (which stands in for the reviewer agent), push a fix to the branch, or press Retry for more rounds.
   - When the gate passes and CI is green, SF merges (§6.1).
 - **merged:**

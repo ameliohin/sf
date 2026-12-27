@@ -51,6 +51,20 @@
 {% include "_superseded.html" %}
 {% endif %}
 
+{% if may_act and task_retryable(task) and feature.state not in planning_states and touches is defined %}
+<details class="action-form" id="allow"{% if allow_hint %} open{% endif %}>
+  <summary>Allow more files…</summary>
+  <form method="post" action="{{ base }}/allow" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Files or folders {{ task.key }} may also change, one per line, from the repo root
+      <textarea name="paths" rows="3" required placeholder="services/notes-api/tests/test_api.py&#10;services/notes-api/tests/**">{{ allow_hint|join("\n") }}</textarea></label>
+    {% if allow_hint %}<p class="muted small">Filled in with the files the coder said it needs and may not change.</p>{% endif %}
+    <p class="muted small">It may change now: {% for t in touches %}<code>{{ t }}</code>{% if not loop.last %}, {% endif %}{% endfor %}. The coder and the code reviewer get the wider paths, and {{ task.key }} is retried.</p>
+    <div class="row"><button type="submit">Allow and retry</button></div>
+  </form>
+</details>
+{% endif %}
+
 {% if may_act and splittable(task, feature) %}
 <details class="action-form" id="split">
   <summary>Split this task…</summary>

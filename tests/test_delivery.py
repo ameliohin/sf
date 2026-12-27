@@ -434,8 +434,19 @@ async def test_path_locks_and_blocked_tasks(
     asked = (await notes_of(pool, "T1"))[-1]
     assert asked.kind == "question" and "press **Retry**" in asked.body
     assert "the tests failed" in asked.body
-    retried = await delivery.retry(task_job("feature.retry", "T1"))
-    assert retried == {"state": "ready"}
+    retry = task_job("feature.retry", "T1")
+    retry.payload |= {"actor": "alexander", "allow": ["services/api/tests/test_api.py"]}
+    assert await delivery.retry(retry) == {"state": "ready"}
+    # Allow files: the coder gets the wider paths from now on, and the feature hears why.
+    t1 = await TaskStore(pool).get(REPO, 3, "T1")
+    assert t1 and t1.data["allowed_extra"] == ["services/api/tests/test_api.py"]
+    assert (await notes_of(pool, "T1"))[-1].body == (
+        "alexander allowed T1 to change `services/api/tests/test_api.py` as well, on top of "
+        "the plan's paths."
+    )
+    planned = await delivery._planned(t1)  # pyright: ignore[reportPrivateUsage]
+    assert planned.touches[-1] == "services/api/tests/test_api.py"
+    assert "services/api/tests/test_api.py" not in delivery._plans[(REPO, 3, "1")].tasks[0].touches
 
 
 async def test_sf_merges_a_task_once_the_gate_passes_and_ci_is_green(

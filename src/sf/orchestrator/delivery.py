@@ -1090,6 +1090,17 @@ class DeliveryFlow:
         if feature is not None and feature.state in PLANNING:
             # A re-plan is open: the task waits for the new plan, which may change it.
             return {"ignored": f"feature is {feature.state}"}
+        if allow := [g for g in p.get("allow") or []
+                     if g not in (task.data.get("allowed_extra") or [])]:  # fmt: skip
+            task = await self.tasks.update(
+                task, data={"allowed_extra": [*(task.data.get("allowed_extra") or []), *allow]}
+            )
+            await self.notes.post(
+                task.repo, task.feature,
+                f"{p.get('actor') or 'A person'} allowed {task.key} to change "
+                + ", ".join(f"`{g}`" for g in allow) + " as well, on top of the plan's paths.",
+                task_key=task.key, marker=f"task-allow:{task.repo}:{task.ref}:{job.id}",
+            )  # fmt: skip
         back = T(task.data.get("blocked_from", T.READY.value))
         if stalled:
             back = T.IN_REVIEW
@@ -1157,4 +1168,7 @@ class DeliveryFlow:
         planned = self._plans[cache_key].task(task.key)
         if planned is None:
             raise LookupError(f"{task.key} is not in plan rev {task.plan_revision}")
+        if extra := [g for g in task.data.get("allowed_extra") or [] if g not in planned.touches]:
+            # Paths a person allowed on top of the plan's (Allow files on a stopped task).
+            planned = planned.model_copy(update={"touches": [*planned.touches, *extra]})
         return planned

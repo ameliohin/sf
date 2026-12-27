@@ -292,6 +292,37 @@ async def test_retry_a_blocked_task(pool: Pool, client: httpx.AsyncClient) -> No
     missing = await client.post(f"/features/{n}/tasks/T9/retry", data={"csrf_token": csrf})
     assert missing.status_code == 404
 
+    # Allow more files: filled in with what the coder said it needs, then retried.
+    t1 = await tasks.get(REPO, n, "T1")
+    assert t1
+    await tasks.update(t1, data={"blocked": "Both edits need `svc/tests/test_api.py`."})
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE features SET state = 'in_delivery' WHERE number = %s", (n,))
+    page = (await client.get(f"/features/{n}/tasks/T1")).text
+    assert f'action="/features/{n}/tasks/T1/allow"' in page
+    assert ">svc/tests/test_api.py</textarea>" in page
+    allow = f"/features/{n}/tasks/T1/allow"
+    bad = await client.post(allow, data={"csrf_token": csrf, "paths": "../x"})
+    assert bad.status_code == 400
+    ok = await client.post(allow, data={"csrf_token": csrf, "paths": "svc/tests/test_api.py"})
+    assert ok.status_code == 303
+    assert ("feature.retry", {
+        "repo": REPO, "number": n, "actor": "alexander", "feature": n, "key": "T1",
+        "allow": ["svc/tests/test_api.py"],
+    }) in await jobs(pool)  # fmt: skip
+
+
+def test_paths_a_person_allows_stay_in_the_repo() -> None:
+    from sf.web.app import mentioned_files, repo_globs
+
+    assert repo_globs(" `a/b.py`\n\nc/**, a/b.py ") == ["a/b.py", "c/**"]
+    for bad in ("/etc/passwd", "a/../../x", "**", "", "~/x"):
+        with pytest.raises(ValueError):
+            repo_globs(bad)
+    note = ("Both fixes need `services/api/tests/test_api.py` and `pkg/core/x.py`; "
+            "`services` and `notes_core` aren't files.")  # fmt: skip
+    assert mentioned_files(note, ["pkg/core/**"]) == ["services/api/tests/test_api.py"]
+
 
 async def test_without_a_repo_features_cannot_be_created(pool: Pool) -> None:
     app = create_app(pool)

@@ -274,7 +274,12 @@ class Steps:
                 return Step("you", "Stopped: needs you", task.updated_at,
                             next="Retry once the cause is fixed")  # fmt: skip
             case T.MERGED:
-                return Step("waiting", "Merged; waits for the deployment", task.updated_at)
+                envs = [env for env, d in (task.data.get("deploy") or {}).items()
+                        if (d or {}).get("state") != "success"]  # fmt: skip
+                if not envs:  # nothing it changes deploys: merged is the end
+                    return None
+                return Step("waiting", "Merged; waits for the deployment to "
+                            + ", ".join(f"`{e}`" for e in envs), task.updated_at)  # fmt: skip
             case _:
                 return None
 

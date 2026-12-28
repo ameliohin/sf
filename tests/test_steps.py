@@ -322,3 +322,19 @@ async def test_a_task_past_its_fix_limit_needs_no_one_once_merged(pool: Pool) ->
     t2 = await tasks.update(t2, data={"stalled": True})  # approved by a person, then merged
     step = Steps(Snapshot(), [feature], [t2]).task(t2)
     assert step is None or step.kind != "you"
+
+
+async def test_a_merged_task_waits_only_for_deployments_it_has(pool: Pool) -> None:
+    tasks = TaskStore(pool)
+    await put(pool, await new_feature(pool, 1), S.IN_DELIVERY)
+    for key in ("T1", "T2"):
+        await tasks.record(REPO, 1, key, title=key, state=T.MERGED, plan_revision=1)
+    feature = await FeatureStore(pool).by_number(1)
+    t1, t2 = await tasks.get(REPO, 1, "T1"), await tasks.get(REPO, 1, "T2")
+    assert feature and t1 and t2
+    t1 = await tasks.update(t1, data={"deploy": {"staging": {"state": "waiting"}}})
+    t2 = await tasks.update(t2, data={"deploy": {}})  # docs only: nothing to deploy
+    steps = Steps(Snapshot(), [feature], [t1, t2])
+    step = steps.task(t1)
+    assert step and step.text == "Merged; waits for the deployment to `staging`"
+    assert steps.task(t2) is None

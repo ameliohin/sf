@@ -175,7 +175,12 @@ async def test_worker_records_success_failure_and_permanent_errors(pool: Pool) -
     ok = await q.enqueue("t", {"mode": "ok"}, priority=3)
     crash = await q.enqueue("t", {"mode": "crash"}, priority=2)
     give_up = await q.enqueue("t", {"mode": "give_up"}, priority=1)
-    worker = Worker(q, {"t": handler}, name="w")
+    dead: list[tuple[int, str]] = []
+
+    async def gave_up(job: Job, error: str) -> None:
+        dead.append((job.id, error))
+
+    worker = Worker(q, {"t": handler}, name="w", on_dead={"t": gave_up})
     for _ in range(3):
         assert await worker.run_one()
     assert await worker.run_one() is None
@@ -186,6 +191,7 @@ async def test_worker_records_success_failure_and_permanent_errors(pool: Pool) -
     assert jobs[crash or 0].status == JobStatus.QUEUED
     assert "ValueError: handler crashed" in (jobs[crash or 0].last_error or "")
     assert jobs[give_up or 0].status == JobStatus.DEAD
+    assert dead == [(give_up, "bad input")]  # only the job that gave up, not the retried one
 
 
 # ---- routing -----------------------------------------------------------------------

@@ -360,7 +360,12 @@ class DeliveryFlow:
                         branch, parent=result.base_sha, files=files, message=message
                     )
                 except GitHubError as exc:
-                    if "workflow" not in str(exc).lower() or exc.status not in (403, 404, 422):
+                    # GitHub doesn't always say why ("Resource not accessible by
+                    # integration"): a commit with workflow files is refused for them.
+                    workflows = any(f.startswith(".github/workflows/") for f in files)
+                    if exc.status not in (403, 404, 422) or not (
+                        workflows or "workflow" in str(exc).lower()
+                    ):
                         raise
                     # GitHub refuses workflow files from an App without that permission.
                     result = result.model_copy(update={"status": "blocked", "notes": (
@@ -565,6 +570,31 @@ class DeliveryFlow:
             "status": result.status,
             "cost_usd": float(result.cost_usd),
         }
+
+    async def gave_up(self, job: Job, error: str) -> None:
+        """A `task.code` job out of attempts: the task stops for a person instead of
+        staying in progress with nothing working on it."""
+        p = job.payload
+        task = await self.tasks.get(p["repo"], p["feature"], p["key"])
+        if task is None or task.state != T.IN_PROGRESS:
+            return
+        last = next((ln.strip() for ln in reversed(error.strip().splitlines()) if ln.strip()),
+                    "unknown error")  # fmt: skip
+        why = (f"The factory failed while working on {task.key} and gave up after "
+               f"{job.attempts} tries: `{last[:300]}`")  # fmt: skip
+        back = T.IN_REVIEW if task.pr else T.READY
+        task = await self.tasks.move(
+            task, T.BLOCKED_HUMAN,
+            data={"blocked_from": back.value, "blocked": why,
+                  "pending_feedback": task.data.get("feedback")},
+        )  # fmt: skip
+        await self.notes.post(
+            task.repo, task.feature,
+            f"{why}\n\nThe Activity page has the whole error. Fix the cause, then press "
+            "**Retry**.",
+            kind="question", task_key=task.key, marker=f"gave-up:{task.repo}:{task.ref}:{job.id}",
+        )  # fmt: skip
+        await self.enqueue_schedule(task.repo, reason=f"freed-{task.ref}-{job.id}")
 
     async def _commit_of_job(self, repo: Repo, branch: str, job_id: int) -> str | None:
         head = await repo.branch_sha(branch)

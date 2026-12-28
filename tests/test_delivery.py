@@ -907,3 +907,26 @@ async def test_findings_stay_one_thread_across_fix_rounds(
     assert t1.data["stuck_on"][0].endswith("still open after 2 fixes)")
     stop = (await notes_of(pool, "T1"))[-1].body
     assert "What the coder and the reviewer didn't settle:" in stop
+
+
+async def test_a_coder_job_that_gives_up_stops_the_task_for_a_person(
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
+) -> None:
+    delivery, _, _ = in_delivery
+    await run_delivery(delivery, pool, "task.schedule")
+    tasks = TaskStore(pool)
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1 and t1.state == T.IN_PROGRESS
+    code = task_job("task.code", "T1", 77).model_copy(update={"attempts": 2})
+    error = "Traceback (most recent call last):\n  ...\nGitHubError: → 403: Resource not accessible"
+    await delivery.gave_up(code, error)
+    t1 = await tasks.get(REPO, 3, "T1")
+    assert t1 and t1.state == T.BLOCKED_HUMAN and t1.data["blocked_from"] == "ready"
+    assert t1.data["blocked"] == (
+        "The factory failed while working on T1 and gave up after 2 tries: "
+        "`GitHubError: → 403: Resource not accessible`"
+    )
+    asked = (await notes_of(pool, "T1"))[-1]
+    assert asked.kind == "question" and "press **Retry**" in asked.body
+    await delivery.gave_up(code, error)  # already stopped: nothing more
+    assert len([n for n in await notes_of(pool, "T1") if n.kind == "question"]) == 1

@@ -163,6 +163,24 @@ async def test_a_commit_github_refuses_for_the_workflows_permission(
     assert "Workflows permission" in note.body and "**Retry**" in note.body
 
 
+async def test_a_workflow_commit_refused_without_saying_why(
+    in_delivery: tuple[DeliveryFlow, TaskRepo, StubCoder], pool: Pool
+) -> None:
+    delivery, fake, coder = in_delivery
+
+    async def refuse(*_: Any, **__: Any) -> str:
+        raise GitHubError("GitHub POST /repos/o/r/git/trees → 403: Resource not accessible by "
+                          "integration", status=403)  # fmt: skip
+
+    fake.commit_files = refuse  # type: ignore[method-assign]
+    coder.results.append(done({".github/workflows/deploy.yml": FileChange(b"on: push\n")}))
+    await run_delivery(delivery, pool, "task.schedule")
+    (result,) = await run_delivery(delivery, pool, "task.code")
+    assert result["state"] == "blocked_human"
+    (note,) = [n for n in await notes_of(pool, "T1") if n.kind == "question"]
+    assert "Workflows permission" in note.body
+
+
 def test_the_policy_editor_s_cd_checkbox() -> None:
     p, c = read_template("factory/policy.yaml"), read_template("factory/config.yaml")
     assert form_values(p, c)["write_workflows"] == ""

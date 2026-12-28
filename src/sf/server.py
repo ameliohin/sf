@@ -401,7 +401,13 @@ async def serve(
         asyncio.create_task(notify_on_changes(changes, queue, stop), name="notify"),
         asyncio.create_task(live.follow(changes, stop, on_change=rescheduled), name="settings"),
         asyncio.create_task(
-            run_workers(queue, handlers, lambda: live.current.factory.workers, stop),
+            run_workers(
+                queue,
+                handlers,
+                lambda: live.current.factory.workers,
+                stop,
+                on_dead={"task.code": delivery.gave_up} if delivery else None,
+            ),
             name="workers",
         ),
     ]

@@ -8,15 +8,16 @@ import logging
 import os
 import socket
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
-from sf.jobs.queue import DEFAULT_LEASE, Job, JobQueue, LeaseLost
+from sf.jobs.queue import DEFAULT_LEASE, Job, JobQueue, JobStatus, LeaseLost
 
 log = logging.getLogger(__name__)
 
 Handler = Callable[[Job], Awaitable[dict[str, Any] | None]]
+DeadHandler = Callable[[Job, str], Awaitable[None]]  # a job out of attempts, and its error
 
 
 class PermanentError(Exception):
@@ -36,9 +37,11 @@ class Worker:
         name: str | None = None,
         lease: timedelta = DEFAULT_LEASE,
         idle_sleep_s: float = 1.0,
+        on_dead: Mapping[str, DeadHandler] | None = None,
     ) -> None:
         self.queue = queue
         self.handlers = handlers
+        self.on_dead = on_dead or {}
         self.name = name or worker_name()
         self.lease = lease
         self.idle_sleep_s = idle_sleep_s
@@ -87,6 +90,13 @@ class Worker:
             log.warning("job %s %s failed (%s): %s", job.id, job.kind, status, error.strip()[-300:])
         except LeaseLost:
             log.warning("job %s: lease lost before recording the failure", job.id)
+            return
+        if status == JobStatus.DEAD and (hook := self.on_dead.get(job.kind)):
+            # The work it was for mustn't look busy forever: its owner hears it gave up.
+            try:
+                await hook(job, error)
+            except Exception:
+                log.exception("job %s: the gave-up hook failed", job.id)
 
     async def _heartbeat(self, job: Job) -> None:
         interval = self.lease.total_seconds() / 3
@@ -107,6 +117,7 @@ async def run_workers(
     *,
     check_s: float = 5.0,
     idle_sleep_s: float = 1.0,
+    on_dead: Mapping[str, DeadHandler] | None = None,
 ) -> None:
     """As many workers as `size()` says (the factory settings in force), checked every
     `check_s`. A worker that is no longer wanted finishes its job, then stops."""
@@ -120,7 +131,8 @@ async def run_workers(
             log.info("workers: %d → %d", len(active), want)
         while len(active) < want:
             leave = asyncio.Event()
-            worker = Worker(queue, handlers, name=worker_name(started), idle_sleep_s=idle_sleep_s)
+            worker = Worker(queue, handlers, name=worker_name(started), idle_sleep_s=idle_sleep_s,
+                            on_dead=on_dead)  # fmt: skip
             task = asyncio.create_task(worker.run(leave), name=f"w{started}")
             started += 1
             active.append((task, leave))

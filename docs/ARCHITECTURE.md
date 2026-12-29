@@ -59,7 +59,7 @@ The two flows are connected by a feedback loop. If delivery finds that a spec is
 
 - Using GitHub issues, PR reviews or comments as an interface.
 - Running a deploy itself. SF stops at merge and watches the CD that follows.
-- Code hosts other than GitHub. GitHub access is limited to code operations (§8.1), which keeps a later `Forge` interface small.
+- Code hosts other than GitHub. GitHub access is limited to code operations (§8.1), which keeps a later `Forge` interface small: GitLab is planned behind one (roadmap Phase 8).
 
 ## 2. Core concepts
 
@@ -957,7 +957,7 @@ How the factory settings work:
 - **Applied at once:** the table NOTIFYs like the others (§8.7). `sf serve` reloads and the next run uses the new routes; a run already going finishes as it started. A higher coder limit starts waiting tasks at once; the worker pool grows or shrinks (a worker no longer wanted finishes its job first).
 - **Resolution:** a role runs on the repo's routes if it has some, else the factory's, else only the fallback; every role tries the fallback after its own routes. An empty model is the backend's default (`SF_CLAUDE_MODEL`, Codex's own); an empty budget is the role's (coder $3, reviewer, verifier, spec writer and decomposer $2).
 - **Checks on save:** errors block it (an invalid model name or budget, a fallback with no backend this factory offers); warnings are shown (a backend without login, one this factory doesn't offer, a reviewer on its author's backend).
-- **Pins:** `SF_WORKERS`, `SF_MAX_PARALLEL_TASKS`, `SF_DIGEST_HOUR` (and `sf serve --workers`) pin their value: the page shows it read-only, useful for Phase 8 cells.
+- **Pins:** `SF_WORKERS`, `SF_MAX_PARALLEL_TASKS`, `SF_DIGEST_HOUR` (and `sf serve --workers`) pin their value: the page shows it read-only, useful for Phase 9 cells.
 - **First version:** seeded from the older variables (`SF_AGENTS`, `SF_AGENT_FALLBACK`, `SF_*_MODEL`, the per-run budgets) or the defaults; after that those variables are ignored, with a warning in the log.
 - **Spending by model:** the ledger records the model each run actually used: the version Claude reports (an alias resolved, e.g. `opus` → `claude-opus-5-5`), else the one asked for (Codex). The Spending page compares models by role (cost per first run, repeats, failures).
 - The repo's `.factory/config.yaml` keeps only `main_protection` and the `environments` smoke checks reach (§5.6); an old `agents:` key there is ignored.
@@ -1088,7 +1088,8 @@ specs/
 | **5. Interface and improvements** | Board task lines, fingerprinted static files, agent transcripts in the UI, notification channels, dependencies between features across repos, factory settings in the DB edited in the UI (models per role), a policy editor that opens PRs | A day's work needs no logs, terminal or GitHub page |
 | **6. Roadmap** | A roadmap per repo of milestones and `M.N` features, shaped in a chat with an agent, milestones built in order, a milestone converted into feature requests (drafts, or started at once) | A roadmap built in the chat turns its first milestone into features that go through planning |
 | **7. UI improvements** | A step line on features and tasks, a steady task list, review findings as threads across rounds, withdrawn supersessions, a task timeline, open pages following a release, a clearer "needs you", an Activity page, roadmap progress | A person follows a feature from approval to verified on the screens alone, without the log or the database |
-| **8. One factory per client** | Webhook receiver, a deployable cell, `sf setup` (App from a manifest), `sf init`, sandbox hardening, API keys only, off-machine backups, `sf fleet`, operator access and offboarding (§15) | A second organization runs features in its own cell on its own keys, and both cells upgrade with one command |
+| **8. GitLab support** | A `Forge` interface with GitHub behind it, GitLab access per repo, merge requests, the factory's checks as commit statuses, protected branches and approval rules, a GitLab poller, CI feedback from pipelines, deploy tracking on environments, `.gitlab-ci.yml` for `pipeline` tasks | A feature in a GitLab repo goes from approval to verified in the same factory as a GitHub repo, without GitLab's web UI |
+| **9. One factory per client** | Webhook receiver, a deployable cell, `sf setup` (App from a manifest), `sf init`, sandbox hardening, API keys only, off-machine backups, `sf fleet`, operator access and offboarding (§15) | A second organization runs features in its own cell on its own keys, and both cells upgrade with one command |
 
 Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves what they built into the factory; see `docs/ROADMAP.md`.
 
@@ -1109,7 +1110,7 @@ Phases 1 and 2 were first built on GitHub issues and PR reviews. Phase 3 moves w
 
 sf as a managed service for clients, without multi-tenancy: each client gets a **cell**, a whole
 factory of its own. Nothing that runs is shared between clients; the operator keeps only the
-cells' settings and a way to deploy and watch them (roadmap Phase 8).
+cells' settings and a way to deploy and watch them (roadmap Phase 9).
 
 ```
   Operator: fleet/<client>/.env (settings, version, domain)
